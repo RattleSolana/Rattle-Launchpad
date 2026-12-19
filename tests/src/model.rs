@@ -18,6 +18,8 @@ pub enum Error {
     NotGraduated = 27,
     NothingToClaim = 28,
     Locked = 29,
+    /// Checked arithmetic aborted the program (no custom error code).
+    Overflow = 0,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -383,6 +385,10 @@ impl Curve {
         let creator = bps_down(fee, c.p.creator_share_bps);
         let referral = if referral { bps_down(fee - creator, c.p.referral_share_bps) } else { 0 };
         let platform = fee - creator - referral;
+        // Unclaimed fees live in the quote vault with the reserve, a u64: the
+        // program's checked additions abort before they could overflow.
+        let creator_fees = self.creator_fees.checked_add(creator).ok_or(Error::Overflow)?;
+        let platform_fees = self.platform_fees.checked_add(platform).ok_or(Error::Overflow)?;
         // Volatility.
         if c.p.dyn_max_bps > 0 {
             let before = c.price(self.sold) as u128;
@@ -393,8 +399,8 @@ impl Curve {
         }
         self.sold = new_sold;
         self.reserve = c.q(new_sold);
-        self.creator_fees += creator;
-        self.platform_fees += platform;
+        self.creator_fees = creator_fees;
+        self.platform_fees = platform_fees;
         if buy && self.sold == c.sale_amount {
             self.state = 1;
         }
