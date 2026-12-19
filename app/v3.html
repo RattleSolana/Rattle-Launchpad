@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rattle Launchpad v3: launches priced in any token, on Solana devnet</title>
+<script type="importmap">
+{ "imports": {
+  "@solana/web3.js": "https://esm.sh/@solana/web3.js@1.99.0",
+  "buffer": "https://esm.sh/buffer@6.0.3"
+} }
+</script>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="bar">
+  <div class="brand"><span class="mark">◆</span> Rattle Launchpad <span class="pill">v3 · devnet</span></div>
+  <div><a href="index.html" class="btn ghost">v2</a> <button id="connect" class="btn">Connect wallet</button></div>
+</header>
+
+<main>
+  <section class="intro">
+    <h1>Launch on a platform's terms. Earn on every trade.</h1>
+    <p>Platforms publish configs: the quote token (SOL or any SPL token), a curve of up to 16 segments, a falling
+      anti-sniper fee, a volatility fee, creator and referral shares, vesting and how graduation's locked liquidity is
+      split. Creators pick one and launch; the whole supply is minted at once and the mint authority removed.
+      Programs written in Rattle, compiled by <a href="https://github.com/RattleSolana/Rattle-Svm">rattle-svm</a>;
+      every launch records the commit its program was built from, and this page can rebuild it and compare.
+      Not audited: devnet only. <a id="program-link" target="_blank" rel="noopener">View the program</a>.</p>
+  </section>
+
+  <section class="layout">
+    <aside class="card launch">
+      <h2>New token</h2>
+      <label for="config">Platform config</label>
+      <select id="config"></select>
+      <div id="terms" class="terms muted"></div>
+      <svg id="preview" viewBox="0 0 600 160" role="img" aria-label="The config's price curve"></svg>
+      <label for="name">Name</label>
+      <input id="name" maxlength="32" placeholder="Up to 32 bytes" autocomplete="off">
+      <div class="options">
+        <div><label for="symbol">Symbol</label><input id="symbol" maxlength="10" placeholder="Up to 10 bytes" autocomplete="off"></div>
+        <div><label for="uri">Metadata URI</label><input id="uri" maxlength="200" placeholder="Optional, https://…" autocomplete="off"></div>
+        <div><label for="first-buy" id="first-buy-label">First buy</label><input id="first-buy" value="0" inputmode="decimal"></div>
+      </div>
+      <p class="hint">Your first buy goes in the same transaction as the launch, at the launch's fee, so nobody can buy before you.</p>
+      <button id="launch" class="btn primary" disabled>Launch</button>
+    </aside>
+
+    <section class="tokens">
+      <div class="tokens-head">
+        <h2>Launches</h2>
+        <button id="refresh" class="btn ghost">Refresh</button>
+      </div>
+      <div id="grid" class="grid"><p class="muted">Loading…</p></div>
+    </section>
+  </section>
+</main>
+
+<dialog id="detail">
+  <div class="detail">
+    <div class="detail-head">
+      <div>
+        <h2><span id="d-name"></span><span id="d-badge"></span></h2>
+        <p class="muted mono" id="d-key"></p>
+      </div>
+      <button class="btn ghost" id="close" aria-label="Close">✕</button>
+    </div>
+    <div class="stats">
+      <div><span>Price</span><strong id="d-price"></strong></div>
+      <div><span>Raised</span><strong id="d-raised"></strong></div>
+      <div><span>Sold</span><strong id="d-sold"></strong></div>
+      <div><span>Fee now</span><strong id="d-fee"></strong></div>
+    </div>
+    <svg id="chart" viewBox="0 0 600 180" role="img" aria-label="Price along the curve"></svg>
+    <p class="proof"><span id="d-proof"></span> <button id="verify" class="btn ghost">Verify this program</button> <span id="verify-result" class="muted"></span></p>
+
+    <div class="trade">
+      <div class="tabs">
+        <button class="tab active" data-side="buy">Buy</button>
+        <button class="tab" data-side="sell">Sell</button>
+      </div>
+      <div class="tabs small">
+        <button class="tab active" data-mode="in" id="mode-in">Exact in</button>
+        <button class="tab" data-mode="out" id="mode-out">Exact out</button>
+      </div>
+      <div class="options one">
+        <div><label for="amount" id="amount-label">Pay</label><input id="amount" inputmode="decimal" placeholder="0.0" autocomplete="off"></div>
+        <div><label for="slippage">Slippage (%)</label><input id="slippage" value="1" inputmode="decimal"></div>
+      </div>
+      <p class="quote" id="quote">&nbsp;</p>
+      <button id="trade" class="btn primary" disabled>Buy</button>
+      <p class="muted" id="holding"></p>
+      <button id="graduate" class="btn" hidden>Graduate into its pool</button>
+    </div>
+
+    <div class="pool-box" id="pool-box" hidden>
+      <h3>Pool</h3>
+      <p class="muted" id="p-state"></p>
+      <div class="line"><span>Liquidity: add up to <input id="lp-quote" class="inline" inputmode="decimal" placeholder="quote"></span>
+        <button id="lp-add" class="btn">Add</button></div>
+      <div class="line"><span id="lp-mine"></span><button id="lp-remove" class="btn" hidden>Remove all</button></div>
+    </div>
+
+    <div class="fees" id="dashboard">
+      <div class="line"><span>Creator rewards: <strong id="d-cfees"></strong> <span class="muted" id="d-cterms"></span></span>
+        <button id="claim-creator" class="btn" hidden>Claim</button></div>
+      <div class="line"><span>Platform fees: <strong id="d-pfees"></strong></span>
+        <button id="claim-platform" class="btn" hidden>Claim</button></div>
+      <div class="line" id="vest-line" hidden><span>Vesting: <strong id="d-vest"></strong></span>
+        <button id="claim-vest" class="btn" hidden>Claim</button></div>
+      <div class="line" id="lpfee-line" hidden><span>Locked liquidity fees: <strong id="d-lpfees"></strong></span>
+        <button id="claim-lp" class="btn" hidden>Claim</button></div>
+    </div>
+  </div>
+</dialog>
+
+<div id="toasts" aria-live="polite"></div>
+<script type="module" src="v3.js"></script>
+</body>
+</html>

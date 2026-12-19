@@ -13,6 +13,63 @@ they would any other. When a curve sells out, it graduates into a
 constant-product pool, also written in Rattle, whose liquidity is locked
 for good.
 
+## v3 (in development, devnet)
+
+A second generation, in [`programs/v3/`](programs/v3), specified in
+[`docs/SPEC-v3.md`](docs/SPEC-v3.md) and built with rattle-svm v0.1.0
+(u128, structs, modules). v2 below stays deployed and unchanged.
+
+* **Platform configs.** Any platform creates its own configs (a program
+  address per platform and id), fixed once made: the quote token (SOL, as
+  wrapped SOL, or any SPL Token mint such as USDC), fee recipient, a curve
+  of up to 16 segments, token decimals (6 to 9), a fixed total supply with
+  the leftover returned to a receiver, the metadata policy (immutable,
+  creator or platform can update), creator vesting and how graduation's
+  liquidity is split.
+* **Curve.** Piecewise constant product on virtual reserves, one per
+  segment. The quote reserve is a function of tokens sold, computed in u128
+  and rounded in the curve's favour, so no sequence of trades gains from
+  rounding.
+* **Fees.** A base fee that is fixed or falls linearly or exponentially from
+  launch (anti-sniper), plus an optional volatility fee; split between the
+  creator (claimable any time), a referrer named by the trade, and the
+  platform.
+* **Trading.** Buy and sell, exact in and exact out, with slippage limits.
+  The launch mints the whole supply and removes the mint authority; the
+  creator's first buy can go in the same transaction.
+* **Graduation.** At the raise threshold, into Pool v3 at no less than the
+  curve's closing price, with an optional migration fee; the liquidity is
+  locked forever in two positions (creator and platform, split by the
+  config) that keep earning the pool's fees. Creator vesting unlocks
+  linearly after graduation.
+* **Proof badge.** Each launch records the git commit its program was built
+  from. The [v3 page](app/v3.html) rebuilds the programs from that commit in
+  the browser, with rattle-svm compiled to WebAssembly, and compares the
+  bytes with the deployed programs.
+
+On devnet:
+
+* Launchpad v3: [`GBARroSGbupfg37Yki5Y2YXDJ8K56M5hXSgi38UtdEdz`](https://explorer.solana.com/address/GBARroSGbupfg37Yki5Y2YXDJ8K56M5hXSgi38UtdEdz?cluster=devnet)
+  (95,776 bytes, commit `0a7f8f7`)
+* Pool v3: [`9e4pUNHTJHri4kkawoZugvLTTTpkuwT8x5Hn4CL61NUg`](https://explorer.solana.com/address/9e4pUNHTJHri4kkawoZugvLTTTpkuwT8x5Hn4CL61NUg?cluster=devnet)
+  (71,176 bytes, commit `0a7f8f7`)
+* A test USDC-like token, [`9T3FkVQtuDYoQPfc1dHTYjxV48NoAGvhQFt2sBbVRRQ5`](https://explorer.solana.com/address/9T3FkVQtuDYoQPfc1dHTYjxV48NoAGvhQFt2sBbVRRQ5?cluster=devnet), and a config priced in
+  it, [`8gVVa8YytPCTnNDxHQ8zZ8Lh2A614JaspfZnhK8CN6P3`](https://explorer.solana.com/address/8gVVa8YytPCTnNDxHQ8zZ8Lh2A614JaspfZnhK8CN6P3?cluster=devnet).
+* An end-to-end run, every trade checked against the model at the slot it
+  landed in: [launch with first buy](https://explorer.solana.com/tx/3jEtYp6M7ecCT5sATQ6A6HGxGLSvRMDMs1bcVwaKDqpoCUjcwZqMkGjB5t5PkCNK6z3yK5jHYFifEPkXgicgH3Pz?cluster=devnet), [buy exact in with a referrer](https://explorer.solana.com/tx/sh9CBmx8yzB8zrWufvcVe8Uo3YkjVoGHHnbxg9QMRadNRK3UU4bWa5jHhvPW1u4hf47dH3KgYoK7ZLCrWk3imjs?cluster=devnet), [buy exact out](https://explorer.solana.com/tx/WqnqkquVnM3CXiVcuWdGPp2wCVXNsFVmdJLfCzP6UhQ8e9SLsoFNJ6KNo1wqRUEn3Cm7NubG3KRMwaBXFPcLc49?cluster=devnet), [sell exact in](https://explorer.solana.com/tx/pqtCdizd22opFRiG312WRUPM27nK7sz725UdWvZSZGWfwjvZDZVgSVyJVjFicJFXy1xdWCrQzA6X4GEDt2oix3v?cluster=devnet), [sell exact out](https://explorer.solana.com/tx/3seFAAgnqmVK3dsEmuBxEpAmSojuLUNjex6GhKMM4VbdTHmYKh9ceKBVYxwbtmKdNssqEtD64PS7UD7zLzmFZnxW?cluster=devnet), [creator rewards](https://explorer.solana.com/tx/32iKFZj4vZFhi4DbU6NeSs7mDFizdoXaruWkCLuFHV7ffgeuDQscFjReJFp7FpBoj2m9HozY1Gfn3ra7ibMC9EDA?cluster=devnet), [graduation](https://explorer.solana.com/tx/2wZeUjDxK8pH99yuuBrf3o16mKWs5Zz3JvUajcaNNvdsf42RUBdW6gk9CF4Bfzou3Z9yjPHWQgXLFh8EZxa645Fb?cluster=devnet), [pool swap](https://explorer.solana.com/tx/2jkAhJdRn1LHx1foQLS24TjG5F5b9j7fN2XFtfVJMfVsNaH4Zio2Asn5C92SvjVEMtRFbu8tDGWqs4UpdUo8RX5r?cluster=devnet), [locked-LP fees](https://explorer.solana.com/tx/3miAUu5JAbt3o49rv4V1AVpBFRBwSk4GP2CTzDHgpAnWDw4Q2bT3HgBEJevsXzWSXsRThnukS8sfHqmuozRV24Vb?cluster=devnet), [vesting](https://explorer.solana.com/tx/5TE15oUbL7g6TLNbTi9HoXGWeJ2mEYLdfuYVXFx1SqJyUqDTy9WgWM61xvecqg5jvyvyYAB2Ms1NygK4ouQf2V6L?cluster=devnet).
+
+```console
+cd tests && ./fetch-fixtures.sh && cargo test --release   # v2 and v3: model and VM tests
+cd tests && cargo run --release --example build           # target/deploy/{launchpad,pool}-v3.so
+cd app && KEYPAIR=devnet.json npm run devnet:v3           # the end-to-end run on devnet
+cd app && KEYPAIR=devnet.json npm run e2e:v3              # the same through the page, in Chrome
+```
+
+v3 is **not audited**: [`docs/AUDIT.md`](docs/AUDIT.md) has its invariants,
+the attack matrix every instruction is tested against, the findings fixed
+so far (from the author's own review, not an independent one) and its
+limits. Devnet only, and its contracts are not machine-checked yet.
+
 ## Design
 
 **Platform config.** One account, at the program address for ("config"),
@@ -195,6 +252,10 @@ checked against the app's quotes:
   and more; the full list is in [`docs/AUDIT.md`](docs/AUDIT.md)).
   [`tests/tests/launchpad_v1.rs`](tests/tests/launchpad_v1.rs) keeps the
   first version's nine tests running.
+* [`programs/v3/`](programs/v3), [`docs/SPEC-v3.md`](docs/SPEC-v3.md),
+  [`tests/src/model.rs`](tests/src/model.rs) (the v3 reference model),
+  [`tests/tests/v3_model.rs`](tests/tests/v3_model.rs) and
+  [`tests/tests/v3_vm.rs`](tests/tests/v3_vm.rs): v3, above.
 * [`app/`](app): a static web page to launch tokens with metadata, trade
   them on the curve and then in their pool, graduate them and claim fees
   with a browser wallet, and the devnet scripts above.

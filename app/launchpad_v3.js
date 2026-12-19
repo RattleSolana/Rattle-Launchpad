@@ -1,0 +1,556 @@
+// Launchpad v3 and Pool v3: accounts, maths and instructions, shared by the
+// v3 page and its tests. Mirrors docs/SPEC-v3.md and the reference model in
+// tests/src/model.rs exactly (BigInt, the same rounding), so every quote
+// the page shows is what the program will do.
+
+import {
+  Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction,
+} from "@solana/web3.js";
+import { Buffer } from "buffer";
+
+export const PROGRAM_ID = new PublicKey("GBARroSGbupfg37Yki5Y2YXDJ8K56M5hXSgi38UtdEdz");
+export const POOL_PROGRAM_ID = new PublicKey("9e4pUNHTJHri4kkawoZugvLTTTpkuwT8x5Hn4CL61NUg");
+export const METADATA_PROGRAM_ID = new PublicKey("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s");
+export const TOKEN_PROGRAM_ID = new PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+export const ATA_PROGRAM_ID = new PublicKey("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+export const NATIVE_MINT = new PublicKey("So11111111111111111111111111111111111111112");
+export const SOURCE_REPO = "https://github.com/RattleSolana/Rattle-Launchpad";
+
+export const CONFIG_SIZE = 856;
+export const CURVE_SIZE = 384;
+export const POOL_SIZE = 256;
+export const POSITION_SIZE = 128;
+export const MINT_SIZE = 82;
+export const TOKEN_ACCOUNT_SIZE = 165;
+const CONFIG_MAGIC = 0x0033_5647_4643_5452n;
+const CURVE_MAGIC = 0x0033_5656_5243_5452n;
+const POOL_MAGIC = 0x0033_564c_4f4f_5052n;
+const POSITION_MAGIC = 0x0033_5653_4f50_5052n;
+const BPS = 10_000n;
+
+export const KIND = { buyExactIn: 2, buyExactOut: 3, sellExactIn: 4, sellExactOut: 5 };
+export const FEE_MODES = ["fixed", "linear", "exponential"];
+export const POLICIES = ["immutable", "creator can update", "platform can update"];
+export const STATES = ["trading", "sold out", "graduated"];
+export const META_LIMITS = { name: 32, symbol: 10, uri: 200 };
+
+export const ERRORS = {
+  1: "unknown instruction", 2: "wrong number of accounts", 3: "duplicate account",
+  4: "account not owned by the right program", 5: "missing signature", 6: "account not writable",
+  7: "bad instruction data", 8: "already initialized", 9: "wrong account type",
+  11: "not your account", 12: "amount too small to move anything",
+  13: "price moved past your slippage limit", 14: "sold out: trading moves to the pool",
+  16: "accounting mismatch", 17: "account too small", 18: "settings out of bounds",
+  19: "wrong config", 20: "wrong program", 21: "wrong program address",
+  22: "token account of another mint", 23: "a call to another program failed",
+  24: "not sold out yet", 25: "already graduated", 26: "vault not empty",
+  27: "not graduated yet", 28: "nothing to claim yet", 29: "locked liquidity can't be withdrawn",
+  30: "not a usable token account",
+};
+
+// ------------------------------------------------------------- encoding
+
+const u64 = (b, at) => new DataView(b.buffer, b.byteOffset + at, 8).getBigUint64(0, true);
+const key = (b, at) => new PublicKey(b.slice(at, at + 32));
+
+function bytes(...parts) {
+  const chunks = parts.map((p) => {
+    if (p instanceof PublicKey) return p.toBytes();
+    if (p instanceof Uint8Array) return p;
+    const out = new Uint8Array(8);
+    new DataView(out.buffer).setBigUint64(0, BigInt(p), true);
+    return out;
+  });
+  const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+  let at = 0;
+  for (const c of chunks) { out.set(c, at); at += c.length; }
+  return Buffer.from(out);
+}
+
+const ix = (programId, keys, data) => new TransactionInstruction({ programId, keys, data });
+const w = (pubkey) => ({ pubkey, isSigner: false, isWritable: true });
+const r = (pubkey) => ({ pubkey, isSigner: false, isWritable: false });
+const ws = (pubkey) => ({ pubkey, isSigner: true, isWritable: true });
+const rs = (pubkey) => ({ pubkey, isSigner: true, isWritable: false });
+
+// ------------------------------------------------------------ addresses
+
+const pda = (seeds, program) => PublicKey.findProgramAddressSync(seeds, program)[0];
+const enc = (s) => Buffer.from(s);
+
+export const configAddress = (partner, id) => pda([enc("config"), partner.toBytes(), bytes(id)], PROGRAM_ID);
+
+export function launchKeys(curve) {
+  const c = curve.toBytes();
+  const mint = pda([enc("mint"), c], PROGRAM_ID);
+  return {
+    curve,
+    mint,
+    authority: pda([enc("authority"), c], PROGRAM_ID),
+    baseVault: pda([enc("base"), c], PROGRAM_ID),
+    quoteVault: pda([enc("quote"), c], PROGRAM_ID),
+    metadata: pda([enc("metadata"), METADATA_PROGRAM_ID.toBytes(), mint.toBytes()], METADATA_PROGRAM_ID),
+  };
+}
+
+export function poolKeys(mint) {
+  const pool = pda([enc("pool"), mint.toBytes()], POOL_PROGRAM_ID);
+  const p = pool.toBytes();
+  return {
+    pool,
+    authority: pda([enc("authority"), p], POOL_PROGRAM_ID),
+    baseVault: pda([enc("base"), p], POOL_PROGRAM_ID),
+    quoteVault: pda([enc("quote"), p], POOL_PROGRAM_ID),
+    creatorPosition: pda([enc("locked-creator"), p], POOL_PROGRAM_ID),
+    platformPosition: pda([enc("locked-platform"), p], POOL_PROGRAM_ID),
+  };
+}
+
+export const positionAddress = (pool, owner) => pda([enc("position"), pool.toBytes(), owner.toBytes()], POOL_PROGRAM_ID);
+export const ata = (owner, mint) => pda([owner.toBytes(), TOKEN_PROGRAM_ID.toBytes(), mint.toBytes()], ATA_PROGRAM_ID);
+
+// ------------------------------------------------------------- decoding
+
+const PARAM_NAMES = [
+  "tokenDecimals", "totalSupply", "vestAmount", "vestCliff", "vestDuration",
+  "migrationFeeBps", "migrationCreatorBps", "lpCreatorBps", "poolFeeBps", "metadataPolicy",
+  "feeMode", "feeStartBps", "feeEndBps", "feePeriod", "feeReductionBps",
+  "dynMaxBps", "dynFactor", "dynHalfLife", "creatorShareBps", "referralShareBps",
+];
+// Offsets of the 20 numbers in a config.
+const PARAM_OFFSETS = [152, 160, 184, 192, 200, 216, 224, 232, 240, 248, 256, 264, 272, 280, 288, 296, 304, 312, 320, 328];
+
+export function decodeConfig(data, address) {
+  if (!data || data.length < CONFIG_SIZE || u64(data, 0) !== CONFIG_MAGIC) return null;
+  const c = {
+    address,
+    partner: key(data, 8), feeRecipient: key(data, 40), quoteMint: key(data, 72), leftoverReceiver: key(data, 104),
+    id: u64(data, 136), saleAmount: u64(data, 168), poolTokens: u64(data, 176), threshold: u64(data, 208),
+    segments: [],
+  };
+  PARAM_NAMES.forEach((n, i) => (c[n] = u64(data, PARAM_OFFSETS[i])));
+  const n = Number(u64(data, 336));
+  for (let i = 0; i < n; i++) {
+    const at = 344 + 32 * i;
+    c.segments.push({ end: u64(data, at), vq: u64(data, at + 8), vt: u64(data, at + 16), q0: u64(data, at + 24) });
+  }
+  return c;
+}
+
+export function decodeCurve(data, address) {
+  if (!data || data.length < CURVE_SIZE || u64(data, 0) !== CURVE_MAGIC) return null;
+  return {
+    address,
+    config: key(data, 8), creator: key(data, 40), mint: key(data, 72),
+    sourceHash: data.slice(104, 136),
+    sold: u64(data, 136), reserve: u64(data, 144), creatorFees: u64(data, 152), platformFees: u64(data, 160),
+    state: Number(u64(data, 168)), launchSlot: u64(data, 176), vol: u64(data, 184), volSlot: u64(data, 192),
+    graduationSlot: u64(data, 200), vestClaimed: u64(data, 208), pool: key(data, 248),
+  };
+}
+
+export function decodePool(data, address) {
+  if (!data || data.length < POOL_SIZE || u64(data, 0) !== POOL_MAGIC) return null;
+  return {
+    address,
+    curve: key(data, 8), baseMint: key(data, 40), quoteMint: key(data, 72), creator: key(data, 104), feeRecipient: key(data, 136),
+    quote: u64(data, 168), base: u64(data, 176), shares: u64(data, 184), feeBps: u64(data, 192),
+    acc: (u64(data, 208) << 64n) | u64(data, 200), feesOwed: u64(data, 216),
+  };
+}
+
+export function decodePosition(data, address) {
+  if (!data || data.length < POSITION_SIZE || u64(data, 0) !== POSITION_MAGIC) return null;
+  return {
+    address,
+    pool: key(data, 8), owner: key(data, 40), shares: u64(data, 72),
+    snapshot: (u64(data, 88) << 64n) | u64(data, 80), pending: u64(data, 96), locked: u64(data, 104) !== 0n,
+  };
+}
+
+/** The commit a launch's program was built from (hex), or null if none was recorded. */
+export function sourceCommit(curve) {
+  const h = curve.sourceHash;
+  if (h.slice(20).some((b) => b !== 0) || h.every((b) => b === 0)) return null;
+  return [...h.slice(0, 20)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// ---------------------------------------------------------------- maths
+
+const ceilDiv = (a, b) => (a + b - 1n) / b;
+export const bpsUp = (a, bps) => ceilDiv(a * bps, BPS);
+export const bpsDown = (a, bps) => (a * bps) / BPS;
+const segStart = (c, i) => (i === 0 ? 0n : c.segments[i - 1].end);
+const segQ = (s, o) => ceilDiv(s.vq * o, s.vt - o);
+
+function segmentOf(c, s) {
+  let i = 0;
+  while (i + 1 < c.segments.length && s > c.segments[i].end) i++;
+  return i;
+}
+
+/** Q(s): the curve's quote reserve with `s` tokens sold. */
+export function q(c, s) {
+  const i = segmentOf(c, s);
+  return c.segments[i].q0 + segQ(c.segments[i], s - segStart(c, i));
+}
+
+/** The most tokens sold whose quote is at most `quote`. */
+export function maxSold(c, quote) {
+  let i = c.segments.length - 1;
+  while (c.segments[i].q0 > quote) i--;
+  const g = c.segments[i];
+  const start = segStart(c, i);
+  const rest = quote - g.q0;
+  const o = (rest * g.vt) / (g.vq + rest);
+  return o >= g.end - start ? g.end : start + o;
+}
+
+/** The marginal price at `s`, in quote units per token unit, scaled by 2^16. */
+export function price(c, s) {
+  const i = segmentOf(c, s);
+  const g = c.segments[i];
+  const left = g.vt - (s - segStart(c, i));
+  const p = (g.vq * g.vt * 65536n) / (left * left);
+  return p > 0xffff_ffff_ffff_ffffn ? 0xffff_ffff_ffff_ffffn : p;
+}
+
+/** The base fee rate `e` slots after launch. */
+export function baseRate(c, e) {
+  if (c.feeMode === 1n) {
+    if (e >= c.feePeriod) return c.feeEndBps;
+    return c.feeEndBps + ceilDiv((c.feeStartBps - c.feeEndBps) * (c.feePeriod - e), c.feePeriod);
+  }
+  if (c.feeMode === 2n) {
+    let steps = e / c.feePeriod;
+    if (steps > 64n) steps = 64n;
+    let rate = c.feeStartBps;
+    for (let k = 0n; k < steps && rate > c.feeEndBps; k++) rate = ceilDiv(rate * (BPS - c.feeReductionBps), BPS);
+    return rate < c.feeEndBps ? c.feeEndBps : rate;
+  }
+  return c.feeStartBps;
+}
+
+function decayedVol(c, curve, now) {
+  if (c.dynMaxBps === 0n) return 0n;
+  let h = (now - curve.volSlot) / c.dynHalfLife;
+  if (h > 63n) h = 63n;
+  return curve.vol >> h;
+}
+
+/** The fee rate on a trade at slot `now`: base plus dynamic. */
+export function rate(c, curve, now) {
+  let dynamic = (decayedVol(c, curve, now) * c.dynFactor) / BPS;
+  if (dynamic > c.dynMaxBps) dynamic = c.dynMaxBps;
+  return baseRate(c, now - curve.launchSlot) + dynamic;
+}
+
+/**
+ * What a trade would do at slot `now`, exactly as the program computes it:
+ * { tokens, quote, fee, creator, referral, platform, rate, pays | gets } or { error }.
+ * `a` and `b` are the instruction's numbers (see KIND).
+ */
+export function quoteTrade(c, curve, kind, a, b, now, withReferral) {
+  if (curve.state !== 0) return { error: 14 };
+  const rt = rate(c, curve, now);
+  const { sold, reserve } = curve;
+  let s2, tokens, quote;
+  if (kind === KIND.buyExactIn) {
+    const budget = (a * BPS) / (BPS + rt);
+    let target = reserve + budget;
+    if (target > c.threshold) target = c.threshold;
+    s2 = maxSold(c, target);
+    tokens = s2 - sold;
+    quote = q(c, s2) - reserve;
+  } else if (kind === KIND.buyExactOut) {
+    if (a > c.saleAmount - sold) return { error: 14 };
+    s2 = sold + a; tokens = a; quote = q(c, s2) - reserve;
+  } else if (kind === KIND.sellExactIn) {
+    if (a > sold) return { error: 18 };
+    s2 = sold - a; tokens = a; quote = reserve - q(c, s2);
+  } else {
+    const gross = ceilDiv(a * BPS, BPS - rt);
+    if (gross > reserve) return { error: 13 };
+    s2 = maxSold(c, reserve - gross); tokens = sold - s2; quote = reserve - q(c, s2);
+  }
+  const buy = kind === KIND.buyExactIn || kind === KIND.buyExactOut;
+  if (tokens === 0n || (quote === 0n && !(buy && s2 === c.saleAmount))) return { error: 12 };
+  const fee = bpsUp(quote, rt);
+  if (kind === KIND.buyExactIn && (quote + fee > a || tokens < b)) return { error: 13 };
+  if (kind === KIND.buyExactOut && quote + fee > b) return { error: 13 };
+  if (kind === KIND.sellExactIn && quote - fee < b) return { error: 13 };
+  if (kind === KIND.sellExactOut && (quote - fee < a || tokens > b)) return { error: 13 };
+  const creator = bpsDown(fee, c.creatorShareBps);
+  const referral = withReferral ? bpsDown(fee - creator, c.referralShareBps) : 0n;
+  return {
+    tokens, quote, fee, creator, referral, platform: fee - creator - referral, rate: rt, newSold: s2,
+    pays: buy ? quote + fee : undefined, gets: buy ? undefined : quote - fee,
+  };
+}
+
+/** What graduating the sold-out curve moves. */
+export function graduation(c) {
+  const migrationFee = bpsDown(c.threshold, c.migrationFeeBps);
+  return {
+    migrationFee,
+    poolQuote: c.threshold - migrationFee,
+    poolTokens: c.poolTokens,
+    leftover: c.totalSupply - c.saleAmount - c.poolTokens - c.vestAmount,
+  };
+}
+
+/** What the creator may claim from vesting at `now`. */
+export function vested(c, curve, now) {
+  if (curve.state !== 2) return 0n;
+  const e = now - curve.graduationSlot;
+  if (e < c.vestCliff) return 0n;
+  let t = e - c.vestCliff;
+  if (t > c.vestDuration) t = c.vestDuration;
+  const unlocked = c.vestDuration === 0n ? c.vestAmount : (c.vestAmount * t) / c.vestDuration;
+  return unlocked - curve.vestClaimed;
+}
+
+/** A pool swap: side 0 buys base with `amount` quote, side 1 sells `amount` base. */
+export function quoteSwap(p, side, amount) {
+  if (side === 0) {
+    const fee = bpsUp(amount, p.feeBps);
+    const net = amount - fee;
+    const out = (p.base * net) / (p.quote + net);
+    return out === 0n || net === 0n ? { error: 12 } : { out, fee };
+  }
+  const gross = (p.quote * amount) / (p.base + amount);
+  const fee = bpsUp(gross, p.feeBps);
+  const out = gross - fee;
+  return out === 0n ? { error: 12 } : { out, fee };
+}
+
+function shareOf(delta, shares) {
+  const hi = delta >> 64n;
+  const lo = delta & 0xffff_ffff_ffff_ffffn;
+  return hi * shares + ((lo * shares) >> 64n);
+}
+
+/** Fees a position can claim now. */
+export const claimable = (pool, pos) => pos.pending + shareOf(pool.acc - pos.snapshot, pos.shares);
+
+/** Validates a config the way the program does; returns its computed fields or { error }. */
+export function previewConfig(p) {
+  const segments = [];
+  let prevEnd = 0n, q0 = 0n;
+  for (const [end, vq, vt] of p.segments) {
+    const len = end - prevEnd;
+    if (end <= prevEnd || vq === 0n || vq > 1n << 48n || vt > 1n << 60n || vt <= len) return { error: "segment out of bounds" };
+    const s = { end, vq, vt, q0 };
+    const next = q0 + segQ(s, len);
+    if (next >= 1n << 63n) return { error: "the curve raises too much" };
+    segments.push(s);
+    q0 = next; prevEnd = end;
+  }
+  const last = segments[segments.length - 1];
+  const rest = last.vt - (last.end - segStart({ segments }, segments.length - 1));
+  const poolQuote = q0 - bpsDown(q0, p.migrationFeeBps);
+  const a = (poolQuote * rest) / last.vt;
+  const poolTokens = (a * rest) / last.vq;
+  if (a < 1n << 20n || poolTokens < 1n << 20n) return { error: "the pool would be too small" };
+  const needed = prevEnd + poolTokens + p.vestAmount;
+  return { segments, saleAmount: prevEnd, threshold: q0, poolTokens, needed };
+}
+
+// --------------------------------------------------------- instructions
+
+/** create_config: `p` has the 20 numbers by name, `segments` as [end, vq, vt]. */
+export function createConfigIx(partner, id, quoteMint, feeRecipient, leftoverReceiver, p) {
+  const nums = PARAM_NAMES.map((n) => p[n]);
+  const segs = p.segments.flatMap(([e, vq, vt]) => [e, vq, vt]);
+  return ix(PROGRAM_ID, [w(configAddress(partner, id)), ws(partner), r(quoteMint), r(SystemProgram.programId)],
+    bytes(0, id, feeRecipient, leftoverReceiver, ...nums, p.segments.length, ...segs));
+}
+
+function field(text, n) {
+  const out = new Uint8Array(n);
+  out.set(new TextEncoder().encode(text).slice(0, n));
+  return out;
+}
+
+/**
+ * A launch: creates the curve account, launches, and optionally makes the
+ * creator's first buy in the same transaction (their token account for the
+ * new mint is created in between). Returns { tx, curve (Keypair), keys }.
+ */
+export async function launchTx(conn, creator, config, meta, firstBuy) {
+  const curve = Keypair.generate();
+  const k = launchKeys(curve.publicKey);
+  const len = (s) => new TextEncoder().encode(s).length;
+  const tx = new Transaction();
+  tx.add(SystemProgram.createAccount({
+    fromPubkey: creator, newAccountPubkey: curve.publicKey, programId: PROGRAM_ID, space: CURVE_SIZE,
+    lamports: await conn.getMinimumBalanceForRentExemption(CURVE_SIZE),
+  }));
+  const keys = [
+    ws(curve.publicKey), r(config.address), ws(creator), w(k.mint), r(k.authority), w(k.baseVault), w(k.quoteVault),
+    r(config.quoteMint), w(k.metadata), r(SystemProgram.programId), r(TOKEN_PROGRAM_ID), r(METADATA_PROGRAM_ID),
+  ];
+  if (config.metadataPolicy === 2n) keys.push(r(config.partner));
+  tx.add(ix(PROGRAM_ID, keys, bytes(1, len(meta.name), len(meta.symbol), len(meta.uri),
+    field(meta.name, 32), field(meta.symbol, 16), field(meta.uri, 200))));
+  if (firstBuy && firstBuy.maxIn > 0n) {
+    tx.add(createAtaIx(creator, creator, k.mint));
+    addAll(tx, wrapIfNative(creator, config.quoteMint, firstBuy.maxIn));
+    tx.add(tradeIx({ ...k, config: config.address }, creator, KIND.buyExactIn, firstBuy.maxIn, firstBuy.minOut,
+      ata(creator, config.quoteMint), ata(creator, k.mint), null));
+  }
+  return { tx, curve, keys: k };
+}
+
+export function tradeIx(l, trader, kind, a, b, traderQuote, traderBase, referrer) {
+  const keys = [w(l.curve), r(l.config), rs(trader), w(traderQuote), w(traderBase), w(l.baseVault), w(l.quoteVault),
+    r(l.authority), r(TOKEN_PROGRAM_ID)];
+  if (referrer) keys.push(w(referrer));
+  return ix(PROGRAM_ID, keys, bytes(kind, a, b));
+}
+
+/**
+ * A trade from the wallet's associated token accounts, creating them when
+ * missing and wrapping SOL first (unwrapping after) when the quote is SOL.
+ */
+export function tradeTx(l, quoteMint, trader, kind, a, b, referrer) {
+  const tx = new Transaction();
+  const buy = kind === KIND.buyExactIn || kind === KIND.buyExactOut;
+  tx.add(createAtaIx(trader, trader, quoteMint), createAtaIx(trader, trader, l.mint));
+  if (buy) addAll(tx, wrapIfNative(trader, quoteMint, kind === KIND.buyExactIn ? a : b));
+  tx.add(tradeIx(l, trader, kind, a, b, ata(trader, quoteMint), ata(trader, l.mint), referrer));
+  if (quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(ata(trader, quoteMint), trader));
+  return tx;
+}
+
+export const claimCreatorIx = (l, who, to) => ix(PROGRAM_ID,
+  [w(l.curve), r(l.config), rs(who), w(to), w(l.quoteVault), r(l.authority), r(TOKEN_PROGRAM_ID)], bytes(6));
+export const claimPlatformIx = (l, who, to) => ix(PROGRAM_ID,
+  [w(l.curve), r(l.config), rs(who), w(to), w(l.quoteVault), r(l.authority), r(TOKEN_PROGRAM_ID)], bytes(7));
+export const claimVestingIx = (l, who, to) => ix(PROGRAM_ID,
+  [w(l.curve), r(l.config), rs(who), w(to), w(l.baseVault), r(l.authority), r(TOKEN_PROGRAM_ID)], bytes(9));
+
+/** Claims quote fees into the claimer's associated account (unwrapped when SOL). */
+export function claimTx(l, quoteMint, who, platform) {
+  const to = ata(who, quoteMint);
+  const tx = new Transaction().add(createAtaIx(who, who, quoteMint), (platform ? claimPlatformIx : claimCreatorIx)(l, who, to));
+  if (quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(to, who));
+  return tx;
+}
+
+export function graduateTx(l, config, payer) {
+  const p = poolKeys(l.mint);
+  const leftover = ata(config.leftoverReceiver, l.mint);
+  return new Transaction().add(
+    createAtaIx(payer, config.leftoverReceiver, l.mint),
+    ix(PROGRAM_ID, [
+      w(l.curve), r(config.address), ws(payer), r(l.mint), r(l.authority), w(l.baseVault), w(l.quoteVault),
+      r(config.quoteMint), w(leftover), r(TOKEN_PROGRAM_ID), r(SystemProgram.programId), r(POOL_PROGRAM_ID),
+      w(p.pool), r(p.authority), w(p.baseVault), w(p.quoteVault), w(p.creatorPosition), w(p.platformPosition),
+    ], bytes(8)));
+}
+
+export function vestTx(l, creator) {
+  return new Transaction().add(createAtaIx(creator, creator, l.mint), claimVestingIx(l, creator, ata(creator, l.mint)));
+}
+
+export function swapTx(mint, quoteMint, trader, side, amount, minOut) {
+  const p = poolKeys(mint);
+  const tx = new Transaction().add(createAtaIx(trader, trader, quoteMint), createAtaIx(trader, trader, mint));
+  if (side === 0) addAll(tx, wrapIfNative(trader, quoteMint, amount));
+  tx.add(ix(POOL_PROGRAM_ID, [w(p.pool), r(p.authority), w(p.baseVault), w(p.quoteVault), rs(trader),
+    w(ata(trader, quoteMint)), w(ata(trader, mint)), r(TOKEN_PROGRAM_ID)], bytes(1, side, amount, minOut)));
+  if (quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(ata(trader, quoteMint), trader));
+  return tx;
+}
+
+export function addLiquidityTx(mint, quoteMint, owner, maxQuote, maxBase, minShares) {
+  const p = poolKeys(mint);
+  const tx = new Transaction().add(createAtaIx(owner, owner, quoteMint));
+  addAll(tx, wrapIfNative(owner, quoteMint, maxQuote));
+  tx.add(ix(POOL_PROGRAM_ID, [w(p.pool), w(positionAddress(p.pool, owner)), ws(owner), w(ata(owner, quoteMint)),
+    w(ata(owner, mint)), w(p.baseVault), w(p.quoteVault), r(SystemProgram.programId), r(TOKEN_PROGRAM_ID)],
+  bytes(2, maxQuote, maxBase, minShares)));
+  if (quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(ata(owner, quoteMint), owner));
+  return tx;
+}
+
+export function removeLiquidityTx(mint, quoteMint, owner, shares, minQuote, minBase) {
+  const p = poolKeys(mint);
+  const tx = new Transaction().add(createAtaIx(owner, owner, quoteMint), createAtaIx(owner, owner, mint));
+  tx.add(ix(POOL_PROGRAM_ID, [w(p.pool), w(positionAddress(p.pool, owner)), rs(owner), w(ata(owner, quoteMint)),
+    w(ata(owner, mint)), w(p.baseVault), w(p.quoteVault), r(p.authority), r(TOKEN_PROGRAM_ID)],
+  bytes(3, shares, minQuote, minBase)));
+  if (quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(ata(owner, quoteMint), owner));
+  return tx;
+}
+
+/** Claims a position's pool fees (a locked one, or the owner's own). */
+export function poolClaimTx(mint, quoteMint, position, owner) {
+  const p = poolKeys(mint);
+  const to = ata(owner, quoteMint);
+  const tx = new Transaction().add(createAtaIx(owner, owner, quoteMint),
+    ix(POOL_PROGRAM_ID, [w(p.pool), w(position), rs(owner), w(to), w(p.quoteVault), r(p.authority), r(TOKEN_PROGRAM_ID)], bytes(4)));
+  if (quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(to, owner));
+  return tx;
+}
+
+// --------------------------------------------------------- SPL helpers
+
+/** CreateIdempotent: `owner`'s associated token account for `mint`, if missing. */
+export function createAtaIx(payer, owner, mint) {
+  return ix(ATA_PROGRAM_ID, [ws(payer), w(ata(owner, mint)), r(owner), r(mint), r(SystemProgram.programId), r(TOKEN_PROGRAM_ID)],
+    Buffer.from([1]));
+}
+
+/** When the quote is SOL: moves `lamports` into the wallet's wrapped-SOL account and syncs it. */
+export function wrapIfNative(owner, quoteMint, lamports) {
+  if (!quoteMint.equals(NATIVE_MINT)) return [];
+  const acc = ata(owner, NATIVE_MINT);
+  return [
+    createAtaIx(owner, owner, NATIVE_MINT),
+    SystemProgram.transfer({ fromPubkey: owner, toPubkey: acc, lamports }),
+    ix(TOKEN_PROGRAM_ID, [w(acc)], Buffer.from([17])),
+  ];
+}
+
+/** Adds `list` to `tx` (Transaction.add refuses an empty list). */
+function addAll(tx, list) {
+  if (list.length) tx.add(...list);
+  return tx;
+}
+
+export const closeAccountIx = (acc, owner) => ix(TOKEN_PROGRAM_ID, [w(acc), w(owner), rs(owner)], Buffer.from([9]));
+
+export const tokenAmount = (data) => (data && data.length >= 72 ? u64(data, 64) : 0n);
+
+// ---------------------------------------------------------------- reads
+
+export async function fetchConfigs(conn) {
+  const list = await conn.getProgramAccounts(PROGRAM_ID, { filters: [{ dataSize: CONFIG_SIZE }] });
+  return list.map(({ pubkey, account }) => decodeConfig(account.data, pubkey)).filter(Boolean);
+}
+
+export async function fetchCurves(conn) {
+  const list = await conn.getProgramAccounts(PROGRAM_ID, { filters: [{ dataSize: CURVE_SIZE }] });
+  return list.map(({ pubkey, account }) => decodeCurve(account.data, pubkey)).filter(Boolean);
+}
+
+export async function fetchBalance(conn, owner, mint) {
+  const a = await conn.getAccountInfo(ata(owner, mint));
+  return tokenAmount(a?.data);
+}
+
+/** The metadata account's name and symbol (Borsh strings after key, update authority and mint). */
+export function decodeMetadata(data) {
+  if (!data || data.length < 70) return null;
+  const view = new DataView(data.buffer, data.byteOffset);
+  let at = 65;
+  const str = () => {
+    const n = view.getUint32(at, true);
+    const s = new TextDecoder().decode(data.slice(at + 4, at + 4 + n)).replace(/\0+$/, "");
+    at += 4 + n;
+    return s;
+  };
+  return { updateAuthority: key(data, 1), name: str(), symbol: str(), uri: str() };
+}

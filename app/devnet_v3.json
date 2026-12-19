@@ -1,0 +1,80 @@
+{
+  "quoteMint": "9T3FkVQtuDYoQPfc1dHTYjxV48NoAGvhQFt2sBbVRRQ5",
+  "configId": 1,
+  "config": "8gVVa8YytPCTnNDxHQ8zZ8Lh2A614JaspfZnhK8CN6P3",
+  "lastCurve": "BdEFHA1Y4M7tYY66F6JN8K4NFbMUFehw9emUDkXZgrZR",
+  "lastRun": [
+    {
+      "what": "mint 100,000 test USDC",
+      "tx": "2qQLPN25BfFfis6dyW8zaQDxAoq17sjfVgjKH8dsrkzKwu7VFJr3r8sP75GRu1xFNJbdvjcawyLxeQKpUe2vE6os"
+    },
+    {
+      "what": "launch Rattle v3 64234 with the creator's first buy",
+      "tx": "3jEtYp6M7ecCT5sATQ6A6HGxGLSvRMDMs1bcVwaKDqpoCUjcwZqMkGjB5t5PkCNK6z3yK5jHYFifEPkXgicgH3Pz"
+    },
+    {
+      "what": "create the referrer's USDC account",
+      "tx": "uLsHcnqH2EiHpp3DCowUY9cDfTXsZJUSD8qpwsusnJdBpmiU1ganhgmLn53WXr6MPt5GCec9HkPKyCSWUJpKAYV"
+    },
+    {
+      "what": "buy exact in: 100 USDC, with a referrer",
+      "tx": "sh9CBmx8yzB8zrWufvcVe8Uo3YkjVoGHHnbxg9QMRadNRK3UU4bWa5jHhvPW1u4hf47dH3KgYoK7ZLCrWk3imjs"
+    },
+    {
+      "what": "buy exact out: 10,000,000 tokens",
+      "tx": "WqnqkquVnM3CXiVcuWdGPp2wCVXNsFVmdJLfCzP6UhQ8e9SLsoFNJ6KNo1wqRUEn3Cm7NubG3KRMwaBXFPcLc49"
+    },
+    {
+      "what": "sell exact in: a third of the tokens",
+      "tx": "pqtCdizd22opFRiG312WRUPM27nK7sz725UdWvZSZGWfwjvZDZVgSVyJVjFicJFXy1xdWCrQzA6X4GEDt2oix3v"
+    },
+    {
+      "what": "sell exact out: 5 USDC",
+      "tx": "3seFAAgnqmVK3dsEmuBxEpAmSojuLUNjex6GhKMM4VbdTHmYKh9ceKBVYxwbtmKdNssqEtD64PS7UD7zLzmFZnxW"
+    },
+    {
+      "what": "claim creator fees",
+      "tx": "32iKFZj4vZFhi4DbU6NeSs7mDFizdoXaruWkCLuFHV7ffgeuDQscFjReJFp7FpBoj2m9HozY1Gfn3ra7ibMC9EDA"
+    },
+    {
+      "what": "claim platform fees",
+      "tx": "5Xv5sFb7WPgVmSqbW8Bej2ya1LiBRqe9EV1BufDe1neBPuj9URntbxhDUptnE5fxmDBPwXhmz8Ydbbosej3QF6ir"
+    },
+    {
+      "what": "buy out the rest of the sale",
+      "tx": "4uhn9RsUBQawezwifjAJkK8GELsjp453Yd2fnxQzurMFgcZkhuegPT5fSLa6124szQ6rqGZkCkx2PG6RsMkEwivf"
+    },
+    {
+      "what": "graduate into the pool",
+      "tx": "2wZeUjDxK8pH99yuuBrf3o16mKWs5Zz3JvUajcaNNvdsf42RUBdW6gk9CF4Bfzou3Z9yjPHWQgXLFh8EZxa645Fb"
+    },
+    {
+      "what": "pool: buy with 50 USDC",
+      "tx": "2jkAhJdRn1LHx1foQLS24TjG5F5b9j7fN2XFtfVJMfVsNaH4Zio2Asn5C92SvjVEMtRFbu8tDGWqs4UpdUo8RX5r"
+    },
+    {
+      "what": "pool: sell 1,000,000 tokens",
+      "tx": "4A36n21tozMKxk6z3Do249YofaNRVyQ6MVsysi85ypwoXsGh5Y8npYTSmxuXSYUCjD2B5WzejCeM1KAyLTy9gB1D"
+    },
+    {
+      "what": "pool: add liquidity",
+      "tx": "49ziaN6wZFvM4uXdNZxzAD7P9JDjXbJQvTSDkHkzXsErGJ9XEvQpDDKZDcKcEo9uUdXtCP1fAyUsjiE1BgywXiLX"
+    },
+    {
+      "what": "pool: remove half of it",
+      "tx": "2ms7bpf4A4RcQreujvSxMRgszjmntQVdEHSzhsESDKJKKhRABM2gXULXMJqTNrBLkBp8kawdcu3T7A8JtTrxHnKQ"
+    },
+    {
+      "what": "pool: the creator's locked liquidity claims its fees",
+      "tx": "3miAUu5JAbt3o49rv4V1AVpBFRBwSk4GP2CTzDHgpAnWDw4Q2bT3HgBEJevsXzWSXsRThnukS8sfHqmuozRV24Vb"
+    },
+    {
+      "what": "pool: the platform's locked liquidity claims its fees",
+      "tx": "44rAz3cpUsuNW4v8AiamTEX4tKSbfGxmW3xU1pmiWW5atKcZSjuHnkfsTQsN3aX3zgJmt3P18MDfrk94Caomwzni"
+    },
+    {
+      "what": "claim vested tokens",
+      "tx": "5TE15oUbL7g6TLNbTi9HoXGWeJ2mEYLdfuYVXFx1SqJyUqDTy9WgWM61xvecqg5jvyvyYAB2Ms1NygK4ouQf2V6L"
+    }
+  ]
+}
