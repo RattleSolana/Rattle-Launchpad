@@ -465,7 +465,7 @@ then wait sold out, with their funds in the vaults. The CPI buffers in
 `cpi.rt` grew to 24 metas and 24 infos (the heap layout moved; SCRATCH
 is now HEAP + 2560).
 
-## Token-2022 launch tokens (design; not built)
+## Token-2022 launch tokens (built on the token-2022 branch; not in the v1 audit scope)
 
 A config may launch its tokens as Token-2022 mints instead of SPL Token
 mints. The quote mint stays an SPL Token mint (as now: a Token-2022 quote
@@ -506,9 +506,9 @@ from a plain wallet):
 **Config.** `fee_mode` bit 8 (256), TOKEN_2022. Allowed with every other
 option, CPMM graduation included (CPMM takes such a mint, with
 Token-2022 as that side's token program: `cpmm_takes_a_token_2022_mint_with_metadata`
-in `tests/tests/v3_cpmm.rs`). Old configs have 0 there. Until the
-program change, the deployed program refuses the bit (BAD_PARAMS); the
-model already describes the target (`ConfigParams::token_2022`).
+in `tests/tests/v3_cpmm.rs`). Old configs have 0 there. The program on
+main (and on devnet) refuses the bit (BAD_PARAMS); the token-2022
+branch's accepts it.
 
 **Metadata policy.** As now: 0 immutable (the update authority is set to
 none at launch), 1 the creator, 2 the partner (the metadata's update
@@ -517,8 +517,12 @@ own (`updating_field`), signed by that authority directly; the
 launchpad isn't involved after launch.
 
 **Accounts and programs.** The base vault, the holder vault and pool v3's
-base vault are Token-2022 accounts (165 bytes) for these launches. Every
-instruction that moves base tokens names the base token program:
+base vault are Token-2022 accounts (165 bytes) for these launches.
+Holders' accounts may be longer: a wallet's associated account carries
+ImmutableOwner (170 bytes), and a holder may add more; a Token-2022
+account longer than 165 bytes is taken when byte 165, the account type,
+is 2 (an account). Every instruction that moves base tokens names the
+base token program:
 - launch takes 11 accounts (12 with the partner for policy 2): curve w s,
   config, creator w s, mint w, authority, base vault w, quote vault w,
   quote mint, **Token-2022**, system, token (SPL Token, for the quote
@@ -535,6 +539,14 @@ instruction that moves base tokens names the base token program:
 
 The programs check it: Token-2022 for a TOKEN_2022 config, SPL Token
 otherwise, and every base token account's owner and mint against it.
+Where there's no config account, the vault decides: holder_unstake
+takes the program that owns the holder vault (at its checked address;
+SPL Token or Token-2022), and pool v3, which has no config, treats a
+pool whose base vault (at its checked address) is Token-2022's as a
+Token-2022 launch's, and at open takes the base mint's own program.
+graduate_cpmm and claim_cpmm_fees pass CPMM each mint's program, and
+the authority's base account for CPMM fees is its associated account
+under Token-2022.
 
 **What a holder's own account can do.** Token-2022 lets a holder put
 extensions on their own token account. Two can make that holder's own
@@ -551,14 +563,15 @@ uri)`.
 `token_2022_*` and `random_*token_2022*`): the attack and model suites
 run again with Token-2022 launch tokens (`as_token_2022`), and the
 matrix now also tries SPL Token for Token-2022 and back in every token
-slot, for both kinds of launch. Planned coverage:
+slot, for both kinds of launch. Covered:
 launches on a TOKEN_2022 config for both quote kinds, the mint's
 extensions and size, metadata under each policy, every base-moving
 instruction with the right program and with each substitution (SPL
 Token for Token-2022 and back, another Token-2022 mint, a 165-byte
 account of another program), a full life (trades, sell-out, both
 graduation paths, vesting, base fees, holder rewards, pool v3 and CPMM),
-and a holder account with CPI Guard refused only for its owner.
+wallets' associated accounts (170 bytes) in trades, referrals and
+claims, and a holder account with CPI Guard refused only for its owner.
 
 ## Vesting
 

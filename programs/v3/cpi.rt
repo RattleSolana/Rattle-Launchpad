@@ -248,13 +248,18 @@ pub fn rent(space: u64) -> u64 {
     rent_minimum(space)
 }
 
-/// Checks that `acc` is an initialized SPL token account (not frozen) of
-/// the mint whose key is at `mint`; returns 0 or an error.
+/// Checks that `acc` is an initialized token account (not frozen) of the
+/// token program whose id is at `token_id` and of the mint whose key is at
+/// `mint`; returns 0 or an error. A Token-2022 account may carry its own
+/// extensions (an associated account has ImmutableOwner): then it is
+/// longer, with the account type (2, an account) after the 165 bytes.
 pub fn token_account_of(acc: u64, mint: u64, token_id: u64) -> u64 {
     if !key_eq(acc + ACC_OWNER, token_id) {
         return NOT_OWNED;
     }
-    if load_u64(acc + ACC_DATA_LEN) != TOKEN_ACCOUNT_SIZE {
+    let len = load_u64(acc + ACC_DATA_LEN);
+    // (SPL Token's accounts are never longer.)
+    if len != TOKEN_ACCOUNT_SIZE && (len < TOKEN_ACCOUNT_SIZE + 1 || load_u8(acc + ACC_DATA + TOKEN_ACCOUNT_SIZE) != 2) {
         return BAD_TOKEN_ACCOUNT;
     }
     let d = acc + ACC_DATA;
@@ -278,7 +283,13 @@ pub fn token_amount(acc: u64) -> u64 {
 /// `payer`. If someone already sent SOL to the address, CreateAccount
 /// would fail, so this tops it up instead, then allocates and assigns it.
 pub fn create_at_address(payer: u64, acc: u64, system: u64, owner: u64, space: u64, n_seeds: u64) -> u64 {
-    let lamports = rent(space);
+    create_funded(payer, acc, system, owner, space, rent(space), n_seeds)
+}
+
+/// As `create_at_address`, funded with `lamports` (at least the rent for
+/// `space`): for an account its program will grow, such as a Token-2022
+/// mint that gets its metadata after it is created.
+pub fn create_funded(payer: u64, acc: u64, system: u64, owner: u64, space: u64, lamports: u64, n_seeds: u64) -> u64 {
     let have = load_u64(acc + ACC_LAMPORTS);
     if have == 0 {
         // CreateAccount { lamports, space, owner }.

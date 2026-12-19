@@ -33,6 +33,7 @@ const SOURCE_HASH: [u8; 32] = *b"0123456789abcdef0123456789abcdef";
 // Error codes (programs/v3/cpi.rt).
 const WRONG_ACCOUNT_COUNT: u32 = 2;
 const NOT_OWNED: u32 = 4;
+const BAD_TOKEN_ACCOUNT: u32 = 30;
 const NOT_SIGNER: u32 = 5;
 const ALREADY_INITIALIZED: u32 = 8;
 const WRONG_OWNER: u32 = 11;
@@ -130,7 +131,7 @@ impl Launch {
             authority: pda(&[b"authority", curve.as_ref()], &p),
             base_vault: pda(&[b"base", curve.as_ref()], &p),
             quote_vault: pda(&[b"quote", curve.as_ref()], &p),
-            t22: false,
+            t22: T22_MODE.with(|m| m.get()),
         }
     }
 
@@ -895,7 +896,7 @@ fn random_launches_match_the_model() {
 /// correctly refused it). The harness now skips such adds.
 #[test]
 fn random_launches_with_a_drained_provider_match_the_model() {
-    random_launches(false, 0x7633_2022);
+    random_launches(false, false, 0x7633_2022);
 }
 
 /// The same, quoted in wrapped SOL: SPL Token's native accounts move
@@ -1406,7 +1407,10 @@ fn trades_refuse_every_substitution() {
         for (i, wrong) in [(3usize, t2.base), (4, other_quote), (4, other_base), (9, other_base)] {
             let mut bad = ix.clone();
             bad.accounts[i].pubkey = wrong;
-            assert_eq!(code(&env.send(&[bad], &[&kp])), Some(22), "{kind:?}: account {i} of the wrong mint");
+            // Of the wrong mint; or first, of the other token program.
+            let program = if i == 4 { l.base_program() } else { token_program() };
+            let want = if env.svm.get_account(&wrong).unwrap().owner == program { 22 } else { NOT_OWNED };
+            assert_eq!(code(&env.send(&[bad], &[&kp])), Some(want), "{kind:?}: account {i} of the wrong mint");
         }
     }
 }
@@ -1480,10 +1484,13 @@ fn the_leftover_goes_only_to_the_receiver() {
     expect_code(env.send(&[ix], &[&payer]), WRONG_OWNER, "the leftover to someone else");
 }
 
-fn spl_transfer(from: &Address, to: &Address, owner: &Address, amount: u64) -> Instruction {
+/// A token Transfer (3) from `from`, by its own token program (SPL Token
+/// or Token-2022).
+fn spl_transfer(env: &Env, from: &Address, to: &Address, owner: &Address, amount: u64) -> Instruction {
     let mut data = vec![3u8];
     data.extend_from_slice(&amount.to_le_bytes());
-    ix(token_program(), data, vec![AccountMeta::new(*from, false), AccountMeta::new(*to, false), AccountMeta::new_readonly(*owner, true)])
+    let program = env.svm.get_account(from).map_or(token_program(), |a| a.owner);
+    ix(program, data, vec![AccountMeta::new(*from, false), AccountMeta::new(*to, false), AccountMeta::new_readonly(*owner, true)])
 }
 
 /// Base tokens sent straight to a curve's base vault sit outside its books:
@@ -1495,7 +1502,7 @@ fn spl_transfer(from: &Address, to: &Address, owner: &Address, amount: u64) -> I
 fn base_tokens_donated_to_the_curve_do_not_block_trading() {
     let mut env = Env::new();
     let (l, _, _, t, _) = two_launches(&mut env);
-    env.send(&[spl_transfer(&t.base, &l.base_vault, &t.kp.pubkey(), 1)], &[&t.kp]).unwrap();
+    env.send(&[spl_transfer(&env, &t.base, &l.base_vault, &t.kp.pubkey(), 1)], &[&t.kp]).unwrap();
     env.trade(&l, Kind::BuyExactIn, &t, 1_000_000_000, 0, None).unwrap();
     env.trade(&l, Kind::SellExactIn, &t, 1_000_000_000, 0, None).unwrap();
     let c = Config::new(simple_params()).unwrap();
@@ -1508,13 +1515,13 @@ fn base_tokens_donated_to_the_curve_do_not_block_graduation_or_vesting() {
     let mut env = Env::new();
     let (l, _, creator, t, _) = two_launches(&mut env);
     sell_out(&mut env, &l, &t);
-    env.send(&[spl_transfer(&t.base, &l.base_vault, &t.kp.pubkey(), 7)], &[&t.kp]).unwrap();
+    env.send(&[spl_transfer(&env, &t.base, &l.base_vault, &t.kp.pubkey(), 7)], &[&t.kp]).unwrap();
     let payer = env.user();
     let left = env.token_account(&l.mint, &env.leftover.pubkey(), 0);
     let ix = env.graduate_ix(&l, &payer.pubkey(), &left);
     env.send(&[ix], &[&payer]).unwrap();
     // More after graduation; vesting still pays out, in full.
-    env.send(&[spl_transfer(&t.base, &l.base_vault, &t.kp.pubkey(), 3)], &[&t.kp]).unwrap();
+    env.send(&[spl_transfer(&env, &t.base, &l.base_vault, &t.kp.pubkey(), 3)], &[&t.kp]).unwrap();
     env.warp(10_000_000);
     let cb = env.token_account(&l.mint, &creator.pubkey(), 0);
     env.send(&[env.vest_ix(&l, &creator.pubkey(), &cb)], &[&creator]).unwrap();
@@ -1844,13 +1851,16 @@ fn base_fee_trades_refuse_every_substitution() {
         let ix = env.trade_ix(&l, kind, &t, a, b, Some(referrer));
         let alt = env.trade_ix(&l2, kind, &t2, a, b, Some(referrer2));
         matrix(&mut env, &ix, &alt, &[&kp], &[3, 4, 9], &format!("base fees {kind:?}"));
+        // Of the wrong mint; or first, of the other token program.
+        let program = if buy { l.base_program() } else { token_program() };
+        let want = |env: &Env, a: &Address| if env.svm.get_account(a).unwrap().owner == program { 22 } else { NOT_OWNED };
         let mut bad = ix.clone();
         bad.accounts[9].pubkey = wrong;
-        assert_eq!(code(&env.send(&[bad], &[&kp])), Some(22), "{kind:?}: a referrer of the wrong mint");
+        assert_eq!(code(&env.send(&[bad], &[&kp])), Some(want(&env, &wrong)), "{kind:?}: a referrer of the wrong mint");
         // Another launch's tokens don't do either.
         let mut bad = ix.clone();
         bad.accounts[9].pubkey = base_ref2;
-        assert_eq!(code(&env.send(&[bad], &[&kp])), Some(22), "{kind:?}: a referrer of another launch's mint");
+        assert_eq!(code(&env.send(&[bad], &[&kp])), Some(want(&env, &base_ref2)), "{kind:?}: a referrer of another launch's mint");
     }
     // The base vault itself as the referrer: the share would never leave it.
     let mut bad = env.trade_ix(&l, Kind::BuyExactIn, &t, 1_000_000_000, 0, None);
@@ -1873,7 +1883,9 @@ fn base_fee_claims_refuse_every_substitution() {
     expect_code(env.send(&[ix], &[&creator]), NOTHING_TO_CLAIM, "claiming base fees twice");
     // Into an account of the wrong mint.
     let quote_acc = env.token_account(&q, &creator.pubkey(), 0);
-    expect_code(env.send(&[env.base_claim_ix(&l2, 10, &creator.pubkey(), &quote_acc)], &[&creator]), 22, "base fees into a quote account");
+    // A quote account: of the wrong mint, or for a Token-2022 launch, first of the wrong program.
+    let want = if l2.t22 { NOT_OWNED } else { 22 };
+    expect_code(env.send(&[env.base_claim_ix(&l2, 10, &creator.pubkey(), &quote_acc)], &[&creator]), want, "base fees into a quote account");
     // Only the creator, and only the platform.
     let mallory = env.user();
     let mb = env.token_account(&l2.mint, &mallory.pubkey(), 0);
@@ -1900,7 +1912,7 @@ fn base_fees_survive_graduation_and_donations() {
     // Someone sends tokens to the base vault: outside the books.
     let donor = env.token_account(&l.mint, &t.kp.pubkey(), 0);
     let have = env.amount(&t.base);
-    env.send(&[spl_transfer(&t.base, &l.base_vault, &t.kp.pubkey(), have / 2)], &[&t.kp]).unwrap();
+    env.send(&[spl_transfer(&env, &t.base, &l.base_vault, &t.kp.pubkey(), have / 2)], &[&t.kp]).unwrap();
     let _ = donor;
     // Sell out with an exact-in buy (an exact-out one can't name the last
     // tokens after the fee); graduate; then everyone claims.
@@ -2091,7 +2103,7 @@ impl Env {
     fn holder(&mut self, l: &Launch, from: &Trader, base: u64) -> Holder {
         let t = self.trader(l, 1 << 50);
         let kp = from.kp.insecure_clone();
-        self.send(&[spl_transfer(&from.base, &t.base, &from.kp.pubkey(), base)], &[&kp]).unwrap();
+        self.send(&[spl_transfer(self, &from.base, &t.base, &from.kp.pubkey(), base)], &[&kp]).unwrap();
         let lp = self.token_account(&lp_keys(l).mint, &t.kp.pubkey(), 0);
         Holder { t, lp }
     }
@@ -2233,7 +2245,7 @@ fn lp_rules_hold() {
     let payer = env.user();
     // An old-style position, from before LP.
     let early = env.trader(&l, 1 << 50);
-    env.send(&[spl_transfer(&t.base, &early.base, &t.kp.pubkey(), 1 << 45)], &[&t.kp]).unwrap();
+    env.send(&[spl_transfer(&env, &t.base, &early.base, &t.kp.pubkey(), 1 << 45)], &[&t.kp]).unwrap();
     env.send(&[env.add_ix(&l, &early, 1 << 34, 1 << 45, 0)], &[&early.kp]).unwrap();
     // Before enable_lp, the LP instructions refuse.
     let mint_stub = Address::new_unique();
@@ -2253,7 +2265,7 @@ fn lp_rules_hold() {
     assert_eq!(env.amount(&early_lp), shares);
     // LP is a token: it can change hands, and the new holder redeems it.
     let h = env.holder(&l, &t, 1 << 40);
-    env.send(&[spl_transfer(&early_lp, &h.lp, &early.kp.pubkey(), shares / 2)], &[&early.kp]).unwrap();
+    env.send(&[spl_transfer(&env, &early_lp, &h.lp, &early.kp.pubkey(), shares / 2)], &[&early.kp]).unwrap();
     let q0 = env.amount(&h.t.quote);
     env.send(&[env.remove_lp_ix(&l, &h, shares / 2, 1, 1)], &[&h.t.kp]).unwrap();
     assert!(env.amount(&h.t.quote) > q0, "the new holder redeems what they were sent");
@@ -2262,7 +2274,7 @@ fn lp_rules_hold() {
     expect_code(env.send(&[env.unstake_ix(&l, &p.creator_position, &creator.pubkey(), &to, 1)], &[&creator]), LOCKED, "unstaking locked LP");
     let ch = Holder { t: Trader { kp: creator.insecure_clone(), quote: env.token_account(&env.quote_mint.clone(), &creator.pubkey(), 0), base: env.token_account(&l.mint, &creator.pubkey(), 0) }, lp: to };
     env.send(&[env.add_lp_ix(&l, &h, 1 << 30, 1 << 40, 0)], &[&h.t.kp]).unwrap();
-    env.send(&[spl_transfer(&h.lp, &ch.lp, &h.t.kp.pubkey(), 10)], &[&h.t.kp]).unwrap();
+    env.send(&[spl_transfer(&env, &h.lp, &ch.lp, &h.t.kp.pubkey(), 10)], &[&h.t.kp]).unwrap();
     expect_code(env.send(&[env.stake_ix(&l, &p.creator_position, &ch, 10)], &[&creator]), LOCKED, "staking into a locked position");
     env.send(&[env.swap_ix(&l, &t, 0, 1 << 33, 0)], &[&t.kp]).unwrap();
     env.send(&[env.pool_claim_ix(&l, &p.creator_position, &creator.pubkey(), &ch.t.quote)], &[&creator]).unwrap();
@@ -2272,7 +2284,7 @@ fn lp_rules_hold() {
     expect_code(env.send(&[env.remove_lp_ix(&l, &thief, 1, 0, 0)], &[&thief.t.kp]), WRONG_ADDRESS, "burning staked LP");
     // LP burned outside the pool, or sent to the stake vault, blocks nothing.
     env.send(&[spl_burn(&h.lp, &k.mint, &h.t.kp.pubkey(), 7)], &[&h.t.kp]).unwrap();
-    env.send(&[spl_transfer(&h.lp, &k.vault, &h.t.kp.pubkey(), 5)], &[&h.t.kp]).unwrap();
+    env.send(&[spl_transfer(&env, &h.lp, &k.vault, &h.t.kp.pubkey(), 5)], &[&h.t.kp]).unwrap();
     let hp = position_address(&p.pool, &h.t.kp.pubkey());
     env.send(&[env.stake_ix(&l, &hp, &h, 100)], &[&h.t.kp]).unwrap();
     env.send(&[env.unstake_ix(&l, &hp, &h.t.kp.pubkey(), &h.lp, 40)], &[&h.t.kp]).unwrap();
@@ -3503,7 +3515,7 @@ fn a_pool_created_first_at_cpmms_canonical_address_does_not_block_graduation() {
     let q = env.quote_mint;
     let (_, mint0, _, _, _, _, _) = canonical_cpmm_pool(&l, &q);
     let a_base = env.token_account(&l.mint, &attacker.pubkey(), 0);
-    env.send(&[spl_transfer(&t.base, &a_base, &t.kp.pubkey(), 1_000_000)], &[&t.kp]).unwrap();
+    env.send(&[spl_transfer(&env, &t.base, &a_base, &t.kp.pubkey(), 1_000_000)], &[&t.kp]).unwrap();
     let a_quote = env.token_account(&q, &attacker.pubkey(), 1_000_000);
     let (from0, from1) = if mint0 == l.mint { (a_base, a_quote) } else { (a_quote, a_base) };
     env.send(&[attacker_initialize(&l, &q, &attacker.pubkey(), &from0, &from1, 1_000_000)], &[&attacker]).unwrap();
@@ -3854,4 +3866,90 @@ fn token_2022_cpmm_launch_falls_back_to_pool_v3() {
 #[test]
 fn token_2022_compute_budgets() {
     as_token_2022(compute_budgets);
+}
+
+/// A Token-2022 associated account (ImmutableOwner, 170 bytes) made by the
+/// associated-token program, as wallets make them.
+fn t22_ata(env: &mut Env, owner: &Keypair, mint: &Address) -> Address {
+    let at = ata_of(&owner.pubkey(), mint, &token_2022());
+    let create = ix(ata_program(), vec![0], vec![
+        AccountMeta::new(owner.pubkey(), true),
+        AccountMeta::new(at, false),
+        AccountMeta::new_readonly(owner.pubkey(), false),
+        AccountMeta::new_readonly(*mint, false),
+        AccountMeta::new_readonly(system_program(), false),
+        AccountMeta::new_readonly(token_2022(), false),
+    ]);
+    env.send(&[create], &[owner]).unwrap();
+    at
+}
+
+/// Wallets' associated accounts of a Token-2022 launch's mint carry an
+/// extension (170 bytes): trades, base-fee referrals, claims and holder
+/// stakes take them.
+#[test]
+fn token_2022_associated_accounts_work() {
+    let mut env = Env::new();
+    let mut p = base_fee_params();
+    p.token_2022 = true;
+    let config = env.config(&p);
+    let creator = env.user();
+    let l = env.launch(&config, &creator, 0);
+    let mut t = env.trader(&l, 1 << 62);
+    let kp = t.kp.insecure_clone();
+    t.base = t22_ata(&mut env, &kp, &l.mint);
+    assert_eq!(env.data(&t.base).len(), 170);
+    let referrer = env.user();
+    let ref_base = t22_ata(&mut env, &referrer, &l.mint);
+    env.trade(&l, Kind::BuyExactIn, &t, 1_000_000_000, 0, Some(ref_base)).unwrap();
+    assert!(env.amount(&t.base) > 0 && env.amount(&ref_base) > 0);
+    env.trade(&l, Kind::SellExactIn, &t, env.amount(&t.base) / 2, 0, None).unwrap();
+    let creator_base = t22_ata(&mut env, &creator, &l.mint);
+    env.send(&[env.base_claim_ix(&l, 10, &creator.pubkey(), &creator_base)], &[&creator]).unwrap();
+    assert!(env.amount(&creator_base) > 0);
+    // A Token-2022 account that is a mint, at 170 bytes, is no token account.
+    let mut fake = env.svm.get_account(&t.base).unwrap();
+    fake.data[165] = 1;
+    let fake_key = Address::new_unique();
+    env.svm.set_account(fake_key, fake).unwrap();
+    let mut bad = env.trade_ix(&l, Kind::BuyExactIn, &t, 1_000_000, 0, None);
+    bad.accounts[4].pubkey = fake_key;
+    expect_code(env.send(&[bad], &[&kp]), BAD_TOKEN_ACCOUNT, "an account whose type byte isn't an account's");
+}
+
+/// A holder who turns on CPI Guard for their own account can't sell or
+/// stake from it through the launchpad (they sign a transfer it makes);
+/// buys into it, and everyone else, are unaffected.
+#[test]
+fn token_2022_cpi_guard_stops_only_its_owner() {
+    let mut env = Env::new();
+    let mut p = simple_params();
+    p.token_2022 = true;
+    let config = env.config(&p);
+    let creator = env.user();
+    let l = env.launch(&config, &creator, 0);
+    let mut t = env.trader(&l, 1 << 62);
+    let kp = t.kp.insecure_clone();
+    t.base = t22_ata(&mut env, &kp, &l.mint);
+    let other = env.trader(&l, 1 << 62);
+    env.trade(&l, Kind::BuyExactIn, &t, 1_000_000_000, 0, None).unwrap();
+    env.trade(&l, Kind::BuyExactIn, &other, 1_000_000_000, 0, None).unwrap();
+    // Reallocate (29) for CpiGuard (11), then enable it (34, 0).
+    let mut data = vec![29];
+    data.extend_from_slice(&11u16.to_le_bytes());
+    let realloc = ix(token_2022(), data, vec![
+        AccountMeta::new(t.base, false),
+        AccountMeta::new(kp.pubkey(), true),
+        AccountMeta::new_readonly(system_program(), false),
+        AccountMeta::new_readonly(kp.pubkey(), true),
+    ]);
+    let enable = ix(token_2022(), vec![34, 0], vec![AccountMeta::new(t.base, false), AccountMeta::new_readonly(kp.pubkey(), true)]);
+    env.send(&[realloc, enable], &[&kp]).unwrap();
+    assert!(env.data(&t.base).len() > 170);
+    let amount = env.amount(&t.base) / 2;
+    let r = env.trade(&l, Kind::SellExactIn, &t, amount, 0, None);
+    let e = r.expect_err("a sell from a guarded account");
+    assert!(e.contains("CPI Guard") || e.contains("CpiGuard"), "refused by Token-2022's CPI Guard: {e}");
+    env.trade(&l, Kind::BuyExactIn, &t, 1_000_000_000, 0, None).unwrap();
+    env.trade(&l, Kind::SellExactIn, &other, amount, 0, None).unwrap();
 }

@@ -66,6 +66,14 @@
 //!
 //! With BASE_FEES in the config's fee mode, buys pay their fee in the
 //! tokens bought, and a buy's referrer account is one of the base mint.
+//!
+//! With TOKEN_2022 (fee_mode bit 8) the launch's token is a Token-2022 mint
+//! holding its own metadata (SPEC-v3, Token-2022 launch tokens). Launch
+//! then takes [curve w s, config, creator w s, mint w, authority, base
+//! vault w, quote vault w, quote mint, Token-2022, system, token,
+//! (partner)]; 9, 10, 11, 14 and 15 take Token-2022 in their token slot;
+//! 2–5, 8, 17 and 18 take it as one more account at the very end. `token`
+//! elsewhere stays SPL Token, for the quote.
 
 mod cpi;
 mod ids;
@@ -133,9 +141,10 @@ fn is_address(acc: u64, program_id: u64) -> bool {
     key_eq(CPI_ADDRESS, acc + ACC_KEY)
 }
 
-/// Checks the curve's authority, vaults and the token program.
-fn check_curve_accounts(curve: u64, authority: u64, base_vault: u64, quote_vault: u64, token: u64, program_id: u64) -> u64 {
-    if !key_eq(token + ACC_KEY, token_program_id()) {
+/// Checks the curve's authority, vaults and that `token` is the token
+/// program whose id is at `token_id`.
+fn check_curve_accounts(curve: u64, authority: u64, base_vault: u64, quote_vault: u64, token: u64, token_id: u64, program_id: u64) -> u64 {
+    if !key_eq(token + ACC_KEY, token_id) {
         return WRONG_PROGRAM;
     }
     authority_seeds(curve);
@@ -161,6 +170,28 @@ fn check_curve_accounts(curve: u64, authority: u64, base_vault: u64, quote_vault
         }
     }
     0
+}
+
+/// The base token program of an instruction that moves both tokens: for a
+/// TOKEN_2022 config its last account, which must be Token-2022; else
+/// `token` (SPL Token, as the caller checks). 0 if it isn't right.
+fn base_token_of(input: u64, config: u64, token: u64) -> u64 {
+    if Config::at(config + ACC_DATA).fee_mode & TOKEN_2022 == 0 {
+        return token;
+    }
+    let t = account(input, load_u64(input) - 1);
+    if !key_eq(t + ACC_KEY, token_2022_program_id()) {
+        return 0;
+    }
+    t
+}
+
+/// The id of the config's base token program: Token-2022 or SPL Token.
+fn base_token_id(config: u64) -> u64 {
+    if Config::at(config + ACC_DATA).fee_mode & TOKEN_2022 != 0 {
+        return token_2022_program_id();
+    }
+    token_program_id()
 }
 
 /// Checks the curve and that `config` is its config; returns 0 or an error.
@@ -322,7 +353,7 @@ fn validate_config(c: u64, segs: u64, n: u64) -> u64 {
     let schedule = cfg.fee_mode & FEE_SCHEDULE;
     let flags = cfg.fee_mode & 0xffff;
     let holder_share = holder_share_bps(cfg.fee_mode);
-    if cfg.fee_start_bps > 5_000 || cfg.fee_end_bps > cfg.fee_start_bps || schedule > 2 || flags > (FEE_SCHEDULE | BASE_FEES | REFERRER_ALLOWLIST | GRADUATE_CPMM | BURN_LP) {
+    if cfg.fee_start_bps > 5_000 || cfg.fee_end_bps > cfg.fee_start_bps || schedule > 2 || flags > (FEE_SCHEDULE | BASE_FEES | REFERRER_ALLOWLIST | GRADUATE_CPMM | BURN_LP | TOKEN_2022) {
         return BAD_PARAMS;
     }
     // Bits 32–47: the CPMM AmmConfig index, only with GRADUATE_CPMM (as
@@ -467,6 +498,72 @@ fn create_metadata(data: u64, policy: u64) -> u64 {
     invoke_signed(CPI_IX, CPI_INFOS, infos, CPI_SIGNERS, 1)
 }
 
+// A Token-2022 launch mint: created with the mint (padded to an account's
+// 165 bytes), the account type and the metadata pointer; the metadata
+// adds 4 + 32 + 32 + three 4-byte lengths + 4 bytes and the strings
+// (SPEC-v3, Token-2022 launch tokens).
+const MINT_WITH_POINTER: u64 = 234;
+const T22_MINT_FIXED: u64 = 318;
+
+fn zero32(at: u64) {
+    store_u64(at, 0);
+    store_u64(at + 8, 0);
+    store_u64(at + 16, 0);
+    store_u64(at + 24, 0);
+}
+
+/// Token-2022 InitializeMetadataPointer: nobody may move it; it points at the mint.
+fn t22_init_metadata_pointer(token: u64, mint: u64) -> u64 {
+    store_u8(CPI_DATA, 39);
+    store_u8(CPI_DATA + 1, 0);
+    zero32(CPI_DATA + 2);
+    memcpy(CPI_DATA + 34, mint + ACC_KEY, 32);
+    cpi_meta(0, mint + ACC_KEY, true, false);
+    cpi_info(0, mint);
+    cpi_info(1, token);
+    cpi_call(token + ACC_KEY, 1, 66, 2, 0)
+}
+
+/// The token metadata interface's Initialize, in the mint: name, symbol
+/// and URI from launch's data, update authority `update`, signed by the
+/// mint authority (the curve's authority).
+fn t22_init_metadata(token: u64, mint: u64, update: u64, authority: u64, curve: u64, data: u64) -> u64 {
+    memcpy(META_DATA, b"\xd2\xe1\x1e\xa2\x58\xb8\x4d\x8d".as_ptr(), 8);
+    let mut at = borsh_string(META_DATA + 8, data + 32, load_u64(data + 8));
+    at = borsh_string(at, data + 64, load_u64(data + 16));
+    at = borsh_string(at, data + 80, load_u64(data + 24));
+    cpi_meta(0, mint + ACC_KEY, true, false);
+    cpi_meta(1, update + ACC_KEY, false, false);
+    cpi_meta(2, mint + ACC_KEY, false, false);
+    cpi_meta(3, authority + ACC_KEY, false, true);
+    cpi_info(0, mint);
+    cpi_info(1, update);
+    cpi_info(2, authority);
+    cpi_info(3, token);
+    store_u64(CPI_IX, token + ACC_KEY);
+    store_u64(CPI_IX + 8, CPI_METAS);
+    store_u64(CPI_IX + 16, 4);
+    store_u64(CPI_IX + 24, META_DATA);
+    store_u64(CPI_IX + 32, at - META_DATA);
+    authority_seeds(curve);
+    store_u64(CPI_SIGNERS, CPI_SEEDS);
+    store_u64(CPI_SIGNERS + 8, 3);
+    invoke_signed(CPI_IX, CPI_INFOS, 4, CPI_SIGNERS, 1)
+}
+
+/// The metadata's update authority set to none, by the curve's authority.
+fn t22_remove_update_authority(token: u64, mint: u64, authority: u64, curve: u64) -> u64 {
+    memcpy(CPI_DATA, b"\xd7\xe4\xa6\xe4\x54\x64\x56\x7b".as_ptr(), 8);
+    zero32(CPI_DATA + 8);
+    cpi_meta(0, mint + ACC_KEY, true, false);
+    cpi_meta(1, authority + ACC_KEY, false, true);
+    cpi_info(0, mint);
+    cpi_info(1, authority);
+    cpi_info(2, token);
+    authority_seeds(curve);
+    cpi_call(token + ACC_KEY, 2, 40, 3, 3)
+}
+
 /// Finds the curve's program address `name`, checks it is `acc`, and keeps
 /// its bump at `bump_offset`; leaves seeds 0..3 set for signing.
 fn find_curve_address(curve: u64, acc: u64, name: u64, name_len: u64, bump_offset: u64, program_id: u64) -> u64 {
@@ -486,7 +583,7 @@ fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     if data_len != 280 {
         return BAD_DATA;
     }
-    if count < 12 {
+    if count < 11 {
         return WRONG_ACCOUNT_COUNT;
     }
     let curve = account(input, 0);
@@ -497,18 +594,29 @@ fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     let base_vault = account(input, 5);
     let quote_vault = account(input, 6);
     let quote_mint = account(input, 7);
+    // Slot 8: Metaplex's metadata account, or Token-2022 for a Token-2022
+    // launch (whose metadata is in the mint; slot 11, the metadata
+    // program, isn't there).
     let metadata = account(input, 8);
     let system = account(input, 9);
     let token = account(input, 10);
-    let meta_program = account(input, 11);
     let e = program_account(config, program_id, CONFIG_MAGIC, CONFIG_SIZE);
     if e != 0 {
         return e;
     }
     let c = config + ACC_DATA;
     let cfg = Config::at(c);
-    let mut policy = cfg.metadata_policy;
+    let t22 = cfg.fee_mode & TOKEN_2022 != 0;
+    let mut base_token = token;
+    let mut meta_program = metadata;
     let mut expected: u64 = 12;
+    if t22 {
+        base_token = metadata;
+        expected = 11;
+    } else {
+        meta_program = account(input, 11);
+    }
+    let mut policy = cfg.metadata_policy;
     if policy == 2 {
         if key_eq(creator + ACC_KEY, cfg.partner.as_ptr()) {
             // The partner launching on its own config: "the partner may
@@ -528,7 +636,8 @@ fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
         store_u64(LAUNCH_ACCOUNTS + i * 8, account(input, i));
         i += 1;
     }
-    if policy == 2 && !key_eq(account(input, 12) + ACC_KEY, cfg.partner.as_ptr()) {
+    let partner = account(input, count - 1);
+    if policy == 2 && !key_eq(partner + ACC_KEY, cfg.partner.as_ptr()) {
         return WRONG_ADDRESS;
     }
     // The curve: a blank account of this program's, signed for, so nobody
@@ -542,16 +651,16 @@ fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     if !signer(curve) || !signer(creator) {
         return NOT_SIGNER;
     }
-    if !writable(curve) || !writable(creator) || !writable(mint) || !writable(base_vault) || !writable(quote_vault) || !writable(metadata) {
+    if !writable(curve) || !writable(creator) || !writable(mint) || !writable(base_vault) || !writable(quote_vault) || (!t22 && !writable(metadata)) {
         return NOT_WRITABLE;
     }
     if load_u64(curve + ACC_DATA) != 0 {
         return ALREADY_INITIALIZED;
     }
-    if !key_eq(system + ACC_KEY, system_program_id())
-        || !key_eq(token + ACC_KEY, token_program_id())
-        || !key_eq(meta_program + ACC_KEY, metadata_program_id())
-    {
+    if !key_eq(system + ACC_KEY, system_program_id()) || !key_eq(token + ACC_KEY, token_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    if (t22 && !key_eq(base_token + ACC_KEY, token_2022_program_id())) || (!t22 && !key_eq(meta_program + ACC_KEY, metadata_program_id())) {
         return WRONG_PROGRAM;
     }
     if !key_eq(quote_mint + ACC_KEY, cfg.quote_mint.as_ptr()) {
@@ -574,22 +683,34 @@ fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     if find_curve_address(curve, mint, "mint".as_ptr(), 4, CURVE_MINT_BUMP, program_id) != 0 {
         return WRONG_ADDRESS;
     }
-    let e = create_at_address(creator, mint, system, token + ACC_KEY, MINT_SIZE, 3);
-    if e != 0 {
-        return e;
+    if t22 {
+        // Funded for its size once the metadata is in it, which Token-2022
+        // reallocates it to; only the pointer is there before InitializeMint2.
+        let e = create_funded(creator, mint, system, base_token + ACC_KEY, MINT_WITH_POINTER, rent(T22_MINT_FIXED + name_len + symbol_len + uri_len), 3);
+        if e != 0 {
+            return e;
+        }
+        if t22_init_metadata_pointer(base_token, mint) != 0 {
+            return CALL_FAILED;
+        }
+    } else {
+        let e = create_at_address(creator, mint, system, token + ACC_KEY, MINT_SIZE, 3);
+        if e != 0 {
+            return e;
+        }
     }
-    if token_init_mint(token, mint, cfg.token_decimals, authority + ACC_KEY) != 0 {
+    if token_init_mint(base_token, mint, cfg.token_decimals, authority + ACC_KEY) != 0 {
         return CALL_FAILED;
     }
     // The vaults, ("base", curve) and ("quote", curve), owned by the authority.
     if find_curve_address(curve, base_vault, "base".as_ptr(), 4, CURVE_BASE_BUMP, program_id) != 0 {
         return WRONG_ADDRESS;
     }
-    let e = create_at_address(creator, base_vault, system, token + ACC_KEY, TOKEN_ACCOUNT_SIZE, 3);
+    let e = create_at_address(creator, base_vault, system, base_token + ACC_KEY, TOKEN_ACCOUNT_SIZE, 3);
     if e != 0 {
         return e;
     }
-    if token_init_account(token, base_vault, mint, authority + ACC_KEY) != 0 {
+    if token_init_account(base_token, base_vault, mint, authority + ACC_KEY) != 0 {
         return CALL_FAILED;
     }
     if find_curve_address(curve, quote_vault, "quote".as_ptr(), 5, CURVE_QUOTE_BUMP, program_id) != 0 {
@@ -604,25 +725,43 @@ fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     }
     // The whole supply, into the base vault.
     authority_seeds(curve);
-    if token_mint_to(token, mint, base_vault, authority, cfg.total_supply, 3) != 0 {
+    if token_mint_to(base_token, mint, base_vault, authority, cfg.total_supply, 3) != 0 {
         return CALL_FAILED;
     }
-    // The metadata, at ("metadata", metadata program, mint) under that program.
-    cpi_seed(0, "metadata".as_ptr(), 8);
-    cpi_seed(1, metadata_program_id(), 32);
-    cpi_seed(2, mint + ACC_KEY, 32);
-    if try_find_program_address(CPI_SEEDS, 3, metadata_program_id(), CPI_ADDRESS, CPI_BUMP) != 0 {
-        return WRONG_ADDRESS;
-    }
-    if !key_eq(CPI_ADDRESS, metadata + ACC_KEY) {
-        return WRONG_ADDRESS;
-    }
-    if create_metadata(data, policy) != 0 {
-        return CALL_FAILED;
+    if t22 {
+        // The metadata, in the mint: the update authority by policy (the
+        // authority, then nobody, for policy 0).
+        let mut update = authority;
+        if policy == 1 {
+            update = creator;
+        }
+        if policy == 2 {
+            update = partner;
+        }
+        if t22_init_metadata(base_token, mint, update, authority, curve, data) != 0 {
+            return CALL_FAILED;
+        }
+        if policy == 0 && t22_remove_update_authority(base_token, mint, authority, curve) != 0 {
+            return CALL_FAILED;
+        }
+    } else {
+        // The metadata, at ("metadata", metadata program, mint) under that program.
+        cpi_seed(0, "metadata".as_ptr(), 8);
+        cpi_seed(1, metadata_program_id(), 32);
+        cpi_seed(2, mint + ACC_KEY, 32);
+        if try_find_program_address(CPI_SEEDS, 3, metadata_program_id(), CPI_ADDRESS, CPI_BUMP) != 0 {
+            return WRONG_ADDRESS;
+        }
+        if !key_eq(CPI_ADDRESS, metadata + ACC_KEY) {
+            return WRONG_ADDRESS;
+        }
+        if create_metadata(data, policy) != 0 {
+            return CALL_FAILED;
+        }
     }
     // Nothing can ever mint again.
     authority_seeds(curve);
-    if token_remove_mint_authority(token, mint, authority, 3) != 0 {
+    if token_remove_mint_authority(base_token, mint, authority, 3) != 0 {
         return CALL_FAILED;
     }
 
@@ -643,8 +782,8 @@ fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
 // --------------------------------------------------------------- trading
 
 fn trade(input: u64, data: u64, data_len: u64, program_id: u64, kind: u64) -> u64 {
-    let count = load_u64(input);
-    if count != 9 && count != 10 && count != 11 {
+    let mut count = load_u64(input);
+    if count < 9 || count > 12 {
         return WRONG_ACCOUNT_COUNT;
     }
     if data_len != 24 {
@@ -659,18 +798,30 @@ fn trade(input: u64, data: u64, data_len: u64, program_id: u64, kind: u64) -> u6
     let quote_vault = account(input, 6);
     let authority = account(input, 7);
     let token = account(input, 8);
-    let mut referrer: u64 = 0;
-    if count >= 10 {
-        referrer = account(input, 9);
-    }
     let e = check_curve_and_config(curve, config, program_id);
     if e != 0 {
         return e;
     }
+    // A Token-2022 launch's base token program is the last account; the
+    // optional referrer and entry come before it.
+    let base_token = base_token_of(input, config, token);
+    if base_token == 0 {
+        return WRONG_PROGRAM;
+    }
+    if base_token != token {
+        count -= 1;
+    }
+    if count < 9 || count > 11 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    let mut referrer: u64 = 0;
+    if count >= 10 {
+        referrer = account(input, 9);
+    }
     if !signer(trader) {
         return NOT_SIGNER;
     }
-    let e = check_curve_accounts(curve, authority, base_vault, quote_vault, token, program_id);
+    let e = check_curve_accounts(curve, authority, base_vault, quote_vault, token, token_program_id(), program_id);
     if e != 0 {
         return e;
     }
@@ -687,7 +838,7 @@ fn trade(input: u64, data: u64, data_len: u64, program_id: u64, kind: u64) -> u6
     } else if count == 11 {
         return WRONG_ACCOUNT_COUNT;
     }
-    trade_core(kind, load_u64(data + 8), load_u64(data + 16), curve, config, trader, trader_quote, trader_base, base_vault, quote_vault, authority, token, referrer)
+    trade_core(kind, load_u64(data + 8), load_u64(data + 16), curve, config, trader, trader_quote, trader_base, base_vault, quote_vault, authority, token, base_token, referrer)
 }
 
 /// A trade of `kind` with the instruction's numbers `a` and `b`, after the
@@ -705,6 +856,7 @@ fn trade_core(
     quote_vault: u64,
     authority: u64,
     token: u64,
+    base_token: u64,
     referrer: u64,
 ) -> u64 {
     let c = config + ACC_DATA;
@@ -718,7 +870,7 @@ fn trade_core(
     if e != 0 {
         return e;
     }
-    let e = token_account_of(trader_base, cur.mint.as_ptr(), token_program_id());
+    let e = token_account_of(trader_base, cur.mint.as_ptr(), base_token + ACC_KEY);
     if e != 0 {
         return e;
     }
@@ -730,10 +882,12 @@ fn trade_core(
             return NOT_WRITABLE;
         }
         let mut referral_mint = cfg.quote_mint.as_ptr();
+        let mut referral_token = token;
         if fee_in_base {
             referral_mint = cur.mint.as_ptr();
+            referral_token = base_token;
         }
-        let e = token_account_of(referrer, referral_mint, token_program_id());
+        let e = token_account_of(referrer, referral_mint, referral_token + ACC_KEY);
         if e != 0 {
             return e;
         }
@@ -883,12 +1037,12 @@ fn trade_core(
             return CALL_FAILED;
         }
         authority_seeds(curve);
-        if token_transfer(token, base_vault, trader_base, authority, net, 3) != 0 {
+        if token_transfer(base_token, base_vault, trader_base, authority, net, 3) != 0 {
             return CALL_FAILED;
         }
         if referral > 0 {
             authority_seeds(curve);
-            if token_transfer(token, base_vault, referrer, authority, referral, 3) != 0 {
+            if token_transfer(base_token, base_vault, referrer, authority, referral, 3) != 0 {
                 return CALL_FAILED;
             }
         }
@@ -907,7 +1061,7 @@ fn trade_core(
             return CALL_FAILED;
         }
         authority_seeds(curve);
-        if token_transfer(token, base_vault, trader_base, authority, tokens, 3) != 0 {
+        if token_transfer(base_token, base_vault, trader_base, authority, tokens, 3) != 0 {
             return CALL_FAILED;
         }
         if new_sold == cfg.sale_amount {
@@ -916,7 +1070,7 @@ fn trade_core(
             log("sold out");
         }
     } else {
-        if token_transfer(token, trader_base, base_vault, trader, tokens, 0) != 0 {
+        if token_transfer(base_token, trader_base, base_vault, trader, tokens, 0) != 0 {
             return CALL_FAILED;
         }
         authority_seeds(curve);
@@ -960,7 +1114,7 @@ fn claim_fees(input: u64, data_len: u64, program_id: u64, creator_side: bool) ->
     if e != 0 {
         return e;
     }
-    let e = check_curve_accounts(curve, authority, 0, quote_vault, token, program_id);
+    let e = check_curve_accounts(curve, authority, 0, quote_vault, token, token_program_id(), program_id);
     if e != 0 {
         return e;
     }
@@ -1021,7 +1175,7 @@ fn claim_vesting(input: u64, data_len: u64, program_id: u64) -> u64 {
     if e != 0 {
         return e;
     }
-    let e = check_curve_accounts(curve, authority, base_vault, 0, token, program_id);
+    let e = check_curve_accounts(curve, authority, base_vault, 0, token, base_token_id(config), program_id);
     if e != 0 {
         return e;
     }
@@ -1036,7 +1190,7 @@ fn claim_vesting(input: u64, data_len: u64, program_id: u64) -> u64 {
     if !writable(creator_base) {
         return NOT_WRITABLE;
     }
-    let e = token_account_of(creator_base, cur.mint.as_ptr(), token_program_id());
+    let e = token_account_of(creator_base, cur.mint.as_ptr(), token + ACC_KEY);
     if e != 0 {
         return e;
     }
@@ -1091,7 +1245,7 @@ fn claim_base_fees(input: u64, data_len: u64, program_id: u64, creator_side: boo
     if e != 0 {
         return e;
     }
-    let e = check_curve_accounts(curve, authority, base_vault, 0, token, program_id);
+    let e = check_curve_accounts(curve, authority, base_vault, 0, token, base_token_id(config), program_id);
     if e != 0 {
         return e;
     }
@@ -1107,7 +1261,7 @@ fn claim_base_fees(input: u64, data_len: u64, program_id: u64, creator_side: boo
     if !writable(claimer_base) {
         return NOT_WRITABLE;
     }
-    let e = token_account_of(claimer_base, cur.mint.as_ptr(), token_program_id());
+    let e = token_account_of(claimer_base, cur.mint.as_ptr(), token + ACC_KEY);
     if e != 0 {
         return e;
     }
@@ -1137,7 +1291,8 @@ fn claim_base_fees(input: u64, data_len: u64, program_id: u64, creator_side: boo
 // ------------------------------------------------------------ graduation
 
 fn graduate(input: u64, data_len: u64, program_id: u64) -> u64 {
-    if load_u64(input) != 18 {
+    let count = load_u64(input);
+    if count != 18 && count != 19 {
         return WRONG_ACCOUNT_COUNT;
     }
     if data_len != 8 {
@@ -1159,9 +1314,18 @@ fn graduate(input: u64, data_len: u64, program_id: u64) -> u64 {
     if e != 0 {
         return e;
     }
-    let e = check_curve_accounts(curve, authority, base_vault, quote_vault, token, program_id);
+    let e = check_curve_accounts(curve, authority, base_vault, quote_vault, token, token_program_id(), program_id);
     if e != 0 {
         return e;
+    }
+    // A Token-2022 launch's base token program, last (19 accounts).
+    let base_token = base_token_of(input, config, token);
+    if base_token == 0 {
+        return WRONG_PROGRAM;
+    }
+    let t22 = base_token != token;
+    if count != 18 + t22 as u64 {
+        return WRONG_ACCOUNT_COUNT;
     }
     let c = config + ACC_DATA;
     let cfg = Config::at(c);
@@ -1192,7 +1356,7 @@ fn graduate(input: u64, data_len: u64, program_id: u64) -> u64 {
     if !writable(leftover_account) {
         return NOT_WRITABLE;
     }
-    let e = token_account_of(leftover_account, cur.mint.as_ptr(), token_program_id());
+    let e = token_account_of(leftover_account, cur.mint.as_ptr(), base_token + ACC_KEY);
     if e != 0 {
         return e;
     }
@@ -1255,8 +1419,11 @@ fn graduate(input: u64, data_len: u64, program_id: u64) -> u64 {
     cpi_info(14, system);
     cpi_info(15, token);
     cpi_info(16, pool_program);
+    // A Token-2022 launch's pool takes the base token program last too.
+    cpi_meta(16, base_token + ACC_KEY, false, false);
+    cpi_info(17, base_token);
     authority_seeds(curve);
-    if cpi_call(pool_program + ACC_KEY, 16, 24, 17, 3) != 0 {
+    if cpi_call(pool_program + ACC_KEY, 16 + t22 as u64, 24, 17 + t22 as u64, 3) != 0 {
         return CALL_FAILED;
     }
     // The pool took exactly its share.
@@ -1268,7 +1435,7 @@ fn graduate(input: u64, data_len: u64, program_id: u64) -> u64 {
     }
     if leftover > 0 {
         authority_seeds(curve);
-        if token_transfer(token, base_vault, leftover_account, authority, leftover, 3) != 0 {
+        if token_transfer(base_token, base_vault, leftover_account, authority, leftover, 3) != 0 {
             return CALL_FAILED;
         }
     }
@@ -1355,7 +1522,8 @@ fn token_burn(token: u64, acc: u64, mint: u64, authority: u64, amount: u64, n_se
 ///    cpmm authority, pool state w, lp mint w, lp account w, pool vault 0 w,
 ///    pool vault 1 w, create-pool fee receiver w, observation w, associated token program]
 fn graduate_cpmm(input: u64, data_len: u64, program_id: u64) -> u64 {
-    if load_u64(input) != 22 {
+    let count = load_u64(input);
+    if count != 22 && count != 23 {
         return WRONG_ACCOUNT_COUNT;
     }
     if data_len != 8 {
@@ -1387,9 +1555,18 @@ fn graduate_cpmm(input: u64, data_len: u64, program_id: u64) -> u64 {
     if e != 0 {
         return e;
     }
-    let e = check_curve_accounts(curve, authority, base_vault, quote_vault, token, program_id);
+    let e = check_curve_accounts(curve, authority, base_vault, quote_vault, token, token_program_id(), program_id);
     if e != 0 {
         return e;
+    }
+    // A Token-2022 launch's base token program, last (23 accounts).
+    let base_token = base_token_of(input, config, token);
+    if base_token == 0 {
+        return WRONG_PROGRAM;
+    }
+    let t22 = base_token != token;
+    if count != 22 + t22 as u64 {
+        return WRONG_ACCOUNT_COUNT;
     }
     let c = config + ACC_DATA;
     let cfg = Config::at(c);
@@ -1425,11 +1602,15 @@ fn graduate_cpmm(input: u64, data_len: u64, program_id: u64) -> u64 {
     let mut mint_1 = quote_mint;
     let mut from_0 = base_vault;
     let mut from_1 = quote_vault;
+    let mut token_0 = base_token;
+    let mut token_1 = token;
     if key_lt(quote_mint + ACC_KEY, mint + ACC_KEY) {
         mint_0 = quote_mint;
         mint_1 = mint;
         from_0 = quote_vault;
         from_1 = base_vault;
+        token_0 = token;
+        token_1 = base_token;
     }
     let e = check_cpmm_accounts(cfg.fee_mode, cpmm, amm_config, cpmm_authority, pool, mint_0, mint_1, pool_vault_0, pool_vault_1);
     if e != 0 {
@@ -1468,7 +1649,7 @@ fn graduate_cpmm(input: u64, data_len: u64, program_id: u64) -> u64 {
     }
     // The leftover goes to an account of the base mint owned by the
     // config's leftover receiver.
-    let e = token_account_of(leftover_account, cur.mint.as_ptr(), token_program_id());
+    let e = token_account_of(leftover_account, cur.mint.as_ptr(), base_token + ACC_KEY);
     if e != 0 {
         return e;
     }
@@ -1523,9 +1704,10 @@ fn graduate_cpmm(input: u64, data_len: u64, program_id: u64) -> u64 {
     cpi_meta(11, pool_vault_1 + ACC_KEY, true, false);
     cpi_meta(12, fee_receiver + ACC_KEY, true, false);
     cpi_meta(13, observation + ACC_KEY, true, false);
+    // The LP's token program (SPL Token), then each mint's.
     cpi_meta(14, token + ACC_KEY, false, false);
-    cpi_meta(15, token + ACC_KEY, false, false);
-    cpi_meta(16, token + ACC_KEY, false, false);
+    cpi_meta(15, token_0 + ACC_KEY, false, false);
+    cpi_meta(16, token_1 + ACC_KEY, false, false);
     cpi_meta(17, ata_program + ACC_KEY, false, false);
     cpi_meta(18, system + ACC_KEY, false, false);
     cpi_info(0, authority);
@@ -1546,6 +1728,7 @@ fn graduate_cpmm(input: u64, data_len: u64, program_id: u64) -> u64 {
     cpi_info(15, ata_program);
     cpi_info(16, system);
     cpi_info(17, cpmm);
+    cpi_info(18, base_token);
     // Two signers: the authority (seeds 0..3) and the pool state (3..6).
     authority_seeds(curve);
     cpi_seed(3, "cpmm_pool".as_ptr(), 9);
@@ -1560,7 +1743,7 @@ fn graduate_cpmm(input: u64, data_len: u64, program_id: u64) -> u64 {
     store_u64(CPI_IX + 16, 19);
     store_u64(CPI_IX + 24, CPI_DATA);
     store_u64(CPI_IX + 32, 34);
-    if invoke_signed(CPI_IX, CPI_INFOS, 18, CPI_SIGNERS, 2) != 0 {
+    if invoke_signed(CPI_IX, CPI_INFOS, 18 + t22 as u64, CPI_SIGNERS, 2) != 0 {
         return CALL_FAILED;
     }
     // What CPMM didn't spend goes back to the caller: all the authority
@@ -1597,7 +1780,7 @@ fn graduate_cpmm(input: u64, data_len: u64, program_id: u64) -> u64 {
     }
     if leftover > 0 {
         authority_seeds(curve);
-        if token_transfer(token, base_vault, leftover_account, authority, leftover, 3) != 0 {
+        if token_transfer(base_token, base_vault, leftover_account, authority, leftover, 3) != 0 {
             return CALL_FAILED;
         }
     }
@@ -1639,9 +1822,9 @@ fn check_cpmm_accounts(cfg_fee_mode: u64, cpmm: u64, amm_config: u64, cpmm_autho
 }
 
 /// Whether `acc` is the curve authority's associated token account for `mint`.
-fn is_authority_ata(acc: u64, authority: u64, mint: u64) -> bool {
+fn is_authority_ata(acc: u64, authority: u64, mint: u64, token_id: u64) -> bool {
     cpi_seed(0, authority + ACC_KEY, 32);
-    cpi_seed(1, token_program_id(), 32);
+    cpi_seed(1, token_id, 32);
     cpi_seed(2, mint + ACC_KEY, 32);
     is_found_address(acc, 3, associated_token_program_id())
 }
@@ -1658,7 +1841,8 @@ fn is_authority_ata(acc: u64, authority: u64, mint: u64) -> bool {
 /// vaults and books it as fees, split by `lp_creator_bps`, claimed with the
 /// usual fee claims.
 fn claim_cpmm_fees(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
-    if load_u64(input) != 19 {
+    let count = load_u64(input);
+    if count != 19 && count != 20 {
         return WRONG_ACCOUNT_COUNT;
     }
     // Data: the tag, then optionally a mode: 0 (the default) collects from
@@ -1698,9 +1882,18 @@ fn claim_cpmm_fees(input: u64, data: u64, data_len: u64, program_id: u64) -> u64
     if e != 0 {
         return e;
     }
-    let e = check_curve_accounts(curve, authority, base_vault, quote_vault, token, program_id);
+    let e = check_curve_accounts(curve, authority, base_vault, quote_vault, token, token_program_id(), program_id);
     if e != 0 {
         return e;
+    }
+    // A Token-2022 launch's base token program, last (20 accounts).
+    let base_token = base_token_of(input, config, token);
+    if base_token == 0 {
+        return WRONG_PROGRAM;
+    }
+    let t22 = base_token != token;
+    if count != 19 + t22 as u64 {
+        return WRONG_ACCOUNT_COUNT;
     }
     let c = config + ACC_DATA;
     let cfg = Config::at(c);
@@ -1727,11 +1920,15 @@ fn claim_cpmm_fees(input: u64, data: u64, data_len: u64, program_id: u64) -> u64
     let mut mint_1 = quote_mint;
     let mut to_0 = base_account;
     let mut to_1 = quote_account;
+    let mut token_0 = base_token;
+    let mut token_1 = token;
     if key_lt(quote_mint + ACC_KEY, mint + ACC_KEY) {
         mint_0 = quote_mint;
         mint_1 = mint;
         to_0 = quote_account;
         to_1 = base_account;
+        token_0 = token;
+        token_1 = base_token;
     }
     let e = check_cpmm_accounts(cfg.fee_mode, cpmm, amm_config, cpmm_authority, pool, mint_0, mint_1, pool_vault_0, pool_vault_1);
     if e != 0 {
@@ -1739,10 +1936,10 @@ fn claim_cpmm_fees(input: u64, data: u64, data_len: u64, program_id: u64) -> u64
     }
     // The authority's associated accounts, existing (so CPMM creates
     // nothing and the authority pays nothing).
-    if !is_authority_ata(base_account, authority, mint) || !is_authority_ata(quote_account, authority, quote_mint) {
+    if !is_authority_ata(base_account, authority, mint, base_token + ACC_KEY) || !is_authority_ata(quote_account, authority, quote_mint, token_program_id()) {
         return WRONG_ADDRESS;
     }
-    let e = token_account_of(base_account, mint + ACC_KEY, token_program_id());
+    let e = token_account_of(base_account, mint + ACC_KEY, base_token + ACC_KEY);
     if e != 0 {
         return e;
     }
@@ -1770,8 +1967,8 @@ fn claim_cpmm_fees(input: u64, data: u64, data_len: u64, program_id: u64) -> u64
     cpi_meta(7, mint_1 + ACC_KEY, false, false);
     cpi_meta(8, to_0 + ACC_KEY, true, false);
     cpi_meta(9, to_1 + ACC_KEY, true, false);
-    cpi_meta(10, token + ACC_KEY, false, false);
-    cpi_meta(11, token + ACC_KEY, false, false);
+    cpi_meta(10, token_0 + ACC_KEY, false, false);
+    cpi_meta(11, token_1 + ACC_KEY, false, false);
     cpi_meta(12, ata_program + ACC_KEY, false, false);
     cpi_meta(13, system + ACC_KEY, false, false);
     cpi_meta(14, fee_share + ACC_KEY, false, false);
@@ -1790,8 +1987,9 @@ fn claim_cpmm_fees(input: u64, data: u64, data_len: u64, program_id: u64) -> u64
     cpi_info(12, system);
     cpi_info(13, fee_share);
     cpi_info(14, cpmm);
+    cpi_info(15, base_token);
     authority_seeds(curve);
-    if cpi_call(cpmm + ACC_KEY, 15, 8, 15, 3) != 0 {
+    if cpi_call(cpmm + ACC_KEY, 15, 8, 15 + t22 as u64, 3) != 0 {
         return CALL_FAILED;
     }
     }
@@ -1817,7 +2015,7 @@ fn claim_cpmm_fees(input: u64, data: u64, data_len: u64, program_id: u64) -> u64
     }
     if base > 0 {
         authority_seeds(curve);
-        if token_transfer(token, base_account, base_vault, authority, base, 3) != 0 {
+        if token_transfer(base_token, base_account, base_vault, authority, base, 3) != 0 {
             return CALL_FAILED;
         }
     }
@@ -2084,8 +2282,9 @@ fn check_holder_position(curve: u64, position: u64, owner: u64, program_id: u64)
 }
 
 /// The holder vault, once created: its address (stored bump), a token
-/// account of the launch's mint, writable.
-fn check_holder_vault(curve: u64, vault: u64, program_id: u64) -> u64 {
+/// account of the launch's mint under the token program whose id is at
+/// `token_id`, writable.
+fn check_holder_vault(curve: u64, vault: u64, token_id: u64, program_id: u64) -> u64 {
     curve_seeds(curve, "holder-vault".as_ptr(), 12, CURVE_HOLDER_VAULT_BUMP);
     if !is_address(vault, program_id) {
         return WRONG_ADDRESS;
@@ -2093,7 +2292,7 @@ fn check_holder_vault(curve: u64, vault: u64, program_id: u64) -> u64 {
     if !writable(vault) {
         return NOT_WRITABLE;
     }
-    token_account_of(vault, Curve::at(curve + ACC_DATA).mint.as_ptr(), token_program_id())
+    token_account_of(vault, Curve::at(curve + ACC_DATA).mint.as_ptr(), token_id)
 }
 
 /// What the holder vault holds beyond the staked tokens (active or not);
@@ -2132,7 +2331,7 @@ fn holder_stake(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     if e != 0 {
         return e;
     }
-    let e = check_curve_accounts(curve, authority, 0, 0, token, program_id);
+    let e = check_curve_accounts(curve, authority, 0, 0, token, base_token_id(config), program_id);
     if e != 0 {
         return e;
     }
@@ -2157,7 +2356,7 @@ fn holder_stake(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     if !writable(owner) || !writable(position) || !writable(owner_base) || !writable(vault) {
         return NOT_WRITABLE;
     }
-    let e = token_account_of(owner_base, cur.mint.as_ptr(), token_program_id());
+    let e = token_account_of(owner_base, cur.mint.as_ptr(), token + ACC_KEY);
     if e != 0 {
         return e;
     }
@@ -2180,7 +2379,7 @@ fn holder_stake(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
         }
         cur.holder_vault_bump = bump;
     }
-    let e = check_holder_vault(curve, vault, program_id);
+    let e = check_holder_vault(curve, vault, token + ACC_KEY, program_id);
     if e != 0 {
         return e;
     }
@@ -2250,7 +2449,12 @@ fn holder_unstake(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 
     if e != 0 {
         return e;
     }
-    let e = check_curve_accounts(curve, authority, 0, 0, token, program_id);
+    // No config here: the base token program is the holder vault's (which
+    // check_holder_vault finds at its address), SPL Token or Token-2022.
+    if !key_eq(token + ACC_KEY, token_program_id()) && !key_eq(token + ACC_KEY, token_2022_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    let e = check_curve_accounts(curve, authority, 0, 0, token, token + ACC_KEY, program_id);
     if e != 0 {
         return e;
     }
@@ -2258,7 +2462,7 @@ fn holder_unstake(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 
     if e != 0 {
         return e;
     }
-    let e = check_holder_vault(curve, vault, program_id);
+    let e = check_holder_vault(curve, vault, token + ACC_KEY, program_id);
     if e != 0 {
         return e;
     }
@@ -2267,7 +2471,7 @@ fn holder_unstake(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 
     if !writable(owner_base) {
         return NOT_WRITABLE;
     }
-    let e = token_account_of(owner_base, cur.mint.as_ptr(), token_program_id());
+    let e = token_account_of(owner_base, cur.mint.as_ptr(), token + ACC_KEY);
     if e != 0 {
         return e;
     }
@@ -2322,7 +2526,7 @@ fn holder_claim(input: u64, data_len: u64, program_id: u64) -> u64 {
     if e != 0 {
         return e;
     }
-    let e = check_curve_accounts(curve, authority, 0, quote_vault, token, program_id);
+    let e = check_curve_accounts(curve, authority, 0, quote_vault, token, token_program_id(), program_id);
     if e != 0 {
         return e;
     }
@@ -2367,7 +2571,7 @@ fn holder_claim(input: u64, data_len: u64, program_id: u64) -> u64 {
 #[entrypoint]
 fn entrypoint(input: u64) -> u64 {
     let n = load_u64(input);
-    if n == 0 || n > 22 {
+    if n == 0 || n > 23 {
         return WRONG_ACCOUNT_COUNT;
     }
     let e = check_accounts(input, n);

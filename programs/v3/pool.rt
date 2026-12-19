@@ -36,6 +36,11 @@
 //!
 //! Once LP is enabled, 2 and 3 refuse: liquidity moves as LP tokens, and a
 //! position is LP staked with the pool (the locked ones for good).
+//!
+//! A Token-2022 launch's pool (its base vault is Token-2022's): 0, 1, 2, 3,
+//! 6 and 7, which move base tokens, take Token-2022 as one more account at
+//! the very end (after the swap's LP state); `token` stays SPL Token, for
+//! the quote and LP. SPEC-v3, Token-2022 launch tokens.
 
 mod cpi;
 mod ids;
@@ -233,6 +238,26 @@ fn check_pool(pool: u64, authority: u64, base_vault: u64, quote_vault: u64, toke
     0
 }
 
+/// Whether the pool's base vault (at account `at`, which check_pool then
+/// checks is the vault) is Token-2022's: a Token-2022 launch's pool.
+fn is_t22_pool(input: u64, at: u64) -> bool {
+    key_eq(account(input, at) + ACC_OWNER, token_2022_program_id())
+}
+
+/// The base token program: for a Token-2022 launch's pool the
+/// instruction's last account, which must be Token-2022; else `token`.
+/// 0 if it isn't right.
+fn base_token_of(input: u64, t22: bool, token: u64) -> u64 {
+    if !t22 {
+        return token;
+    }
+    let t = account(input, load_u64(input) - 1);
+    if !key_eq(t + ACC_KEY, token_2022_program_id()) {
+        return 0;
+    }
+    t
+}
+
 /// Checks that `position` is this pool's position account owned by `owner`.
 fn check_position(pool: u64, position: u64, owner: u64, program_id: u64) -> u64 {
     if !key_eq(position + ACC_OWNER, program_id) {
@@ -342,7 +367,9 @@ fn create_position(pool: u64, position: u64, owner_key: u64, locked: u64, payer:
 // ------------------------------------------------------------------- open
 
 fn open(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
-    if load_u64(input) != 16 {
+    // A Token-2022 launch's graduate passes its base token program last.
+    let count = load_u64(input);
+    if count != 16 && count != 17 {
         return WRONG_ACCOUNT_COUNT;
     }
     if data_len != 24 {
@@ -396,6 +423,18 @@ fn open(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     if !key_eq(system + ACC_KEY, system_program_id()) || !key_eq(token + ACC_KEY, token_program_id()) {
         return WRONG_PROGRAM;
     }
+    // The base token program is the base mint's: SPL Token's (the same
+    // account as `token`), or Token-2022's, named last.
+    let mut base_token = token;
+    if count == 17 {
+        base_token = account(input, 16);
+        if !key_eq(base_token + ACC_KEY, token_2022_program_id()) {
+            return WRONG_PROGRAM;
+        }
+    }
+    if !key_eq(base_mint + ACC_OWNER, base_token + ACC_KEY) {
+        return WRONG_PROGRAM;
+    }
     if !writable(pool) || !writable(payer) || !writable(creator_position) || !writable(platform_position) {
         return NOT_WRITABLE;
     }
@@ -423,7 +462,7 @@ fn open(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     if find_pool_address(pool, authority, "authority".as_ptr(), 9, POOL_AUTHORITY_BUMP, program_id) != 0 {
         return WRONG_ADDRESS;
     }
-    let e = create_vault(pool, base_vault, base_mint, authority, payer, system, token, "base".as_ptr(), 4, POOL_BASE_BUMP, program_id);
+    let e = create_vault(pool, base_vault, base_mint, authority, payer, system, base_token, "base".as_ptr(), 4, POOL_BASE_BUMP, program_id);
     if e != 0 {
         return e;
     }
@@ -463,7 +502,7 @@ fn open(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     if token_transfer(token, curve_quote, quote_vault, curve_authority, quote, 0) != 0 {
         return CALL_FAILED;
     }
-    if token_transfer(token, curve_base, base_vault, curve_authority, base, 0) != 0 {
+    if token_transfer(base_token, curve_base, base_vault, curve_authority, base, 0) != 0 {
         return CALL_FAILED;
     }
     let l = isqrt(quote as u128 * base as u128) as u64;
@@ -505,7 +544,12 @@ fn swap(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     // working when anyone enables LP (review U, L/I-1). With LP enabled it
     // is required: eight accounts are refused.
     let lp_on = load_u8(account(input, 0) + ACC_DATA + POOL_LP_FLAG) != 0;
-    let count = load_u64(input);
+    let mut count = load_u64(input);
+    // A Token-2022 launch's pool: its base token program last, after the LP state.
+    let t22 = count > 8 && is_t22_pool(input, 2);
+    if t22 {
+        count -= 1;
+    }
     if count != 9 && (lp_on || count != 8) {
         return WRONG_ACCOUNT_COUNT;
     }
@@ -523,6 +567,10 @@ fn swap(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     let e = check_pool(pool, authority, base_vault, quote_vault, token, program_id);
     if e != 0 {
         return e;
+    }
+    let base_token = base_token_of(input, t22, token);
+    if base_token == 0 {
+        return WRONG_PROGRAM;
     }
     let mut state: u64 = 0;
     if lp_on {
@@ -544,7 +592,7 @@ fn swap(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     if e != 0 {
         return e;
     }
-    let e = token_account_of(trader_base, p.base_mint.as_ptr(), token_program_id());
+    let e = token_account_of(trader_base, p.base_mint.as_ptr(), base_token + ACC_KEY);
     if e != 0 {
         return e;
     }
@@ -576,7 +624,7 @@ fn swap(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
             return CALL_FAILED;
         }
         authority_seeds(pool);
-        if token_transfer(token, base_vault, trader_base, authority, out, 3) != 0 {
+        if token_transfer(base_token, base_vault, trader_base, authority, out, 3) != 0 {
             return CALL_FAILED;
         }
     } else {
@@ -595,7 +643,7 @@ fn swap(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
         if lp_on {
             sweep(d, state + ACC_DATA);
         }
-        if token_transfer(token, trader_base, base_vault, trader, amount, 0) != 0 {
+        if token_transfer(base_token, trader_base, base_vault, trader, amount, 0) != 0 {
             return CALL_FAILED;
         }
         authority_seeds(pool);
@@ -613,7 +661,9 @@ fn swap(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
 // -------------------------------------------------------------- liquidity
 
 fn add_liquidity(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
-    if load_u64(input) != 9 {
+    // A Token-2022 launch's pool: its base token program last.
+    let t22 = load_u64(input) > 5 && is_t22_pool(input, 5);
+    if load_u64(input) != 9 + t22 as u64 {
         return WRONG_ACCOUNT_COUNT;
     }
     if data_len != 32 {
@@ -632,6 +682,10 @@ fn add_liquidity(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     if e != 0 {
         return e;
     }
+    let base_token = base_token_of(input, t22, token);
+    if base_token == 0 {
+        return WRONG_PROGRAM;
+    }
     if !signer(owner) {
         return NOT_SIGNER;
     }
@@ -647,7 +701,7 @@ fn add_liquidity(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     if e != 0 {
         return e;
     }
-    let e = token_account_of(owner_base, p.base_mint.as_ptr(), token_program_id());
+    let e = token_account_of(owner_base, p.base_mint.as_ptr(), base_token + ACC_KEY);
     if e != 0 {
         return e;
     }
@@ -704,7 +758,7 @@ fn add_liquidity(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     if token_transfer(token, owner_quote, quote_vault, owner, q, 0) != 0 {
         return CALL_FAILED;
     }
-    if token_transfer(token, owner_base, base_vault, owner, b, 0) != 0 {
+    if token_transfer(base_token, owner_base, base_vault, owner, b, 0) != 0 {
         return CALL_FAILED;
     }
     if surplus(pool, base_vault, quote_vault) != before {
@@ -715,7 +769,9 @@ fn add_liquidity(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
 }
 
 fn remove_liquidity(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
-    if load_u64(input) != 9 {
+    // A Token-2022 launch's pool: its base token program last.
+    let t22 = load_u64(input) > 5 && is_t22_pool(input, 5);
+    if load_u64(input) != 9 + t22 as u64 {
         return WRONG_ACCOUNT_COUNT;
     }
     if data_len != 32 {
@@ -734,6 +790,10 @@ fn remove_liquidity(input: u64, data: u64, data_len: u64, program_id: u64) -> u6
     if e != 0 {
         return e;
     }
+    let base_token = base_token_of(input, t22, token);
+    if base_token == 0 {
+        return WRONG_PROGRAM;
+    }
     let e = check_position(pool, position, owner, program_id);
     if e != 0 {
         return e;
@@ -750,7 +810,7 @@ fn remove_liquidity(input: u64, data: u64, data_len: u64, program_id: u64) -> u6
     if e != 0 {
         return e;
     }
-    let e = token_account_of(owner_base, p.base_mint.as_ptr(), token_program_id());
+    let e = token_account_of(owner_base, p.base_mint.as_ptr(), base_token + ACC_KEY);
     if e != 0 {
         return e;
     }
@@ -780,7 +840,7 @@ fn remove_liquidity(input: u64, data: u64, data_len: u64, program_id: u64) -> u6
         return CALL_FAILED;
     }
     authority_seeds(pool);
-    if token_transfer(token, base_vault, owner_base, authority, b, 3) != 0 {
+    if token_transfer(base_token, base_vault, owner_base, authority, b, 3) != 0 {
         return CALL_FAILED;
     }
     if surplus(pool, base_vault, quote_vault) != before {
@@ -1066,7 +1126,9 @@ fn enable_lp(input: u64, data_len: u64, program_id: u64) -> u64 {
 }
 
 fn add_liquidity_lp(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
-    if load_u64(input) != 11 {
+    // A Token-2022 launch's pool: its base token program last.
+    let t22 = load_u64(input) > 7 && is_t22_pool(input, 7);
+    if load_u64(input) != 11 + t22 as u64 {
         return WRONG_ACCOUNT_COUNT;
     }
     if data_len != 32 {
@@ -1087,6 +1149,10 @@ fn add_liquidity_lp(input: u64, data: u64, data_len: u64, program_id: u64) -> u6
     if e != 0 {
         return e;
     }
+    let base_token = base_token_of(input, t22, token);
+    if base_token == 0 {
+        return WRONG_PROGRAM;
+    }
     let e = check_lp(pool, state, mint, 0, program_id);
     if e != 0 {
         return e;
@@ -1103,7 +1169,7 @@ fn add_liquidity_lp(input: u64, data: u64, data_len: u64, program_id: u64) -> u6
     if e != 0 {
         return e;
     }
-    let e = token_account_of(owner_base, p.base_mint.as_ptr(), token_program_id());
+    let e = token_account_of(owner_base, p.base_mint.as_ptr(), base_token + ACC_KEY);
     if e != 0 {
         return e;
     }
@@ -1134,7 +1200,7 @@ fn add_liquidity_lp(input: u64, data: u64, data_len: u64, program_id: u64) -> u6
     if token_transfer(token, owner_quote, quote_vault, owner, q, 0) != 0 {
         return CALL_FAILED;
     }
-    if token_transfer(token, owner_base, base_vault, owner, b, 0) != 0 {
+    if token_transfer(base_token, owner_base, base_vault, owner, b, 0) != 0 {
         return CALL_FAILED;
     }
     authority_seeds(pool);
@@ -1149,7 +1215,9 @@ fn add_liquidity_lp(input: u64, data: u64, data_len: u64, program_id: u64) -> u6
 }
 
 fn remove_liquidity_lp(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
-    if load_u64(input) != 11 {
+    // A Token-2022 launch's pool: its base token program last.
+    let t22 = load_u64(input) > 7 && is_t22_pool(input, 7);
+    if load_u64(input) != 11 + t22 as u64 {
         return WRONG_ACCOUNT_COUNT;
     }
     if data_len != 32 {
@@ -1170,6 +1238,10 @@ fn remove_liquidity_lp(input: u64, data: u64, data_len: u64, program_id: u64) ->
     if e != 0 {
         return e;
     }
+    let base_token = base_token_of(input, t22, token);
+    if base_token == 0 {
+        return WRONG_PROGRAM;
+    }
     let e = check_lp(pool, state, mint, 0, program_id);
     if e != 0 {
         return e;
@@ -1186,7 +1258,7 @@ fn remove_liquidity_lp(input: u64, data: u64, data_len: u64, program_id: u64) ->
     if e != 0 {
         return e;
     }
-    let e = token_account_of(owner_base, p.base_mint.as_ptr(), token_program_id());
+    let e = token_account_of(owner_base, p.base_mint.as_ptr(), base_token + ACC_KEY);
     if e != 0 {
         return e;
     }
@@ -1220,7 +1292,7 @@ fn remove_liquidity_lp(input: u64, data: u64, data_len: u64, program_id: u64) ->
         return CALL_FAILED;
     }
     authority_seeds(pool);
-    if token_transfer(token, base_vault, owner_base, authority, b, 3) != 0 {
+    if token_transfer(base_token, base_vault, owner_base, authority, b, 3) != 0 {
         return CALL_FAILED;
     }
     if surplus(pool, base_vault, quote_vault) != before || !lp_books(pool, state, mint, supply, 0, lp_amount, 0, 0, 0, 0) {
@@ -1377,7 +1449,7 @@ fn unstake(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
 #[entrypoint]
 fn entrypoint(input: u64) -> u64 {
     let n = load_u64(input);
-    if n == 0 || n > 16 {
+    if n == 0 || n > 17 {
         return WRONG_ACCOUNT_COUNT;
     }
     let e = check_accounts(input, n);
