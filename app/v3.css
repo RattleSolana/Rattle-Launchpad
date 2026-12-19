@@ -4,7 +4,9 @@
 .nav-tab { background: none; border: 0; color: var(--muted); font: inherit; font-weight: 600; font-size: 14px; padding: 6px 14px; border-radius: 7px; cursor: pointer; }
 .nav-tab:hover { color: var(--text); }
 .nav-tab.active { background: var(--bg); color: var(--text); box-shadow: inset 0 0 0 1px var(--line); }
-@media (max-width: 720px) { .bar { flex-wrap: wrap; } .nav { order: 3; width: 100%; justify-content: center; } }
+@media (max-width: 720px) { .bar { flex-wrap: wrap; } .nav { order: 3; width: 100%; justify-content: center; } .nav-tab { flex: 1 1 0; min-width: 0; padding: 6px 4px; } }
+/* Narrow phones, and fonts wider than the designer's: the four tabs still fit the row. */
+@media (max-width: 420px) { .nav-tab { font-size: 13px; } }
 .tokens-head { margin-bottom: 14px; flex-wrap: wrap; gap: 8px; }
 .filters { display: flex; gap: 6px; align-items: center; }
 .chip { background: transparent; color: var(--muted); border: 1px solid var(--line); border-radius: 99px; padding: 4px 12px; font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }

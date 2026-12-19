@@ -650,7 +650,8 @@ try {
       const budget = landed.transaction.message.compiledInstructions.filter((i) => keys[i.programIdIndex].equals(ComputeBudgetProgram.programId));
       const price = budget.map((i) => Buffer.from(i.data)).find((d) => d[0] === 3)?.readBigUInt64LE(1);
       const limit = budget.map((i) => Buffer.from(i.data)).find((d) => d[0] === 2)?.readUInt32LE(1);
-      await check(price === 50_000n && limit > 0 && limit < 1_400_000 && landed.meta.computeUnitsConsumed <= limit,
+      // At least the fee just paid on the wallet's account (the page's own earlier transactions are samples too).
+      await check(price >= 50_000n && limit > 0 && limit < 1_400_000 && landed.meta.computeUnitsConsumed <= limit,
         `the trade paid ${price} micro-lamports a unit, with a limit of ${limit} units from a simulation (it used ${landed.meta.computeUnitsConsumed})`);
       await page.waitForSelector("#graduate:not([hidden])");
       await check(await page.$eval("#graduate-fallback", (b) => b.hidden), "sold out just now: no fallback offered yet");
