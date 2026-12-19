@@ -69,6 +69,12 @@ jobs:
         run: |
           mkdir -p "$SHOTS"
           npm run -s e2e:local 2>&1 | tee "$SHOTS/e2e-local.log"
+      - name: Show the end of a failed run's log (as an annotation, readable without signing in)
+        if: failure()
+        shell: bash
+        run: |
+          tail -n 60 "$RUNNER_TEMP/shots/e2e-local.log" 2>/dev/null \
+            | python3 -c 'import sys; t = sys.stdin.read().replace("%", "%25").replace("\r", "").replace("\n", "%0A"); print("::error title=e2e:local::" + t)'
       - name: Keep the log and screenshots of a failed run
         if: failure()
         uses: actions/upload-artifact@v4
