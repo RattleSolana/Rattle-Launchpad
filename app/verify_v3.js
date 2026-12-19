@@ -1,6 +1,6 @@
 // "Verify this program": rebuilds launchpad v3 or pool v3 from the commit
-// its launch recorded, with the rattle-svm v0.1.0 compiler built as
-// WebAssembly (vendor/, from the rattle-svm v0.1.0 release), and compares
+// its launch recorded, with the compiler the v3 programs are pinned to
+// (rattle-svm 3805811) built as WebAssembly (vendor/), and compares
 // the bytes with the program deployed on chain. The build is the same one
 // tests/src/lib.rs (`compile_v3`) runs: the commit goes into
 // `source_hash()` in programs/v3/ids.rt, in place of its 32 zero bytes.
@@ -37,7 +37,7 @@ let compiler = null;
  * it with the program at `programId`: { same, why, size }.
  */
 export async function verify(conn, programId, root, files, wasmBytes) {
-  compiler ??= await loadCompiler(wasmBytes ?? (await fetch(new URL("./vendor/rattle_svm-0.1.0.wasm", import.meta.url)).then((r) => r.arrayBuffer())));
+  compiler ??= await loadCompiler(wasmBytes ?? (await fetch(new URL("./vendor/rattle_svm-3805811.wasm", import.meta.url)).then((r) => r.arrayBuffer())));
   const r = compiler.compileFiles(root, files);
   if (!r.ok) return { same: false, why: `the source doesn't compile: ${r.error}` };
   const deployed = await fetchProgramBytes(conn, programId);

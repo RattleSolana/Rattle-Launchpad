@@ -312,19 +312,6 @@ impl Env {
         self.svm.set_account(*key, Account { lamports, data: d, owner: token_program(), executable: false, rent_epoch: 0 }).unwrap();
     }
 
-    /// The balance a new quote vault starts with. The programs fund new
-    /// accounts at a fixed rent of 6,960 lamports a byte (the compiler can't
-    /// read the rent sysvar yet), above the runtime's minimum; a wrapped-SOL
-    /// account's balance is its lamports above that minimum, so the excess
-    /// shows up as a balance, outside the books. Zero for any other quote.
-    fn vault_start(&self) -> u64 {
-        if self.quote_mint == native_mint() {
-            (165 + 128) * 6_960 - self.svm.minimum_balance_for_rent_exemption(165)
-        } else {
-            0
-        }
-    }
-
     fn amount(&self, key: &Address) -> u64 {
         self.svm.get_account(key).map(|a| u64_at(&a.data, 64)).unwrap_or(0)
     }
@@ -880,7 +867,7 @@ fn random_launches(native: bool, seed: u64) {
                 }
             }
             assert_eq!(env.curve(&l), m, "case {case} step {step}");
-            assert_eq!(env.amount(&l.quote_vault), env.vault_start() + m.reserve + m.creator_fees + m.platform_fees);
+            assert_eq!(env.amount(&l.quote_vault), m.reserve + m.creator_fees + m.platform_fees);
             assert_eq!(env.amount(&l.base_vault), c.p.total_supply - m.sold);
         }
         assert_eq!(env.amount(&referrer), referral_paid);
@@ -933,11 +920,11 @@ fn random_launches(native: bool, seed: u64) {
         expect_code(env.send(&[env.graduate_ix(&l, &payer.pubkey(), &leftover_account)], &[&payer]), ALREADY_GRADUATED, "graduating twice");
         assert_eq!(env.amount(&leftover_account), g.leftover);
         assert_eq!(env.amount(&l.base_vault), c.p.vest_amount);
-        assert_eq!(env.amount(&l.quote_vault), env.vault_start() + m.creator_fees + m.platform_fees);
+        assert_eq!(env.amount(&l.quote_vault), m.creator_fees + m.platform_fees);
         let keys = l.pool();
         let (mut pool, creator_shares, platform_shares) = model::Pool::open(g.pool_quote, g.pool_tokens, c.p.pool_fee_bps, c.p.lp_creator_bps);
         assert_eq!(read_pool(&env.data(&keys.pool)), pool);
-        assert_eq!(env.amount(&keys.quote_vault), env.vault_start() + g.pool_quote);
+        assert_eq!(env.amount(&keys.quote_vault), g.pool_quote);
         assert_eq!(env.amount(&keys.base_vault), g.pool_tokens);
         let mut creator_pos = read_position(&env.data(&keys.creator_position));
         let mut platform_pos = read_position(&env.data(&keys.platform_position));
@@ -1068,7 +1055,7 @@ fn random_launches(native: bool, seed: u64) {
             }
             pool_ops += 1;
             assert_eq!(read_pool(&env.data(&keys.pool)), pool, "case {case}");
-            assert_eq!(env.amount(&keys.quote_vault), env.vault_start() + pool.quote + pool.fees_owed);
+            assert_eq!(env.amount(&keys.quote_vault), pool.quote + pool.fees_owed);
             assert_eq!(env.amount(&keys.base_vault), pool.base);
         }
         eprintln!("case {case}: {} segments, {accepted} trades, {refused} refused, {pool_ops} pool steps, {} quote in pool fees owed", c.seg.len(), pool.fees_owed);
@@ -1347,6 +1334,38 @@ fn a_partner_can_launch_on_its_own_policy_2_config() {
     let creator = env.user();
     let (_, r) = env.try_launch(&config, &creator, 0);
     expect_code(r, WRONG_ACCOUNT_COUNT, "policy 2 without the partner");
+}
+
+/// Every account the programs create holds exactly the runtime's rent
+/// minimum, read from the rent sysvar, at whatever rent the cluster
+/// charges: a wrapped-SOL vault starts at a zero balance. Tried at today's
+/// rent and at the older, higher one.
+#[test]
+fn new_accounts_hold_exactly_the_rent_minimum() {
+    for per_byte in [None, Some(6_960)] {
+        let mut env = Env::native();
+        if let Some(b) = per_byte {
+            let mut r: solana_rent::Rent = env.svm.get_sysvar();
+            r.lamports_per_byte = b;
+            env.svm.set_sysvar(&r);
+        }
+        let config = env.config(&simple_params());
+        let creator = env.user();
+        let l = env.launch(&config, &creator, 0);
+        let t = env.trader(&l, 1 << 62);
+        sell_out(&mut env, &l, &t);
+        let payer = env.user();
+        let left = env.token_account(&l.mint, &env.leftover.pubkey(), 0);
+        let ix = env.graduate_ix(&l, &payer.pubkey(), &left);
+        env.send(&[ix], &[&payer]).unwrap();
+        let p = l.pool();
+        for key in [l.mint, l.base_vault, l.quote_vault, p.pool, p.base_vault, p.quote_vault, config] {
+            let a = env.svm.get_account(&key).unwrap();
+            // A wrapped-SOL account's lamports include the SOL it holds.
+            let held = if a.data.len() == 165 && a.data[0..32] == *native_mint().as_ref() { env.amount(&key) } else { 0 };
+            assert_eq!(a.lamports - held, env.svm.minimum_balance_for_rent_exemption(a.data.len()), "{key} at {per_byte:?}");
+        }
+    }
 }
 
 /// Wrapped SOL: SOL sent to the pool's quote-vault address before

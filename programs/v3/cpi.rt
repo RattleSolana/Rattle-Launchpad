@@ -240,11 +240,11 @@ pub fn check_accounts(input: u64, count: u64) -> u64 {
     0
 }
 
-/// The rent-exempt minimum for an account of `space` bytes: Solana's rent
-/// of 3,480 lamports per byte-year for two years, counting the 128 bytes
-/// every account has besides its data.
+/// The rent-exempt minimum for an account of `space` bytes, from the rent
+/// sysvar: exactly what the runtime requires, so no account is over-funded
+/// (a wrapped-SOL account would count the excess as a balance).
 pub fn rent(space: u64) -> u64 {
-    (space + 128) * 6_960
+    rent_minimum(space)
 }
 
 /// Checks that `acc` is an initialized SPL token account (not frozen) of

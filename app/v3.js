@@ -439,10 +439,18 @@ function updateQuote() {
   $("trade").disabled = !wallet || !p || !!p.error || open.curve.state === 1;
 }
 
+// Shows a launch again after an action, if the dialog still shows it
+// (it may have been closed, or switched, while the transaction ran).
+async function reshow(o) {
+  if (open === o) await showDetail(o.curve.address);
+}
+
 $("trade").onclick = async () => {
   const p = plan();
+  const o = open;
+  if (!o) return;
   if (!p || p.error || !wallet) return;
-  const { config: c, keys } = open;
+  const { config: c, keys } = o;
   const me = wallet.publicKey;
   let tx;
   if (p.pool) {
@@ -452,43 +460,55 @@ $("trade").onclick = async () => {
     if (p.ref && (await conn.getAccountInfo(v3.ata(REF, c.quoteMint)))) referrer = v3.ata(REF, c.quoteMint);
     tx = v3.tradeTx(keys, c.quoteMint, me, p.kind, p.a, p.b, referrer);
   }
-  if (await send(tx, `${side === "buy" ? "Buy" : "Sell"} ${open.name}`)) await showDetail(open.curve.address);
+  if (await send(tx, `${side === "buy" ? "Buy" : "Sell"} ${o.name}`)) await reshow(o);
 };
 
 $("graduate").onclick = async () => {
-  if (await send(v3.graduateTx(open.keys, open.config, wallet.publicKey), `Graduate ${open.name}`)) {
+  const o = open;
+  if (!o) return;
+  if (await send(v3.graduateTx(o.keys, o.config, wallet.publicKey), `Graduate ${o.name}`)) {
     await loadLaunches();
-    await showDetail(open.curve.address);
+    await reshow(o);
   }
 };
 
 const claim = (platform) => async () => {
-  if (await send(v3.claimTx(open.keys, open.config.quoteMint, wallet.publicKey, platform), platform ? "Claim platform fees" : "Claim creator rewards")) {
-    await showDetail(open.curve.address);
+  const o = open;
+  if (!o) return;
+  if (await send(v3.claimTx(o.keys, o.config.quoteMint, wallet.publicKey, platform), platform ? "Claim platform fees" : "Claim creator rewards")) {
+    await reshow(o);
   }
 };
 $("claim-creator").onclick = claim(false);
 $("claim-platform").onclick = claim(true);
 $("claim-vest").onclick = async () => {
-  if (await send(v3.vestTx(open.keys, wallet.publicKey), "Claim vested tokens")) await showDetail(open.curve.address);
+  const o = open;
+  if (!o) return;
+  if (await send(v3.vestTx(o.keys, wallet.publicKey), "Claim vested tokens")) await reshow(o);
 };
 $("claim-lp").onclick = async () => {
-  for (const pos of open.lpClaims) {
-    await send(v3.poolClaimTx(open.keys.mint, open.config.quoteMint, pos, wallet.publicKey), "Claim liquidity fees");
+  const o = open;
+  if (!o) return;
+  for (const pos of o.lpClaims) {
+    await send(v3.poolClaimTx(o.keys.mint, o.config.quoteMint, pos, wallet.publicKey), "Claim liquidity fees");
   }
-  await showDetail(open.curve.address);
+  await reshow(o);
 };
 $("lp-add").onclick = async () => {
-  const c = open.config;
+  const o = open;
+  if (!o) return;
+  const c = o.config;
   const q = parseAmount($("lp-quote").value, c.quote.decimals);
   if (!q) return toast("How much quote to add?", null, true);
   // Base in proportion, rounded up, with 1% room; the program takes only what the shares need.
   const base = (q * pool.base * 101n) / (pool.quote * 100n) + 1n;
-  if (await send(v3.addLiquidityTx(open.keys.mint, c.quoteMint, wallet.publicKey, q, base, 1n), "Add liquidity")) await showDetail(open.curve.address);
+  if (await send(v3.addLiquidityTx(o.keys.mint, c.quoteMint, wallet.publicKey, q, base, 1n), "Add liquidity")) await reshow(o);
 };
 $("lp-remove").onclick = async () => {
-  if (await send(v3.removeLiquidityTx(open.keys.mint, open.config.quoteMint, wallet.publicKey, open.myShares, 0n, 0n), "Remove liquidity")) {
-    await showDetail(open.curve.address);
+  const o = open;
+  if (!o) return;
+  if (await send(v3.removeLiquidityTx(o.keys.mint, o.config.quoteMint, wallet.publicKey, o.myShares, 0n, 0n), "Remove liquidity")) {
+    await reshow(o);
   }
 };
 

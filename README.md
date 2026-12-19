@@ -16,8 +16,9 @@ for good.
 ## v3 (in development, devnet)
 
 A second generation, in [`programs/v3/`](programs/v3), specified in
-[`docs/SPEC-v3.md`](docs/SPEC-v3.md) and built with rattle-svm v0.1.0
-(u128, structs, modules). v2 below stays deployed and unchanged.
+[`docs/SPEC-v3.md`](docs/SPEC-v3.md) and built with rattle-svm at a pinned
+commit, `3805811` (u128, structs, modules, rent from the rent sysvar). v2
+below stays deployed and unchanged.
 
 * **Platform configs.** Any platform creates its own configs (a program
   address per platform and id), fixed once made: the quote token (SOL, as

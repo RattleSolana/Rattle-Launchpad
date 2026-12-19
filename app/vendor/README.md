@@ -1,9 +1,10 @@
 # vendor
 
-Unchanged copies from the [rattle-svm](https://github.com/RattleSolana/Rattle-Svm)
-v0.1.0 release (tag `v0.1.0`, `playground/`):
+Unchanged copies from [rattle-svm](https://github.com/RattleSolana/Rattle-Svm)
+`playground/` at commit `3805811` (380581199daf0183171718ee26489de43bab185a), the compiler the v3 programs are
+pinned to in `tests/Cargo.toml`:
 
-* `rattle_svm-0.1.0.wasm`: the compiler built as WebAssembly
+* `rattle_svm-3805811.wasm`: the compiler built as WebAssembly
   (`scripts/build-wasm.sh`). For the v3 programs it produces the same bytes
   as the Rust build the tests and the deploy use (`tests/src/lib.rs`).
 * `rattle_svm.js`: loads it and compiles one file or several.

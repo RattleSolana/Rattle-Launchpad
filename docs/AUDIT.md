@@ -181,7 +181,7 @@ Both programs were then upgraded in place on devnet.
 
 v3 is two new programs, [`programs/v3/launchpad.rt`](../programs/v3/launchpad.rt)
 and [`programs/v3/pool.rt`](../programs/v3/pool.rt), specified in
-[`docs/SPEC-v3.md`](SPEC-v3.md), built with rattle-svm v0.1.0. v2 above is
+[`docs/SPEC-v3.md`](SPEC-v3.md), built with rattle-svm at commit `3805811`. v2 above is
 unchanged and stays deployed. The same caveat holds: **nobody has audited
 v3**, it runs on devnet only, and its contracts are not machine-checked.
 The review below is the author's own, not an independent one.
@@ -249,7 +249,7 @@ before it.
 | # | Severity | Finding | Fix | Test |
 |---|---|---|---|---|
 | S-1 | Critical | One base token sent to a curve's base vault (a plain SPL transfer, by anyone) stopped every trade, graduation and vesting claim for good: each required the vault to hold exactly what the books said. After sell-out it stranded everything the launch raised. | The base vault is checked like the quote vault: what it holds above the books is recorded before each trade, graduation and vesting claim and may not change (`base_surplus`). Exact amounts still move; donations stay put. (290bf8f) | `base_tokens_donated_to_the_curve_do_not_block_trading`, `base_tokens_donated_to_the_curve_do_not_block_graduation_or_vesting` |
-| S-2 | Critical, wrapped-SOL configs | No wrapped-SOL launch could graduate, with no attacker: the pool's new quote vault already held a balance (rent paid above today's minimum shows up as balance in a native account) and `open` required it to hold exactly the curve's amount. SOL sent to the vault's address did the same at any rent. Also found independently while first exercising the wrapped-SOL path (V-6). | `open` requires its vaults to grow by exactly what the curve moves in. (f97e5f1) The fixed rent figure (6,960 lamports a byte) still over-funds new accounts slightly; it goes when the compiler can read the rent sysvar, and no check depends on it now. | `wrapped_sol_donated_to_the_pool_vault_does_not_block_graduation`, `random_wrapped_sol_launches_match_the_model` |
+| S-2 | Critical, wrapped-SOL configs | No wrapped-SOL launch could graduate, with no attacker: the pool's new quote vault already held a balance (rent paid above today's minimum shows up as balance in a native account) and `open` required it to hold exactly the curve's amount. SOL sent to the vault's address did the same at any rent. Also found independently while first exercising the wrapped-SOL path (V-6). | `open` requires its vaults to grow by exactly what the curve moves in. (f97e5f1) The programs no longer hard-code rent (6,960 lamports a byte, above today's minimum): every account they create is funded with exactly the rent sysvar's minimum, so a wrapped-SOL vault starts at zero. (RENT_COMMIT) | `wrapped_sol_donated_to_the_pool_vault_does_not_block_graduation`, `random_wrapped_sol_launches_match_the_model`, `new_accounts_hold_exactly_the_rent_minimum` (today's rent and the older one) |
 | S-3 | Low/Medium | A trader can name their own quote account as the referrer and get the referral share back. | A design choice, kept: referrals are for the apps and bots that route trades, and a platform that doesn't want them sets `referral_share_bps = 0`, which pays a named referrer nothing. | `referrals_can_be_turned_off` |
 | S-4 | Low | With metadata policy 2 (the partner may update), a partner couldn't launch on its own config: it had to name itself twice and was refused as a duplicate account. | When the creator is the partner, policy 2 is policy 1 and the launch takes 12 accounts; the app leaves the partner out. (0c5c0ed) | `a_partner_can_launch_on_its_own_policy_2_config` |
 | S-5 | Info | The spec described `maxSold` with a step-down the program doesn't take; dust and stuck surplus weren't documented; the quote mint's authority is a trust assumption. | SPEC-v3 gives the closed form the program uses; the limitations below cover dust and donations; the quote mint's issuer was already listed. | spec and docs |
@@ -267,8 +267,8 @@ before it.
   most `referral_share` of the non-creator fee, by the partner's choice. A
   platform that doesn't want referrals sets `referral_share_bps = 0`.
 * **Donations and dust stay put.** Tokens or SOL sent straight to a curve's
-  or a pool's vaults, and the slight rent over-funding of wrapped-SOL
-  vaults, sit outside the books for good: no instruction pays them out.
+  or a pool's vaults sit outside the books for good: no instruction pays
+  them out.
   Rounding dust (always in the curve's or pool's favour) stays the same way.
 * **Anyone can graduate** a sold-out launch and pays the pool's rent;
   amounts are fixed by the config, so the caller can't change them.
