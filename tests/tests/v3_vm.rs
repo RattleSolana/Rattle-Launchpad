@@ -205,6 +205,8 @@ fn read_curve(d: &[u8]) -> model::Curve {
         vol_slot: u64_at(d, 192),
         graduation_slot: u64_at(d, 200),
         vest_claimed: u64_at(d, 208),
+        creator_base_fees: u64_at(d, 280),
+        platform_base_fees: u64_at(d, 288),
     }
 }
 
@@ -464,6 +466,13 @@ impl Env {
         ])
     }
 
+    /// claim_creator_base_fees (10) or claim_platform_base_fees (11).
+    fn base_claim_ix(&self, l: &Launch, tag: u64, who: &Address, to: &Address) -> Instruction {
+        let mut i = self.vest_ix(l, who, to);
+        i.data = words(tag, &[]);
+        i
+    }
+
     fn vest_ix(&self, l: &Launch, who: &Address, to: &Address) -> Instruction {
         ix(launchpad_id(), words(9, &[]), vec![
             AccountMeta::new(l.curve, false),
@@ -596,6 +605,7 @@ fn simple_params() -> ConfigParams {
         pool_fee_bps: 30,
         metadata_policy: 0,
         fee_mode: FeeMode::Linear,
+        base_fees: false,
         fee_start_bps: 2_000,
         fee_end_bps: 100,
         fee_period: 50,
@@ -806,8 +816,11 @@ fn random_launches(native: bool, seed: u64) {
         let traders: Vec<Trader> = (0..3).map(|_| env.trader(&l, 1 << 62)).collect();
         let q = env.quote_mint;
         let referrer = env.token_account(&q, &Address::new_unique(), 0);
+        // Base-fee buys pay the referral share in tokens, to an account of the mint.
+        let base_referrer = env.token_account(&l.mint, &Address::new_unique(), 0);
         let mut held = [0u64; 3];
         let mut referral_paid = 0;
+        let mut base_referral_paid = 0;
         let (mut accepted, mut refused, mut pool_ops) = (0, 0, 0);
         for step in 0..40 {
             if rng.below(3) == 0 {
@@ -832,27 +845,33 @@ fn random_launches(native: bool, seed: u64) {
                 if matches!(kind, Kind::SellExactIn | Kind::SellExactOut) && tr.tokens > held[who] {
                     continue;
                 }
-                if matches!(kind, Kind::BuyExactIn | Kind::BuyExactOut) && tr.quote + tr.fee > env.amount(&t.quote) {
+                if matches!(kind, Kind::BuyExactIn | Kind::BuyExactOut) && tr.trader_buy_pays() > env.amount(&t.quote) {
                     continue;
                 }
             }
-            let before = (env.amount(&t.quote), env.amount(&t.base), env.amount(&referrer));
-            let r = env.trade(&l, kind, t, a, b, with_ref.then_some(referrer));
+            let buy = matches!(kind, Kind::BuyExactIn | Kind::BuyExactOut);
+            let ref_account = if buy && c.p.base_fees { base_referrer } else { referrer };
+            let before = (env.amount(&t.quote), env.amount(&t.base), env.amount(&ref_account));
+            let r = env.trade(&l, kind, t, a, b, with_ref.then_some(ref_account));
             match res {
                 Ok(tr) => {
                     r.unwrap_or_else(|e| panic!("case {case} step {step}: {kind:?}({a}, {b}) {tr:?}: {e}"));
-                    let after = (env.amount(&t.quote), env.amount(&t.base), env.amount(&referrer));
-                    if matches!(kind, Kind::BuyExactIn | Kind::BuyExactOut) {
-                        assert_eq!(before.0 - after.0, tr.quote + tr.fee);
-                        assert_eq!(after.1 - before.1, tr.tokens);
-                        held[who] += tr.tokens;
+                    let after = (env.amount(&t.quote), env.amount(&t.base), env.amount(&ref_account));
+                    if buy {
+                        assert_eq!(before.0 - after.0, tr.trader_buy_pays());
+                        assert_eq!(after.1 - before.1, tr.trader_buy_gets());
+                        held[who] += tr.trader_buy_gets();
                     } else {
                         assert_eq!(after.0 - before.0, tr.quote - tr.fee);
                         assert_eq!(before.1 - after.1, tr.tokens);
                         held[who] -= tr.tokens;
                     }
                     assert_eq!(after.2 - before.2, tr.referral);
-                    referral_paid += tr.referral;
+                    if tr.fee_in_base {
+                        base_referral_paid += tr.referral;
+                    } else {
+                        referral_paid += tr.referral;
+                    }
                     m = want;
                     accepted += 1;
                 }
@@ -868,9 +887,13 @@ fn random_launches(native: bool, seed: u64) {
             }
             assert_eq!(env.curve(&l), m, "case {case} step {step}");
             assert_eq!(env.amount(&l.quote_vault), m.reserve + m.creator_fees + m.platform_fees);
-            assert_eq!(env.amount(&l.base_vault), c.p.total_supply - m.sold);
+            assert_eq!(env.amount(&l.base_vault), c.p.total_supply - m.sold + m.creator_base_fees + m.platform_base_fees);
         }
         assert_eq!(env.amount(&referrer), referral_paid);
+        assert_eq!(env.amount(&base_referrer), base_referral_paid);
+        if !c.p.base_fees {
+            assert_eq!((m.creator_base_fees, m.platform_base_fees), (0, 0));
+        }
 
         // Fees, claimable any time.
         let creator_quote = env.token_account(&q, &creator.pubkey(), 0);
@@ -884,6 +907,18 @@ fn random_launches(native: bool, seed: u64) {
         }
         let ix = env.claim_ix(&l, 6, &creator.pubkey(), &creator_quote);
         expect_code(env.send(&[ix], &[&creator]), NOTHING_TO_CLAIM, "a second creator claim");
+        // Base fees, claimable any time too, in tokens.
+        let creator_base = env.token_account(&l.mint, &creator.pubkey(), 0);
+        if m.creator_base_fees > 0 {
+            let ix = env.base_claim_ix(&l, 10, &creator.pubkey(), &creator_base);
+            env.send(&[ix], &[&creator]).unwrap();
+            assert_eq!(env.amount(&creator_base), m.creator_base_fees);
+            m.creator_base_fees = 0;
+            assert_eq!(env.curve(&l), m);
+            env.set_token(&creator_base, &l.mint, &creator.pubkey(), 0);
+        }
+        let ix = env.base_claim_ix(&l, 10, &creator.pubkey(), &creator_base);
+        expect_code(env.send(&[ix], &[&creator]), NOTHING_TO_CLAIM, "a creator base claim with nothing owed");
 
         // Graduation before sell-out fails.
         let payer = env.user();
@@ -896,10 +931,17 @@ fn random_launches(native: bool, seed: u64) {
             let have = env.amount(&t.base);
             env.set_token(&t.quote, &q, &t.kp.pubkey(), 1 << 63);
             assert_eq!(env.amount(&t.base), have);
-            let rest = c.sale_amount - m.sold;
-            let tr = m.trade(&c, Kind::BuyExactOut, rest, u64::MAX, env.slot(), false).unwrap();
-            env.trade(&l, Kind::BuyExactOut, t, rest, u64::MAX, None).unwrap();
-            held[0] += tr.tokens;
+            if c.p.base_fees {
+                // Exact in, with more than enough: the curve caps it at the threshold.
+                let tr = m.trade(&c, Kind::BuyExactIn, 1 << 62, 0, env.slot(), false).unwrap();
+                env.trade(&l, Kind::BuyExactIn, t, 1 << 62, 0, None).unwrap();
+                held[0] += tr.trader_buy_gets();
+            } else {
+                let rest = c.sale_amount - m.sold;
+                let tr = m.trade(&c, Kind::BuyExactOut, rest, u64::MAX, env.slot(), false).unwrap();
+                env.trade(&l, Kind::BuyExactOut, t, rest, u64::MAX, None).unwrap();
+                held[0] += tr.tokens;
+            }
         }
         assert_eq!(env.curve(&l), m);
         assert_eq!(m.state, 1);
@@ -907,7 +949,6 @@ fn random_launches(native: bool, seed: u64) {
         let r = env.trade(&l, Kind::SellExactIn, &traders[0], 1, 0, None);
         assert_eq!(code(&r), Some(14), "selling after sell-out");
         // Vesting waits for graduation.
-        let creator_base = env.token_account(&l.mint, &creator.pubkey(), 0);
         if c.p.vest_amount > 0 {
             let ix = env.vest_ix(&l, &creator.pubkey(), &creator_base);
             expect_code(env.send(&[ix], &[&creator]), NOT_GRADUATED, "vesting before graduation");
@@ -919,6 +960,24 @@ fn random_launches(native: bool, seed: u64) {
         assert_eq!(env.curve(&l), m, "case {case} after graduation");
         expect_code(env.send(&[env.graduate_ix(&l, &payer.pubkey(), &leftover_account)], &[&payer]), ALREADY_GRADUATED, "graduating twice");
         assert_eq!(env.amount(&leftover_account), g.leftover);
+        assert_eq!(env.amount(&l.base_vault), c.p.vest_amount + m.creator_base_fees + m.platform_base_fees);
+        // The platform's base fees, after graduation (they wait in the base vault).
+        let recipient_base = env.token_account(&l.mint, &env.recipient.pubkey(), 0);
+        if m.platform_base_fees > 0 {
+            let r = env.recipient.insecure_clone();
+            let ix = env.base_claim_ix(&l, 11, &r.pubkey(), &recipient_base);
+            env.send(&[ix], &[&r]).unwrap();
+            assert_eq!(env.amount(&recipient_base), m.platform_base_fees);
+            m.platform_base_fees = 0;
+        }
+        if m.creator_base_fees > 0 {
+            let ix = env.base_claim_ix(&l, 10, &creator.pubkey(), &creator_base);
+            env.send(&[ix], &[&creator]).unwrap();
+            assert_eq!(env.amount(&creator_base), m.creator_base_fees);
+            m.creator_base_fees = 0;
+            env.set_token(&creator_base, &l.mint, &creator.pubkey(), 0);
+        }
+        assert_eq!(env.curve(&l), m);
         assert_eq!(env.amount(&l.base_vault), c.p.vest_amount);
         assert_eq!(env.amount(&l.quote_vault), m.creator_fees + m.platform_fees);
         let keys = l.pool();
@@ -1541,4 +1600,186 @@ fn compute_budgets() {
     let swap = { let ix = env.swap_ix(&l, &t, 0, 1_000_000, 0); units(&mut env, &[ix], &[&t.kp]) };
     eprintln!("compute units: launch {launch}, buy {buy}, graduate {graduate}, pool swap {swap}");
     assert!(launch < 400_000 && buy < 200_000 && graduate < 1_000_000 && swap < 200_000);
+}
+
+// ------------------------------------------------------------- base fees
+
+fn base_fee_params() -> ConfigParams {
+    ConfigParams { base_fees: true, ..simple_params() }
+}
+
+/// Two launches on a base-fee config, with base fees owed on both.
+fn two_base_fee_launches(env: &mut Env) -> (Launch, Launch, Keypair, Trader, Trader) {
+    let config = env.config(&base_fee_params());
+    let creator = env.user();
+    let l = env.launch(&config, &creator, 0);
+    let l2 = env.launch(&config, &creator, 0);
+    let t = env.trader(&l, 1 << 62);
+    let t2 = env.trader(&l2, 1 << 62);
+    for (l, t) in [(&l, &t), (&l2, &t2)] {
+        env.trade(l, Kind::BuyExactIn, t, 1_000_000_000, 0, None).unwrap();
+        let m = env.curve(l);
+        assert!(m.creator_base_fees > 0 && m.platform_base_fees > 0 && (m.creator_fees, m.platform_fees) == (0, 0));
+    }
+    (l, l2, creator, t, t2)
+}
+
+#[test]
+fn the_fee_mode_takes_only_its_known_bits() {
+    let mut env = Env::new();
+    let partner = env.partner.insecure_clone();
+    let p = simple_params();
+    // fee_mode is the 11th number, after the tag, id and two addresses.
+    for (id, raw) in [(40u64, 32u64), (41, 3), (42, 19), (43, 1 << 63), (44, 17)] {
+        let mut ix = env.config_ix(&partner.pubkey(), id, &p, &env.quote_mint.clone());
+        ix.data[160..168].copy_from_slice(&raw.to_le_bytes());
+        let r = env.send(&[ix], &[&partner]);
+        if raw == 17 {
+            r.unwrap_or_else(|e| panic!("linear with base fees: {e}"));
+        } else {
+            expect_code(r, BAD_PARAMS, &format!("fee mode {raw}"));
+        }
+    }
+}
+
+#[test]
+fn base_fee_trades_refuse_every_substitution() {
+    let mut env = Env::new();
+    let (l, l2, _, t, t2) = two_base_fee_launches(&mut env);
+    let q = env.quote_mint;
+    let base_ref = env.token_account(&l.mint, &Address::new_unique(), 0);
+    let base_ref2 = env.token_account(&l2.mint, &Address::new_unique(), 0);
+    let quote_ref = env.token_account(&q, &Address::new_unique(), 0);
+    let kp = t.kp.insecure_clone();
+    for kind in [Kind::BuyExactIn, Kind::BuyExactOut, Kind::SellExactIn, Kind::SellExactOut] {
+        let buy = matches!(kind, Kind::BuyExactIn | Kind::BuyExactOut);
+        let (a, b) = match kind {
+            Kind::BuyExactIn => (1_000_000_000, 0),
+            Kind::BuyExactOut => (1_000_000, u64::MAX),
+            Kind::SellExactIn => (1_000_000, 0),
+            Kind::SellExactOut => (1_000, u64::MAX),
+        };
+        // A buy's referral share is in tokens, a sell's in the quote.
+        let (referrer, referrer2, wrong) = if buy { (base_ref, base_ref2, quote_ref) } else { (quote_ref, quote_ref, base_ref) };
+        let ix = env.trade_ix(&l, kind, &t, a, b, Some(referrer));
+        let alt = env.trade_ix(&l2, kind, &t2, a, b, Some(referrer2));
+        matrix(&mut env, &ix, &alt, &[&kp], &[3, 4, 9], &format!("base fees {kind:?}"));
+        let mut bad = ix.clone();
+        bad.accounts[9].pubkey = wrong;
+        assert_eq!(code(&env.send(&[bad], &[&kp])), Some(22), "{kind:?}: a referrer of the wrong mint");
+        // Another launch's tokens don't do either.
+        let mut bad = ix.clone();
+        bad.accounts[9].pubkey = base_ref2;
+        assert_eq!(code(&env.send(&[bad], &[&kp])), Some(22), "{kind:?}: a referrer of another launch's mint");
+    }
+    // The base vault itself as the referrer: the share would never leave it.
+    let mut bad = env.trade_ix(&l, Kind::BuyExactIn, &t, 1_000_000_000, 0, None);
+    bad.accounts.push(AccountMeta::new(l.base_vault, false));
+    assert!(env.send(&[bad], &[&kp]).is_err(), "the base vault as the referrer");
+}
+
+#[test]
+fn base_fee_claims_refuse_every_substitution() {
+    let mut env = Env::new();
+    let (l, l2, creator, _, _) = two_base_fee_launches(&mut env);
+    let q = env.quote_mint;
+    let to = env.token_account(&l.mint, &creator.pubkey(), 0);
+    let to2 = env.token_account(&l2.mint, &creator.pubkey(), 0);
+    let owed = env.curve(&l).creator_base_fees;
+    let ix = env.base_claim_ix(&l, 10, &creator.pubkey(), &to);
+    let alt = env.base_claim_ix(&l2, 10, &creator.pubkey(), &to2);
+    matrix(&mut env, &ix, &alt, &[&creator], &[3], "claim_creator_base_fees");
+    assert_eq!(env.amount(&to), owed);
+    expect_code(env.send(&[ix], &[&creator]), NOTHING_TO_CLAIM, "claiming base fees twice");
+    // Into an account of the wrong mint.
+    let quote_acc = env.token_account(&q, &creator.pubkey(), 0);
+    expect_code(env.send(&[env.base_claim_ix(&l2, 10, &creator.pubkey(), &quote_acc)], &[&creator]), 22, "base fees into a quote account");
+    // Only the creator, and only the platform.
+    let mallory = env.user();
+    let mb = env.token_account(&l2.mint, &mallory.pubkey(), 0);
+    expect_code(env.send(&[env.base_claim_ix(&l2, 10, &mallory.pubkey(), &mb)], &[&mallory]), WRONG_OWNER, "someone else's creator base fees");
+    expect_code(env.send(&[env.base_claim_ix(&l2, 11, &mallory.pubkey(), &mb)], &[&mallory]), WRONG_OWNER, "someone else's platform base fees");
+    expect_code(env.send(&[env.base_claim_ix(&l2, 11, &creator.pubkey(), &to2)], &[&creator]), WRONG_OWNER, "the creator taking the platform's base fees");
+    let recipient = env.recipient.insecure_clone();
+    let rto = env.token_account(&l.mint, &recipient.pubkey(), 0);
+    let rto2 = env.token_account(&l2.mint, &recipient.pubkey(), 0);
+    let owed = env.curve(&l).platform_base_fees;
+    let ix = env.base_claim_ix(&l, 11, &recipient.pubkey(), &rto);
+    let alt = env.base_claim_ix(&l2, 11, &recipient.pubkey(), &rto2);
+    matrix(&mut env, &ix, &alt, &[&recipient], &[3], "claim_platform_base_fees");
+    assert_eq!(env.amount(&rto), owed);
+    // The quote claims have nothing: buys paid no quote fees.
+    let rq = env.token_account(&q, &recipient.pubkey(), 0);
+    expect_code(env.send(&[env.claim_ix(&l, 7, &recipient.pubkey(), &rq)], &[&recipient]), NOTHING_TO_CLAIM, "quote fees from base-fee buys");
+}
+
+#[test]
+fn base_fees_survive_graduation_and_donations() {
+    let mut env = Env::new();
+    let (l, _, creator, t, _) = two_base_fee_launches(&mut env);
+    // Someone sends tokens to the base vault: outside the books.
+    let donor = env.token_account(&l.mint, &t.kp.pubkey(), 0);
+    let have = env.amount(&t.base);
+    env.send(&[spl_transfer(&t.base, &l.base_vault, &t.kp.pubkey(), have / 2)], &[&t.kp]).unwrap();
+    let _ = donor;
+    // Sell out with an exact-in buy (an exact-out one can't name the last
+    // tokens after the fee); graduate; then everyone claims.
+    env.set_token(&t.quote, &env.quote_mint.clone(), &t.kp.pubkey(), 1 << 62);
+    env.trade(&l, Kind::BuyExactIn, &t, 1 << 61, 0, None).unwrap();
+    let m = env.curve(&l);
+    assert_eq!(m.state, 1);
+    let payer = env.user();
+    let leftover = env.token_account(&l.mint, &env.leftover.pubkey(), 0);
+    env.send(&[env.graduate_ix(&l, &payer.pubkey(), &leftover)], &[&payer]).unwrap();
+    let m = env.curve(&l);
+    let donated = have / 2;
+    let c = Config::new(base_fee_params()).unwrap();
+    assert_eq!(env.amount(&l.base_vault), c.p.vest_amount + m.creator_base_fees + m.platform_base_fees + donated);
+    let to = env.token_account(&l.mint, &creator.pubkey(), 0);
+    env.send(&[env.base_claim_ix(&l, 10, &creator.pubkey(), &to)], &[&creator]).unwrap();
+    assert_eq!(env.amount(&to), m.creator_base_fees);
+    let r = env.recipient.insecure_clone();
+    let rto = env.token_account(&l.mint, &r.pubkey(), 0);
+    env.send(&[env.base_claim_ix(&l, 11, &r.pubkey(), &rto)], &[&r]).unwrap();
+    assert_eq!(env.amount(&rto), m.platform_base_fees);
+    // Vesting still pays in full, and the donation stays where it was sent.
+    env.warp(c.p.vest_cliff + c.p.vest_duration + 1);
+    let vb = env.token_account(&l.mint, &creator.pubkey(), 0);
+    env.send(&[env.vest_ix(&l, &creator.pubkey(), &to)], &[&creator]).unwrap();
+    let _ = vb;
+    assert_eq!(env.amount(&to), m.creator_base_fees + c.p.vest_amount);
+    assert_eq!(env.amount(&l.base_vault), donated);
+}
+
+#[test]
+fn the_completing_base_fee_buy_may_leave_the_buyer_nothing() {
+    let mut env = Env::new();
+    let config = env.config(&base_fee_params());
+    let creator = env.user();
+    let l = env.launch(&config, &creator, 0);
+    let t = env.trader(&l, 1 << 62);
+    let c = Config::new(base_fee_params()).unwrap();
+    // Buy until exactly one token unit is left: find an exact-out amount
+    // whose gross (net plus fee) is everything but one.
+    let mut m = env.curve(&l);
+    let now = env.slot();
+    let rate = m.rate(&c, now);
+    assert!(rate > 0);
+    let want = c.sale_amount - m.sold - 1;
+    let net = (0..20_000u64)
+        .map(|k| (want as u128 * (model::BPS - rate) as u128 / model::BPS as u128) as u64 - k)
+        .find(|&a| model::ceil_div(a as u128 * model::BPS as u128, (model::BPS - rate) as u128) as u64 == want)
+        .expect("an amount that leaves one unit");
+    m.trade(&c, Kind::BuyExactOut, net, u64::MAX, now, false).unwrap();
+    env.trade(&l, Kind::BuyExactOut, &t, net, u64::MAX, None).unwrap();
+    assert_eq!(env.curve(&l), m);
+    assert_eq!(c.sale_amount - m.sold, 1);
+    // The last unit: its fee rounds up to all of it, and the buy still completes the sale.
+    let before = env.amount(&t.base);
+    let tr = m.trade(&c, Kind::BuyExactIn, 1 << 40, 0, env.slot(), false).unwrap();
+    assert_eq!((tr.tokens, tr.fee, tr.trader_buy_gets()), (1, 1, 0));
+    env.trade(&l, Kind::BuyExactIn, &t, 1 << 40, 0, None).unwrap();
+    assert_eq!(env.curve(&l), m);
+    assert_eq!(m.state, 1, "sold out");
+    assert_eq!(env.amount(&t.base), before);
 }

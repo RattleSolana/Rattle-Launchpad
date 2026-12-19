@@ -79,9 +79,19 @@ pub struct Curve {
     base_bump: u64,
     quote_bump: u64,
     pool: [u8; 32],
+    // Fees paid in base tokens (configs with BASE_FEES): buys pay their fee
+    // in the tokens bought. They stay in the base vault until claimed.
+    creator_base_fees: u64,
+    platform_base_fees: u64,
 }
 
 pub const CURVE_SIZE: u64 = 384;
+
+/// `fee_mode`'s low four bits are the fee schedule (0 fixed, 1 linear,
+/// 2 exponential); BASE_FEES set means buys pay their fee in the tokens
+/// bought, so fees accrue in both tokens (sells always pay in the quote).
+pub const FEE_SCHEDULE: u64 = 15;
+pub const BASE_FEES: u64 = 16;
 
 pub const TRADING: u64 = 0;
 pub const SOLD: u64 = 1;

@@ -24,7 +24,7 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-fn ceil_div(a: u128, b: u128) -> u128 {
+pub fn ceil_div(a: u128, b: u128) -> u128 {
     a.div_ceil(b)
 }
 
@@ -45,6 +45,9 @@ pub struct Segment {
     /// The curve's quote at the segment's start (computed).
     pub q0: u64,
 }
+
+/// `fee_mode`'s bit for base fees.
+pub const BASE_FEES: u64 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeeMode {
@@ -67,6 +70,9 @@ pub struct ConfigParams {
     pub pool_fee_bps: u64,
     pub metadata_policy: u64,
     pub fee_mode: FeeMode,
+    /// Buys pay their fee in the tokens bought, so fees accrue in both
+    /// tokens (sells pay in the quote either way). Bit 4 of `fee_mode`.
+    pub base_fees: bool,
     pub fee_start_bps: u64,
     pub fee_end_bps: u64,
     pub fee_period: u64,
@@ -94,7 +100,7 @@ impl ConfigParams {
             self.lp_creator_bps,
             self.pool_fee_bps,
             self.metadata_policy,
-            self.fee_mode as u64,
+            self.fee_mode as u64 | if self.base_fees { BASE_FEES } else { 0 },
             self.fee_start_bps,
             self.fee_end_bps,
             self.fee_period,
@@ -286,6 +292,8 @@ pub struct Curve {
     pub vol_slot: u64,
     pub graduation_slot: u64,
     pub vest_claimed: u64,
+    pub creator_base_fees: u64,
+    pub platform_base_fees: u64,
 }
 
 /// What a trade did.
@@ -299,12 +307,18 @@ pub struct Trade {
     pub referral: u64,
     pub platform: u64,
     pub rate: u64,
+    /// The fee (and its shares) are in base tokens: a buy on a base-fee config.
+    pub fee_in_base: bool,
 }
 
 impl Trade {
     /// What the trader paid (a buy) or received (a sell).
     pub fn trader_buy_pays(&self) -> u64 {
-        self.quote + self.fee
+        if self.fee_in_base { self.quote } else { self.quote + self.fee }
+    }
+    /// The tokens a buyer receives.
+    pub fn trader_buy_gets(&self) -> u64 {
+        if self.fee_in_base { self.tokens - self.fee } else { self.tokens }
     }
     pub fn trader_sell_gets(&self) -> u64 {
         self.quote - self.fee
@@ -346,7 +360,23 @@ impl Curve {
             return Err(Error::SoldOut);
         }
         let rate = self.rate(c, now);
+        let buy = matches!(kind, Kind::BuyExactIn | Kind::BuyExactOut);
+        let fee_in_base = buy && c.p.base_fees;
         let (new_sold, tokens, quote) = match kind {
+            // Base-fee buys: the fee comes out of the tokens the curve sells.
+            Kind::BuyExactIn if fee_in_base => {
+                let to = self.reserve.checked_add(a).ok_or(Error::BadParams)?;
+                let s2 = c.max_sold(to.min(c.threshold));
+                (s2, s2 - self.sold, c.q(s2) - self.reserve)
+            }
+            Kind::BuyExactOut if fee_in_base => {
+                let gross = ceil_div(a as u128 * BPS as u128, (BPS - rate) as u128);
+                if gross > (c.sale_amount - self.sold) as u128 {
+                    return Err(Error::SoldOut);
+                }
+                let s2 = self.sold + gross as u64;
+                (s2, gross as u64, c.q(s2) - self.reserve)
+            }
             Kind::BuyExactIn => {
                 let budget = (a as u128 * BPS as u128 / (BPS + rate) as u128) as u64;
                 let to = self.reserve.checked_add(budget).ok_or(Error::BadParams)?;
@@ -370,17 +400,29 @@ impl Curve {
                 (s2, self.sold - s2, self.reserve - c.q(s2))
             }
         };
-        let buy = matches!(kind, Kind::BuyExactIn | Kind::BuyExactOut);
         // A trade must move tokens and quote, except the buy that completes
         // the sale: the last tokens can cost nothing (the quote rounds to the
         // threshold early), and refusing them would stop graduation forever.
         if tokens == 0 || (quote == 0 && !(buy && new_sold == c.sale_amount)) {
             return Err(Error::ZeroAmount);
         }
-        let fee = bps_up(quote, rate);
+        let fee = if fee_in_base {
+            match kind {
+                Kind::BuyExactIn => bps_up(tokens, rate),
+                _ => tokens - a,
+            }
+        } else {
+            bps_up(quote, rate)
+        };
+        // Likewise, the completing base-fee buy may leave nothing after the fee.
+        if fee_in_base && tokens == fee && new_sold != c.sale_amount {
+            return Err(Error::ZeroAmount);
+        }
         match kind {
-            Kind::BuyExactIn if quote + fee > a || tokens < b => return Err(Error::Slippage),
-            Kind::BuyExactOut if quote + fee > b => return Err(Error::Slippage),
+            Kind::BuyExactIn if fee_in_base && (quote > a || tokens - fee < b) => return Err(Error::Slippage),
+            Kind::BuyExactOut if fee_in_base && quote > b => return Err(Error::Slippage),
+            Kind::BuyExactIn if !fee_in_base && (quote + fee > a || tokens < b) => return Err(Error::Slippage),
+            Kind::BuyExactOut if !fee_in_base && quote + fee > b => return Err(Error::Slippage),
             Kind::SellExactIn if quote - fee < b => return Err(Error::Slippage),
             Kind::SellExactOut if quote - fee < a || tokens > b => return Err(Error::Slippage),
             _ => {}
@@ -390,8 +432,16 @@ impl Curve {
         let platform = fee - creator - referral;
         // Unclaimed fees live in the quote vault with the reserve, a u64: the
         // program's checked additions abort before they could overflow.
-        let creator_fees = self.creator_fees.checked_add(creator).ok_or(Error::Overflow)?;
-        let platform_fees = self.platform_fees.checked_add(platform).ok_or(Error::Overflow)?;
+        let (creator_fees, platform_fees, creator_base_fees, platform_base_fees) = if fee_in_base {
+            (self.creator_fees, self.platform_fees, self.creator_base_fees + creator, self.platform_base_fees + platform)
+        } else {
+            (
+                self.creator_fees.checked_add(creator).ok_or(Error::Overflow)?,
+                self.platform_fees.checked_add(platform).ok_or(Error::Overflow)?,
+                self.creator_base_fees,
+                self.platform_base_fees,
+            )
+        };
         // Volatility.
         if c.p.dyn_max_bps > 0 {
             let before = c.price(self.sold) as u128;
@@ -404,10 +454,12 @@ impl Curve {
         self.reserve = c.q(new_sold);
         self.creator_fees = creator_fees;
         self.platform_fees = platform_fees;
+        self.creator_base_fees = creator_base_fees;
+        self.platform_base_fees = platform_base_fees;
         if buy && self.sold == c.sale_amount {
             self.state = 1;
         }
-        Ok(Trade { tokens, quote, fee, creator, referral, platform, rate })
+        Ok(Trade { tokens, quote, fee, creator, referral, platform, rate, fee_in_base })
     }
 
     /// The amounts graduation moves.

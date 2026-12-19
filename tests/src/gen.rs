@@ -53,6 +53,7 @@ pub fn random_config(rng: &mut Rng) -> Config {
             pool_fee_bps: rng.range(1, 1_000),
             metadata_policy: rng.range(0, 2),
             fee_mode,
+            base_fees: rng.below(2) == 0,
             fee_start_bps,
             fee_end_bps,
             fee_period: rng.range(1, 2_000),

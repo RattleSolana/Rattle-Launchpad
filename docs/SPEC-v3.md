@@ -94,7 +94,7 @@ All little-endian. `[32]` is a public key.
 | 232 | lp_creator_bps | creator's share of the locked liquidity, ≤ 10,000 |
 | 240 | pool_fee_bps | 1..=1,000 |
 | 248 | metadata_policy | 0 immutable, 1 creator may update, 2 partner may update |
-| 256 | fee_mode | 0 fixed, 1 linear decay, 2 exponential decay |
+| 256 | fee_mode | bits 0–3: the schedule, 0 fixed, 1 linear decay, 2 exponential decay; bit 4 (16): BASE_FEES, buys pay their fee in the tokens bought (see Fees); any other bit is BAD_PARAMS |
 | 264 | fee_start_bps | ≤ 5,000; the rate at launch |
 | 272 | fee_end_bps | ≤ fee_start_bps; the rate after the schedule |
 | 280 | fee_period | linear: slots to go from start to end; exponential: slots per step; > 0 unless fixed |
@@ -133,7 +133,9 @@ The config is 344 + 16 × 32 = 856 bytes.
 | 232 | base_vault_bump (`("base", curve)`) |
 | 240 | quote_vault_bump (`("quote", curve)`) |
 | 248 | pool [32], once graduated |
-| 280..384 | reserved, zero |
+| 280 | creator_base_fees (tokens, unclaimed; BASE_FEES configs) |
+| 288 | platform_base_fees (tokens, unclaimed) |
+| 296..384 | reserved, zero |
 
 The base vault and quote vault are SPL token accounts at the program
 addresses `("base", curve)` and `("quote", curve)`, owned by the authority
@@ -200,6 +202,16 @@ curve takes or gives. It splits as:
 Creator and platform shares accrue in the curve and stay in the quote
 vault until claimed; the referral share is paid out at once.
 
+**Base fees.** With BASE_FEES in `fee_mode`, a buy's fee is taken in
+tokens instead, out of the tokens the curve sells, `fee = ⌈tokens · rate
+/ 10,000⌉` (exact in) or `tokens − amount` (exact out, below), and splits
+the same way. The creator's and platform's shares accrue as
+`creator_base_fees` and `platform_base_fees` and stay in the base vault
+until claimed (instructions 10 and 11, any time, before or after
+graduation); the referral share is paid at once in tokens, so a buy's
+referrer account is one of the launch's mint (a sell's, of the quote).
+Sells pay in the quote as always. So fees accrue in both tokens.
+
 ## Trading
 
 All four take slippage limits and fail with SLIPPAGE when they're not met.
@@ -218,11 +230,25 @@ so graduation moves exact amounts).
   tokens `s − s' ≤ max_tokens`; gets `g − fee ≥ want`.
 * When `s'` reaches `S`, state becomes 1 (sold out).
 
+With base fees, buys change as follows (`c = Q(s') − R` is all the buyer
+pays, there's no quote fee):
+
+* **buy_exact_in(max_in, min_out)**: `s' = maxSold(min(R + max_in, T))`,
+  tokens `t = s' − s`, fee `f = ⌈t · rate / 10,000⌉`; the buyer gets
+  `t − f ≥ min_out` and pays `c ≤ max_in`.
+* **buy_exact_out(amount, max_in)**: `t = ⌈amount · 10,000 / (10,000 −
+  rate)⌉ ≤ S − s` (else SOLD_OUT), `f = t − amount ≥ ⌈t · rate /
+  10,000⌉`; the buyer gets exactly `amount` and pays `c ≤ max_in`. (So an
+  exact-out buy can't always name the very last tokens; an exact-in buy
+  with enough budget always completes the sale, as `maxSold(T) = S`.)
+
 A trade that moves no tokens or no quote fails with ZERO_AMOUNT, with one
 exception: the buy that completes the sale may cost nothing. Q rounds up,
 so the curve can reach the threshold a few tokens before S; refusing those
 free tokens would leave the launch unable to sell out and graduate. Free
 tokens can't be sold for anything (Q is a function of s), so nothing leaks.
+Likewise, with base fees, the buy that completes the sale may leave the
+buyer nothing after the fee (one last token, its fee rounded up to it).
 
 ## Graduation
 
@@ -256,7 +282,7 @@ it when `duration = 0`).
 |---:|---|---|
 | 0 | create_config(id, fee_recipient[32], leftover_receiver[32], 20 numbers (the config's settable fields, offsets 152..=328 except the computed ones, in order), n, 3·n numbers) | config w, partner w s, quote mint, system |
 | 1 | launch(name_len, symbol_len, uri_len, name[32], symbol[16], uri[200]) | curve w s, config, creator w s, mint w, authority, base vault w, quote vault w, quote mint, metadata w, system, token, metadata program; plus the partner when the metadata policy is 2. The creator's first buy is a buy_exact_in later in the same transaction (their token account for the mint can only be made once launch has made the mint) |
-| 2 | buy_exact_in(max_in, min_out) | curve w, config, trader s, trader quote w, trader base w, base vault w, quote vault w, authority, token, [referrer quote w] |
+| 2 | buy_exact_in(max_in, min_out) | curve w, config, trader s, trader quote w, trader base w, base vault w, quote vault w, authority, token, [referrer w: of the quote mint, or of the launch's mint for a buy with base fees] |
 | 3 | buy_exact_out(amount, max_in) | same |
 | 4 | sell_exact_in(amount, min_out) | same |
 | 5 | sell_exact_out(want, max_tokens) | same |
@@ -264,14 +290,20 @@ it when `duration = 0`).
 | 7 | claim_platform_fees() | curve w, config, fee recipient s, recipient quote w, quote vault w, authority, token |
 | 8 | graduate() | see programs/v3/launchpad.rt |
 | 9 | claim_vesting() | curve w, config, creator s, creator base w, base vault w, authority, token |
+| 10 | claim_creator_base_fees() | curve w, config, creator s, creator base w, base vault w, authority, token |
+| 11 | claim_platform_base_fees() | curve w, config, fee recipient s, recipient base w, base vault w, authority, token |
 
 ## Invariants (checked by the tests; the accounting ones also on chain)
 
 1. `R = Q(s)` after every instruction.
 2. Quote vault balance ≥ `R + creator_fees + platform_fees` while trading,
    and no instruction changes the surplus (quote anyone sent unasked).
-3. Base vault balance = `total_supply − s − vest_claimed` before
-   graduation, `vest_amount − vest_claimed` after it.
+3. Base vault balance ≥ `total_supply − s` before graduation,
+   `vest_amount − vest_claimed` after it, plus `creator_base_fees +
+   platform_base_fees` in both, and no instruction changes the surplus
+   (tokens anyone sent unasked).
+3b. Every token sold is held by a trader or is a base fee (owed, or paid
+   to a referrer): traders' tokens + base fees taken = `s`.
 4. The mint's supply is `total_supply` forever and it has no mint or
    freeze authority.
 5. Any sequence of trades by any traders that starts and ends at the same

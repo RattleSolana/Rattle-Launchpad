@@ -154,6 +154,7 @@ function showConfig() {
   const lines = [
     `Quote: ${c.quote.symbol} · supply ${tokenText(c, c.totalSupply)} (${c.tokenDecimals} decimals), ${tokenText(c, c.saleAmount)} for sale in ${c.segments.length} segment${c.segments.length > 1 ? "s" : ""}`,
     `Fee: ${c.feeMode === 0n ? pct(c.feeStartBps) : `${pct(c.feeStartBps)} falling ${v3.FEE_MODES[Number(c.feeMode)]}ly to ${pct(c.feeEndBps)} over ${c.feePeriod}${c.feeMode === 2n ? "-slot steps" : " slots"}`}${c.dynMaxBps > 0n ? `, plus up to ${pct(c.dynMaxBps)} when volatile` : ""}`,
+    ...(c.baseFees ? ["Buys pay their fee in the tokens bought, sells in the quote: fees accrue in both"] : []),
     `Of each fee: creator ${pct(c.creatorShareBps)}, ${c.referralShareBps > 0n ? `referrer ${pct(c.referralShareBps)} of the rest` : "no referrals"}, platform the remainder`,
     `Graduates at ${quoteText(c, c.threshold)}; migration fee ${pct(c.migrationFeeBps)}; locked liquidity ${pct(c.lpCreatorBps)} creator / ${pct(10_000n - c.lpCreatorBps)} platform; pool fee ${pct(c.poolFeeBps)}`,
     c.vestAmount > 0n ? `Creator vesting: ${tokenText(c, c.vestAmount)} tokens over ${c.vestDuration} slots after a ${c.vestCliff}-slot cliff, from graduation` : "No creator vesting",
@@ -209,8 +210,8 @@ function updatePreview() {
   rows.push(["Token", `${$("name").value.trim() || "—"} (${$("symbol").value.trim() || "—"})`]);
   if (q?.error) rows.push(["First buy", `✗ ${q.error}`]);
   else if (buy) {
-    rows.push(["First buy", `${tokenText(c, buy.tokens)} tokens for ${quoteText(c, buy.pays)}`]);
-    rows.push(["Of the sale", `${((Number(buy.tokens) / Number(c.saleAmount)) * 100).toFixed(2)}%, fee ${quoteText(c, buy.fee)} (${pct(buy.rate)})`]);
+    rows.push(["First buy", `${tokenText(c, buy.receives)} tokens for ${quoteText(c, buy.pays)}`]);
+    rows.push(["Of the sale", `${((Number(buy.tokens) / Number(c.saleAmount)) * 100).toFixed(2)}%, fee ${buy.feeInBase ? `${tokenText(c, buy.fee)} tokens` : quoteText(c, buy.fee)} (${pct(buy.rate)})`]);
   } else rows.push(["First buy", "none"]);
   rows.push(["You also pay", "the rent for the launch's accounts, and the network fee, in SOL"]);
   $("review").replaceChildren(...rows.map(([k, v]) => {
@@ -529,11 +530,12 @@ async function refreshWallet() {
 
   const isCreator = me && curve.creator.equals(me);
   const isPlatform = me && c.feeRecipient.equals(me);
-  $("d-cfees").textContent = quoteText(c, curve.creatorFees);
+  const both = (n, nb) => (nb > 0n || c.baseFees ? `${quoteText(c, n)} + ${tokenText(c, nb)} ${o.symbol}` : quoteText(c, n));
+  $("d-cfees").textContent = both(curve.creatorFees, curve.creatorBaseFees);
   $("d-cterms").textContent = `(${pct(c.creatorShareBps)} of every fee${c.migrationCreatorBps > 0n ? `, ${pct(c.migrationCreatorBps)} of the migration fee` : ""})`;
-  $("claim-creator").hidden = !(isCreator && curve.creatorFees > 0n);
-  $("d-pfees").textContent = quoteText(c, curve.platformFees);
-  $("claim-platform").hidden = !(isPlatform && curve.platformFees > 0n);
+  $("claim-creator").hidden = !(isCreator && (curve.creatorFees > 0n || curve.creatorBaseFees > 0n));
+  $("d-pfees").textContent = both(curve.platformFees, curve.platformBaseFees);
+  $("claim-platform").hidden = !(isPlatform && (curve.platformFees > 0n || curve.platformBaseFees > 0n));
 
   $("vest-line").hidden = c.vestAmount === 0n;
   const due = v3.vested(c, curve, slot);
@@ -665,15 +667,16 @@ function plan() {
   else { kind = v3.KIND.sellExactOut; a = amount; b = open.baseBal; }
   const q = v3.quoteTrade(c, curve, kind, a, kind === v3.KIND.buyExactOut ? 1n << 62n : b, at, ref);
   if (q.error) return { error: v3.ERRORS[q.error] };
-  if (kind === v3.KIND.buyExactIn) b = (q.tokens * keep) / 10_000n;
+  if (kind === v3.KIND.buyExactIn) b = (q.receives * keep) / 10_000n;
   if (kind === v3.KIND.buyExactOut) b = (q.pays * extra) / 10_000n;
   if (kind === v3.KIND.sellExactIn) b = (q.gets * keep) / 10_000n;
   if (kind === v3.KIND.sellExactOut) b = (q.tokens * extra) / 10_000n;
-  const fee = `fee ${quoteText(c, q.fee)} (${pct(q.rate)})${ref ? `, ${quoteText(c, q.referral)} of it to your referrer` : ""}`;
+  const feeText = (n) => (q.feeInBase ? `${tokenText(c, n)} ${open.symbol}` : quoteText(c, n));
+  const fee = `fee ${feeText(q.fee)} (${pct(q.rate)})${ref ? `, ${feeText(q.referral)} of it to your referrer` : ""}`;
   const text = buy
-    ? `${tokenText(c, q.tokens)} ${open.symbol} for ${quoteText(c, q.pays)}; ${fee}${q.newSold === c.saleAmount ? "; this buy sells out the curve" : ""}`
+    ? `${tokenText(c, q.receives)} ${open.symbol} for ${quoteText(c, q.pays)}; ${fee}${q.newSold === c.saleAmount ? "; this buy sells out the curve" : ""}`
     : `${tokenText(c, q.tokens)} ${open.symbol} for ${quoteText(c, q.gets)}; ${fee}`;
-  return { kind, a, b, ref, text };
+  return { kind, a, b, ref, text, feeInBase: q.feeInBase };
 }
 
 function updateQuote() {
@@ -702,7 +705,9 @@ $("trade").onclick = async () => {
     tx = v3.swapTx(keys.mint, c.quoteMint, me, p.side, p.amount, p.min);
   } else {
     let referrer = null;
-    if (p.ref && (await conn.getAccountInfo(v3.ata(REF, c.quoteMint)))) referrer = v3.ata(REF, c.quoteMint);
+    // The referral share is paid in the fee's token: the referrer needs an account for it.
+    const refMint = p.feeInBase ? keys.mint : c.quoteMint;
+    if (p.ref && (await conn.getAccountInfo(v3.ata(REF, refMint)))) referrer = v3.ata(REF, refMint);
     tx = v3.tradeTx(keys, c.quoteMint, me, p.kind, p.a, p.b, referrer);
   }
   if (await send(tx, `${side === "buy" ? "Buy" : "Sell"} ${o.name}`)) await reshow(o);
@@ -717,12 +722,20 @@ $("graduate").onclick = async () => {
   }
 };
 
+/** Claims a side's fees: the quote ones, and the base ones on base-fee configs. */
+async function claimBoth(keys, c, curve, platform) {
+  const what = platform ? "Claim platform fees" : "Claim creator rewards";
+  const [quote, base] = platform ? [curve.platformFees, curve.platformBaseFees] : [curve.creatorFees, curve.creatorBaseFees];
+  let ok = true;
+  if (quote > 0n) ok = !!(await send(v3.claimTx(keys, c.quoteMint, wallet.publicKey, platform), what)) && ok;
+  if (base > 0n) ok = !!(await send(v3.claimBaseTx(keys, wallet.publicKey, platform), `${what} in tokens`)) && ok;
+  return ok;
+}
+
 const claim = (platform) => async () => {
   const o = open;
   if (!o) return;
-  if (await send(v3.claimTx(o.keys, o.config.quoteMint, wallet.publicKey, platform), platform ? "Claim platform fees" : "Claim creator rewards")) {
-    await reshow(o);
-  }
+  if (await claimBoth(o.keys, o.config, o.curve, platform)) await reshow(o);
 };
 $("claim-creator").onclick = claim(false);
 $("claim-platform").onclick = claim(true);
@@ -792,7 +805,7 @@ async function loadDashboard() {
     await loadLaunches();
     const me = wallet.publicKey;
     const mine = launches.filter((l) => l.curve.creator.equals(me));
-    const platform = launches.filter((l) => l.config.feeRecipient.equals(me) && l.curve.platformFees > 0n);
+    const platform = launches.filter((l) => l.config.feeRecipient.equals(me) && (l.curve.platformFees > 0n || l.curve.platformBaseFees > 0n));
     // Graduated launches: their pools and the creator's locked positions.
     const grads = mine.filter((l) => l.curve.state === 2);
     const pks = grads.map((l) => v3.poolKeys(v3.launchKeys(l.curve.address).mint));
@@ -812,7 +825,7 @@ async function loadDashboard() {
     };
     $("dash-tiles").replaceChildren(
       tile("Launches", String(mine.length), `${mine.filter((l) => l.curve.state === 0).length} trading · ${grads.length} graduated`),
-      tile("Unclaimed rewards", sumText(mine.map((l) => [l.config, l.curve.creatorFees])), "your share of every trading fee"),
+      tile("Unclaimed rewards", sumText(mine.map((l) => [l.config, l.curve.creatorFees])) + (mine.some((l) => l.curve.creatorBaseFees > 0n) ? " + tokens" : ""), "your share of every trading fee"),
       tile("Locked liquidity fees", sumText(grads.map((l) => [l.config, l.lpFees ?? 0n])), "from your locked pool positions"),
       tile("Vesting to claim", (() => {
         const due = mine.filter((l) => l.vestDue > 0n);
@@ -880,8 +893,9 @@ function dashRow(l) {
     if (button) d.append(button);
     return d;
   };
-  cells.append(cell("Rewards claimable", quoteText(c, l.curve.creatorFees),
-    l.curve.creatorFees > 0n ? claimButton("Claim rewards", () => send(v3.claimTx(keys, c.quoteMint, wallet.publicKey, false), "Claim creator rewards")) : null));
+  const rewards = c.baseFees ? `${quoteText(c, l.curve.creatorFees)} + ${tokenText(c, l.curve.creatorBaseFees)} ${l.symbol}` : quoteText(c, l.curve.creatorFees);
+  cells.append(cell("Rewards claimable", rewards,
+    l.curve.creatorFees > 0n || l.curve.creatorBaseFees > 0n ? claimButton("Claim rewards", () => claimBoth(keys, c, l.curve, false)) : null));
   if (l.curve.state === 2) {
     cells.append(cell("Locked liquidity fees", quoteText(c, l.lpFees ?? 0n),
       l.lpFees > 0n ? claimButton("Claim fees", () => send(v3.poolClaimTx(keys.mint, c.quoteMint, l.position.address, wallet.publicKey), "Claim liquidity fees")) : null));
@@ -937,8 +951,9 @@ function platformRow(l) {
   const c = l.config;
   const keys = { ...v3.launchKeys(l.curve.address), config: c.address };
   const row = Object.assign(document.createElement("div"), { className: "line dash-line" });
-  row.append(Object.assign(document.createElement("span"), { textContent: `${l.name} (${l.symbol}): ${quoteText(c, l.curve.platformFees)}` }),
-    claimButton("Claim", () => send(v3.claimTx(keys, c.quoteMint, wallet.publicKey, true), "Claim platform fees")));
+  const owed = l.curve.platformBaseFees > 0n ? `${quoteText(c, l.curve.platformFees)} + ${tokenText(c, l.curve.platformBaseFees)} ${l.symbol}` : quoteText(c, l.curve.platformFees);
+  row.append(Object.assign(document.createElement("span"), { textContent: `${l.name} (${l.symbol}): ${owed}` }),
+    claimButton("Claim", () => claimBoth(keys, c, l.curve, true)));
   return row;
 }
 

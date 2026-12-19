@@ -89,14 +89,14 @@ pub fn base_rate(c: u64, e: u64) -> u64 {
     let start = cfg.fee_start_bps;
     let end = cfg.fee_end_bps;
     let period = cfg.fee_period;
-    if cfg.fee_mode == 1 {
+    if cfg.fee_mode & FEE_SCHEDULE == 1 {
         if e >= period {
             return end;
         }
         let span = (start - end) as u128;
         return end + ((span * (period - e) as u128 + period as u128 - 1) / period as u128) as u64;
     }
-    if cfg.fee_mode == 2 {
+    if cfg.fee_mode & FEE_SCHEDULE == 2 {
         let mut steps = e / period;
         if steps > 64 {
             steps = 64;

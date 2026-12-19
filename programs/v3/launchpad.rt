@@ -28,6 +28,11 @@
 //!        pool authority, pool base vault w, pool quote vault w,
 //!        creator's locked position w, platform's locked position w]
 //!   9 claim_vesting()        [curve w, config, creator s, creator base w, base vault w, authority, token]
+//!  10 claim_creator_base_fees()   [curve w, config, creator s, creator base w, base vault w, authority, token]
+//!  11 claim_platform_base_fees()  [curve w, config, fee recipient s, recipient base w, base vault w, authority, token]
+//!
+//! With BASE_FEES in the config's fee mode, buys pay their fee in the
+//! tokens bought, and a buy's referrer account is one of the base mint.
 
 mod cpi;
 mod ids;
@@ -169,6 +174,32 @@ fn base_surplus(base_vault: u64, owed: u64) -> u64 {
     held - owed
 }
 
+/// The base fees the curve owes its creator and platform.
+fn base_fees_owed(cur: u64) -> u64 {
+    let c = Curve::at(cur);
+    let owed = c.creator_base_fees as u128 + c.platform_base_fees as u128;
+    if owed > u64::MAX as u128 {
+        abort();
+    }
+    owed as u64
+}
+
+/// The base tokens the curve accounts for: before graduation everything
+/// not sold, after it the vesting not yet claimed; and the base fees owed.
+fn base_owed(cfg_at: u64, cur_at: u64) -> u64 {
+    let cfg = Config::at(cfg_at);
+    let cur = Curve::at(cur_at);
+    let mut books: u128 = (cfg.total_supply - cur.sold) as u128;
+    if cur.state == GRADUATED {
+        books = (cfg.vest_amount - cur.vest_claimed) as u128;
+    }
+    let owed = books + base_fees_owed(cur_at) as u128;
+    if owed > u64::MAX as u128 {
+        abort();
+    }
+    owed as u64
+}
+
 // ---------------------------------------------------------------- config
 
 /// The 20 numbers of create_config, as offsets into the config.
@@ -252,16 +283,17 @@ fn validate_config(c: u64, segs: u64, n: u64) -> u64 {
     if cfg.pool_fee_bps == 0 || cfg.pool_fee_bps > 1_000 || cfg.metadata_policy > 2 {
         return BAD_PARAMS;
     }
-    if cfg.fee_start_bps > 5_000 || cfg.fee_end_bps > cfg.fee_start_bps || cfg.fee_mode > 2 {
+    let schedule = cfg.fee_mode & FEE_SCHEDULE;
+    if cfg.fee_start_bps > 5_000 || cfg.fee_end_bps > cfg.fee_start_bps || schedule > 2 || cfg.fee_mode > (FEE_SCHEDULE | BASE_FEES) {
         return BAD_PARAMS;
     }
-    if cfg.fee_mode == 0 && cfg.fee_end_bps != cfg.fee_start_bps {
+    if schedule == 0 && cfg.fee_end_bps != cfg.fee_start_bps {
         return BAD_PARAMS;
     }
-    if cfg.fee_mode != 0 && cfg.fee_period == 0 {
+    if schedule != 0 && cfg.fee_period == 0 {
         return BAD_PARAMS;
     }
-    if cfg.fee_mode == 2 && (cfg.fee_reduction_bps == 0 || cfg.fee_reduction_bps >= BPS) {
+    if schedule == 2 && (cfg.fee_reduction_bps == 0 || cfg.fee_reduction_bps >= BPS) {
         return BAD_PARAMS;
     }
     if cfg.dyn_max_bps > 2_000 || cfg.dyn_factor > 100_000 || (cfg.dyn_max_bps > 0 && cfg.dyn_half_life == 0) {
@@ -630,11 +662,18 @@ fn trade_core(
     if e != 0 {
         return e;
     }
+    let buy = kind == BUY_EXACT_IN || kind == BUY_EXACT_OUT;
+    // With base fees, a buy's fee (and so its referral share) is in base tokens.
+    let fee_in_base = buy && cfg.fee_mode & BASE_FEES != 0;
     if referrer != 0 {
         if !writable(referrer) {
             return NOT_WRITABLE;
         }
-        let e = token_account_of(referrer, cfg.quote_mint.as_ptr(), token_program_id());
+        let mut referral_mint = cfg.quote_mint.as_ptr();
+        if fee_in_base {
+            referral_mint = cur.mint.as_ptr();
+        }
+        let e = token_account_of(referrer, referral_mint, token_program_id());
         if e != 0 {
             return e;
         }
@@ -643,7 +682,7 @@ fn trade_core(
         return SOLD_OUT;
     }
     let before = surplus(curve, quote_vault);
-    let base_before = base_surplus(base_vault, cfg.total_supply - cur.sold);
+    let base_before = base_surplus(base_vault, base_owed(c, d));
     let now = slot();
     let rate = rate(c, d, now);
     let sold = cur.sold;
@@ -651,7 +690,36 @@ fn trade_core(
     let mut new_sold: u64 = 0;
     let mut tokens: u64 = 0;
     let mut quote: u64 = 0;
-    if kind == BUY_EXACT_IN {
+    // Base-fee buys: `tokens` is what the curve sells, the fee comes out of
+    // it and the trader gets the rest, `net`. Exact in spends all of `a` on
+    // the curve; exact out sells enough that `net` is `a`.
+    let mut net: u64 = 0;
+    let mut base_fee: u64 = 0;
+    if kind == BUY_EXACT_IN && fee_in_base {
+        let to = reserve as u128 + a as u128;
+        if to > u64::MAX as u128 {
+            return BAD_PARAMS;
+        }
+        let mut target = to as u64;
+        if target > cfg.threshold {
+            target = cfg.threshold;
+        }
+        new_sold = max_sold(c, target);
+        tokens = new_sold - sold;
+        quote = q(c, new_sold) - reserve;
+        base_fee = bps_up(tokens, rate);
+        net = tokens - base_fee;
+    } else if kind == BUY_EXACT_OUT && fee_in_base {
+        let gross = (a as u128 * 10_000 + (10_000 - rate) as u128 - 1) / (10_000 - rate) as u128;
+        if gross > (cfg.sale_amount - sold) as u128 {
+            return SOLD_OUT;
+        }
+        tokens = gross as u64;
+        new_sold = sold + tokens;
+        quote = q(c, new_sold) - reserve;
+        base_fee = tokens - a;
+        net = a;
+    } else if kind == BUY_EXACT_IN {
         let budget = a as u128 * 10_000 / (10_000 + rate) as u128;
         let to = reserve as u128 + budget;
         if to > u64::MAX as u128 {
@@ -687,18 +755,31 @@ fn trade_core(
         tokens = sold - new_sold;
         quote = reserve - q(c, new_sold);
     }
-    let buy = kind == BUY_EXACT_IN || kind == BUY_EXACT_OUT;
     // A trade must move tokens and quote, except the buy that completes the
     // sale: the last tokens can cost nothing (the quote rounds up to the
     // threshold early), and refusing them would stop graduation forever.
     if tokens == 0 || (quote == 0 && !(buy && new_sold == cfg.sale_amount)) {
         return ZERO_AMOUNT;
     }
-    let fee = bps_up(quote, rate);
-    if kind == BUY_EXACT_IN && (quote + fee > a || tokens < b) {
+    // The same for base fees: the completing buy may leave the trader
+    // nothing after the fee, but it must still go through.
+    if fee_in_base && net == 0 && new_sold != cfg.sale_amount {
+        return ZERO_AMOUNT;
+    }
+    let mut fee = bps_up(quote, rate);
+    if fee_in_base {
+        fee = base_fee;
+    }
+    if fee_in_base && kind == BUY_EXACT_IN && (quote > a || net < b) {
         return SLIPPAGE;
     }
-    if kind == BUY_EXACT_OUT && quote + fee > b {
+    if fee_in_base && kind == BUY_EXACT_OUT && quote > b {
+        return SLIPPAGE;
+    }
+    if !fee_in_base && kind == BUY_EXACT_IN && (quote + fee > a || tokens < b) {
+        return SLIPPAGE;
+    }
+    if !fee_in_base && kind == BUY_EXACT_OUT && quote + fee > b {
         return SLIPPAGE;
     }
     if kind == SELL_EXACT_IN && quote - fee < b {
@@ -716,9 +797,34 @@ fn trade_core(
     update_vol(c, d, sold, new_sold, now);
     cur.sold = new_sold;
     cur.reserve = q(c, new_sold);
-    cur.creator_fees = cur.creator_fees + creator_part;
-    cur.platform_fees = cur.platform_fees + platform_part;
-    if buy {
+    if fee_in_base {
+        cur.creator_base_fees = cur.creator_base_fees + creator_part;
+        cur.platform_base_fees = cur.platform_base_fees + platform_part;
+    } else {
+        cur.creator_fees = cur.creator_fees + creator_part;
+        cur.platform_fees = cur.platform_fees + platform_part;
+    }
+    if fee_in_base {
+        // The trader pays the cost; the curve keeps the fee out of the
+        // tokens and pays the referral share in tokens.
+        if token_transfer(token, trader_quote, quote_vault, trader, quote, 0) != 0 {
+            return CALL_FAILED;
+        }
+        authority_seeds(curve);
+        if token_transfer(token, base_vault, trader_base, authority, net, 3) != 0 {
+            return CALL_FAILED;
+        }
+        if referral > 0 {
+            authority_seeds(curve);
+            if token_transfer(token, base_vault, referrer, authority, referral, 3) != 0 {
+                return CALL_FAILED;
+            }
+        }
+        if new_sold == cfg.sale_amount {
+            cur.state = SOLD;
+            log("sold out");
+        }
+    } else if buy {
         // The trader pays the cost and the fee; the referral share goes
         // straight to the referrer.
         if token_transfer(token, trader_quote, quote_vault, trader, quote + fee - referral, 0) != 0 {
@@ -753,7 +859,7 @@ fn trade_core(
     if surplus(curve, quote_vault) != before {
         return ACCOUNTING;
     }
-    if base_surplus(base_vault, cfg.total_supply - cur.sold) != base_before {
+    if base_surplus(base_vault, base_owed(c, d)) != base_before {
         return ACCOUNTING;
     }
     log_u64(tokens, quote, fee, rate, referral);
@@ -879,13 +985,76 @@ fn claim_vesting(input: u64, data_len: u64, program_id: u64) -> u64 {
     if amount == 0 {
         return NOTHING_TO_CLAIM;
     }
-    let base_before = base_surplus(base_vault, cfg.vest_amount - cur.vest_claimed);
+    let base_before = base_surplus(base_vault, base_owed(config + ACC_DATA, curve + ACC_DATA));
     cur.vest_claimed = unlocked;
     authority_seeds(curve);
     if token_transfer(token, base_vault, creator_base, authority, amount, 3) != 0 {
         return CALL_FAILED;
     }
-    if base_surplus(base_vault, cfg.vest_amount - cur.vest_claimed) != base_before {
+    if base_surplus(base_vault, base_owed(config + ACC_DATA, curve + ACC_DATA)) != base_before {
+        return ACCOUNTING;
+    }
+    0
+}
+
+/// Claims the creator's or the platform's base fees (configs with
+/// BASE_FEES), any time: before graduation or after.
+fn claim_base_fees(input: u64, data_len: u64, program_id: u64, creator_side: bool) -> u64 {
+    if load_u64(input) != 7 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    if data_len != 8 {
+        return BAD_DATA;
+    }
+    let curve = account(input, 0);
+    let config = account(input, 1);
+    let claimer = account(input, 2);
+    let claimer_base = account(input, 3);
+    let base_vault = account(input, 4);
+    let authority = account(input, 5);
+    let token = account(input, 6);
+    let e = check_curve_and_config(curve, config, program_id);
+    if e != 0 {
+        return e;
+    }
+    let e = check_curve_accounts(curve, authority, base_vault, 0, token, program_id);
+    if e != 0 {
+        return e;
+    }
+    if !signer(claimer) {
+        return NOT_SIGNER;
+    }
+    let cfg = Config::at(config + ACC_DATA);
+    let cur = Curve::at(curve + ACC_DATA);
+    let owner = if creator_side { cur.creator.as_ptr() } else { cfg.fee_recipient.as_ptr() };
+    if !key_eq(claimer + ACC_KEY, owner) {
+        return WRONG_OWNER;
+    }
+    if !writable(claimer_base) {
+        return NOT_WRITABLE;
+    }
+    let e = token_account_of(claimer_base, cur.mint.as_ptr(), token_program_id());
+    if e != 0 {
+        return e;
+    }
+    let base_before = base_surplus(base_vault, base_owed(config + ACC_DATA, curve + ACC_DATA));
+    let mut amount = cur.platform_base_fees;
+    if creator_side {
+        amount = cur.creator_base_fees;
+    }
+    if amount == 0 {
+        return NOTHING_TO_CLAIM;
+    }
+    if creator_side {
+        cur.creator_base_fees = 0;
+    } else {
+        cur.platform_base_fees = 0;
+    }
+    authority_seeds(curve);
+    if token_transfer(token, base_vault, claimer_base, authority, amount, 3) != 0 {
+        return CALL_FAILED;
+    }
+    if base_surplus(base_vault, base_owed(config + ACC_DATA, curve + ACC_DATA)) != base_before {
         return ACCOUNTING;
     }
     0
@@ -951,8 +1120,9 @@ fn graduate(input: u64, data_len: u64, program_id: u64) -> u64 {
         return WRONG_OWNER;
     }
     let before = surplus(curve, quote_vault);
-    // Sold out: the curve owes the pool's tokens, the vesting and the leftover.
-    let base_before = base_surplus(base_vault, cfg.total_supply - cur.sold);
+    // Sold out: the curve owes the pool's tokens, the vesting, the leftover
+    // and any base fees.
+    let base_before = base_surplus(base_vault, base_owed(c, curve + ACC_DATA));
     let threshold = cfg.threshold;
     let migration_fee = bps_down(threshold, cfg.migration_fee_bps);
     let creator_part = bps_down(migration_fee, cfg.migration_creator_bps);
@@ -1010,7 +1180,7 @@ fn graduate(input: u64, data_len: u64, program_id: u64) -> u64 {
         return CALL_FAILED;
     }
     // The pool took exactly its share.
-    if base_surplus(base_vault, cfg.vest_amount + leftover) != base_before {
+    if base_surplus(base_vault, cfg.vest_amount + leftover + base_fees_owed(curve + ACC_DATA)) != base_before {
         return ACCOUNTING;
     }
     if surplus(curve, quote_vault) != before {
@@ -1066,6 +1236,12 @@ fn entrypoint(input: u64) -> u64 {
     }
     if tag == 9 {
         return claim_vesting(input, data_len, program_id);
+    }
+    if tag == 10 {
+        return claim_base_fees(input, data_len, program_id, true);
+    }
+    if tag == 11 {
+        return claim_base_fees(input, data_len, program_id, false);
     }
     UNKNOWN_INSTRUCTION
 }

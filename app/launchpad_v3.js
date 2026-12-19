@@ -28,6 +28,8 @@ const POOL_MAGIC = 0x0033_564c_4f4f_5052n;
 const POSITION_MAGIC = 0x0033_5653_4f50_5052n;
 const BPS = 10_000n;
 
+/** fee_mode's bit: buys pay their fee in the tokens bought. */
+export const BASE_FEES = 16n;
 export const KIND = { buyExactIn: 2, buyExactOut: 3, sellExactIn: 4, sellExactOut: 5 };
 export const FEE_MODES = ["fixed", "linear", "exponential"];
 export const POLICIES = ["immutable", "creator can update", "platform can update"];
@@ -129,6 +131,9 @@ export function decodeConfig(data, address) {
     segments: [],
   };
   PARAM_NAMES.forEach((n, i) => (c[n] = u64(data, PARAM_OFFSETS[i])));
+  // fee_mode: the schedule in the low four bits, BASE_FEES above them.
+  c.baseFees = (c.feeMode & BASE_FEES) !== 0n;
+  c.feeMode &= 15n;
   const n = Number(u64(data, 336));
   for (let i = 0; i < n; i++) {
     const at = 344 + 32 * i;
@@ -146,6 +151,7 @@ export function decodeCurve(data, address) {
     sold: u64(data, 136), reserve: u64(data, 144), creatorFees: u64(data, 152), platformFees: u64(data, 160),
     state: Number(u64(data, 168)), launchSlot: u64(data, 176), vol: u64(data, 184), volSlot: u64(data, 192),
     graduationSlot: u64(data, 200), vestClaimed: u64(data, 208), pool: key(data, 248),
+    creatorBaseFees: u64(data, 280), platformBaseFees: u64(data, 288),
   };
 }
 
@@ -265,8 +271,21 @@ export function quoteTrade(c, curve, kind, a, b, now, withReferral) {
   if (curve.state !== 0) return { error: 14 };
   const rt = rate(c, curve, now);
   const { sold, reserve } = curve;
+  const buy = kind === KIND.buyExactIn || kind === KIND.buyExactOut;
+  // Base-fee configs: a buy's fee comes out of the tokens the curve sells.
+  const feeInBase = buy && c.baseFees;
   let s2, tokens, quote;
-  if (kind === KIND.buyExactIn) {
+  if (feeInBase && kind === KIND.buyExactIn) {
+    let target = reserve + a;
+    if (target > c.threshold) target = c.threshold;
+    s2 = maxSold(c, target);
+    tokens = s2 - sold;
+    quote = q(c, s2) - reserve;
+  } else if (feeInBase) {
+    const gross = ceilDiv(a * BPS, BPS - rt);
+    if (gross > c.saleAmount - sold) return { error: 14 };
+    s2 = sold + gross; tokens = gross; quote = q(c, s2) - reserve;
+  } else if (kind === KIND.buyExactIn) {
     const budget = (a * BPS) / (BPS + rt);
     let target = reserve + budget;
     if (target > c.threshold) target = c.threshold;
@@ -284,18 +303,22 @@ export function quoteTrade(c, curve, kind, a, b, now, withReferral) {
     if (gross > reserve) return { error: 13 };
     s2 = maxSold(c, reserve - gross); tokens = sold - s2; quote = reserve - q(c, s2);
   }
-  const buy = kind === KIND.buyExactIn || kind === KIND.buyExactOut;
   if (tokens === 0n || (quote === 0n && !(buy && s2 === c.saleAmount))) return { error: 12 };
-  const fee = bpsUp(quote, rt);
-  if (kind === KIND.buyExactIn && (quote + fee > a || tokens < b)) return { error: 13 };
-  if (kind === KIND.buyExactOut && quote + fee > b) return { error: 13 };
+  const fee = !feeInBase ? bpsUp(quote, rt) : kind === KIND.buyExactIn ? bpsUp(tokens, rt) : tokens - a;
+  if (feeInBase && tokens === fee && s2 !== c.saleAmount) return { error: 12 };
+  if (feeInBase && kind === KIND.buyExactIn && (quote > a || tokens - fee < b)) return { error: 13 };
+  if (feeInBase && kind === KIND.buyExactOut && quote > b) return { error: 13 };
+  if (!feeInBase && kind === KIND.buyExactIn && (quote + fee > a || tokens < b)) return { error: 13 };
+  if (!feeInBase && kind === KIND.buyExactOut && quote + fee > b) return { error: 13 };
   if (kind === KIND.sellExactIn && quote - fee < b) return { error: 13 };
   if (kind === KIND.sellExactOut && (quote - fee < a || tokens > b)) return { error: 13 };
   const creator = bpsDown(fee, c.creatorShareBps);
   const referral = withReferral ? bpsDown(fee - creator, c.referralShareBps) : 0n;
+  // `fee` and its shares are in tokens when feeInBase; `receives` is what a buyer gets.
   return {
-    tokens, quote, fee, creator, referral, platform: fee - creator - referral, rate: rt, newSold: s2,
-    pays: buy ? quote + fee : undefined, gets: buy ? undefined : quote - fee,
+    tokens, quote, fee, creator, referral, platform: fee - creator - referral, rate: rt, newSold: s2, feeInBase,
+    pays: buy ? (feeInBase ? quote : quote + fee) : undefined, gets: buy ? undefined : quote - fee,
+    receives: buy ? (feeInBase ? tokens - fee : tokens) : undefined,
   };
 }
 
@@ -371,7 +394,7 @@ export function previewConfig(p) {
 
 /** create_config: `p` has the 20 numbers by name, `segments` as [end, vq, vt]. */
 export function createConfigIx(partner, id, quoteMint, feeRecipient, leftoverReceiver, p) {
-  const nums = PARAM_NAMES.map((n) => p[n]);
+  const nums = PARAM_NAMES.map((n) => (n === "feeMode" && p.baseFees ? p.feeMode | BASE_FEES : p[n]));
   const segs = p.segments.flatMap(([e, vq, vt]) => [e, vq, vt]);
   return ix(PROGRAM_ID, [w(configAddress(partner, id)), ws(partner), r(quoteMint), r(SystemProgram.programId)],
     bytes(0, id, feeRecipient, leftoverReceiver, ...nums, p.segments.length, ...segs));
@@ -449,6 +472,17 @@ export function claimTx(l, quoteMint, who, platform) {
   const tx = new Transaction().add(createAtaIx(who, who, quoteMint), (platform ? claimPlatformIx : claimCreatorIx)(l, who, to));
   if (quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(to, who));
   return tx;
+}
+
+export const claimCreatorBaseIx = (l, who, to) => ix(PROGRAM_ID,
+  [w(l.curve), r(l.config), rs(who), w(to), w(l.baseVault), r(l.authority), r(TOKEN_PROGRAM_ID)], bytes(10));
+export const claimPlatformBaseIx = (l, who, to) => ix(PROGRAM_ID,
+  [w(l.curve), r(l.config), rs(who), w(to), w(l.baseVault), r(l.authority), r(TOKEN_PROGRAM_ID)], bytes(11));
+
+/** Claims base fees (base-fee configs) into the claimer's account for the mint. */
+export function claimBaseTx(l, who, platform) {
+  const to = ata(who, l.mint);
+  return new Transaction().add(createAtaIx(who, who, l.mint), (platform ? claimPlatformBaseIx : claimCreatorBaseIx)(l, who, to));
 }
 
 export function graduateTx(l, config, payer) {

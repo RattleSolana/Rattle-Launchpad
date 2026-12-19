@@ -36,6 +36,9 @@ below stays deployed and unchanged.
   creator (claimable any time), a referrer named by the trade, and the
   platform.
 * **Trading.** Buy and sell, exact in and exact out, with slippage limits.
+* **Fees in both tokens.** A config option: buys pay their fee in the tokens
+  bought, sells in the quote, so creator and platform fees accrue in both
+  tokens, each claimable any time, before or after graduation.
   The launch mints the whole supply and removes the mint authority; the
   creator's first buy can go in the same transaction.
 * **Graduation.** At the raise threshold, into Pool v3 at no less than the
@@ -78,6 +81,7 @@ cd tests && ./fetch-fixtures.sh && cargo test --release   # v2 and v3: model and
 cd tests && cargo run --release --example build           # target/deploy/{launchpad,pool}-v3.so
 cd app && KEYPAIR=devnet.json npm run devnet:v3           # the end-to-end run on devnet
 cd app && KEYPAIR=devnet.json npm run devnet:v3:sol       # the same, quoted in native SOL
+cd app && KEYPAIR=devnet.json npm run devnet:v3:base      # fees in both tokens
 cd app && KEYPAIR=devnet.json npm run e2e:v3              # each flow of the page, in Chrome
 ```
 

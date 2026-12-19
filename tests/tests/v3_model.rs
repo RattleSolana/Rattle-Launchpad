@@ -49,6 +49,10 @@ fn trading_is_path_independent_and_cannot_be_farmed() {
         let mut paid_out: u128 = 0;
         let mut fees: u128 = 0;
         let mut referral: u128 = 0;
+        // Base fees (configs with base_fees): taken in tokens from buys.
+        let mut base_fees: u128 = 0;
+        let mut base_referral: u128 = 0;
+        let mut tokens_held: u128 = 0;
         for _ in 0..60 {
             now += rng.below(300);
             let kind = [Kind::BuyExactIn, Kind::BuyExactOut, Kind::SellExactIn, Kind::SellExactOut][rng.below(4) as usize];
@@ -69,16 +73,25 @@ fn trading_is_path_independent_and_cannot_be_farmed() {
                     assert!(t.tokens > 0 && (t.quote > 0 || curve.state == 1), "only the last buy may be free");
                     match kind {
                         Kind::BuyExactIn | Kind::BuyExactOut => {
+                            assert_eq!(t.fee_in_base, c.p.base_fees, "buys pay fees in tokens exactly on base-fee configs");
                             paid_in += t.trader_buy_pays() as u128;
+                            tokens_held += t.trader_buy_gets() as u128;
                             assert_eq!(curve.sold, before.sold + t.tokens);
                             if kind == Kind::BuyExactIn {
                                 assert!(t.trader_buy_pays() <= a, "an exact-in buy pays at most its budget");
                             } else {
-                                assert_eq!(t.tokens, a);
+                                assert_eq!(t.trader_buy_gets(), a, "an exact-out buy gets exactly what it asked");
+                            }
+                            if t.fee_in_base {
+                                // At least the rate, in tokens, on what the curve sold.
+                                assert!(t.fee as u128 * BPS as u128 >= t.tokens as u128 * t.rate as u128);
+                                assert_eq!(t.trader_buy_pays(), t.quote, "no quote fee on a base-fee buy");
                             }
                         }
                         _ => {
+                            assert!(!t.fee_in_base, "sells always pay in the quote");
                             paid_out += t.trader_sell_gets() as u128;
+                            tokens_held -= t.tokens as u128;
                             assert_eq!(curve.sold, before.sold - t.tokens);
                             if kind == Kind::SellExactOut {
                                 assert!(t.trader_sell_gets() >= a, "an exact-out sell gets at least what it asked");
@@ -87,8 +100,13 @@ fn trading_is_path_independent_and_cannot_be_farmed() {
                             }
                         }
                     }
-                    fees += t.fee as u128;
-                    referral += t.referral as u128;
+                    if t.fee_in_base {
+                        base_fees += t.fee as u128;
+                        base_referral += t.referral as u128;
+                    } else {
+                        fees += t.fee as u128;
+                        referral += t.referral as u128;
+                    }
                 }
                 Err(_) => assert_eq!(curve, before, "a failed trade changes nothing"),
             }
@@ -97,6 +115,9 @@ fn trading_is_path_independent_and_cannot_be_farmed() {
             // What traders put in = the curve's reserve + every fee taken.
             assert_eq!(paid_in - paid_out, curve.reserve as u128 + fees, "{kind:?} {a} {b} {before:?} -> {curve:?} {:?}", c.seg);
             assert_eq!(curve.creator_fees as u128 + curve.platform_fees as u128 + referral, fees);
+            // Every token sold is held by a trader or is a base fee: owed, or paid to a referrer.
+            assert_eq!(curve.creator_base_fees as u128 + curve.platform_base_fees as u128 + base_referral, base_fees);
+            assert_eq!(tokens_held + base_fees, curve.sold as u128, "tokens out = tokens sold");
             if curve.state == 1 {
                 break;
             }
@@ -108,7 +129,9 @@ fn trading_is_path_independent_and_cannot_be_farmed() {
 fn a_round_trip_returns_exactly_the_cost_less_fees() {
     let mut rng = Rng(0x5eed_0003);
     for _ in 0..cases() {
-        let c = random_config(&mut rng);
+        // Exact-out buys sell exactly `a` here: quote fees (base fees have their own checks).
+        let mut c = random_config(&mut rng);
+        c.p.base_fees = false;
         let mut curve = Curve::launch(0);
         // Start somewhere along the curve.
         let start = rng.range(0, c.sale_amount - 1);
@@ -132,7 +155,9 @@ fn a_round_trip_returns_exactly_the_cost_less_fees() {
 fn split_trades_cost_the_same_as_one() {
     let mut rng = Rng(0x5eed_0004);
     for _ in 0..cases() {
-        let c = random_config(&mut rng);
+        // Exact-out buys sell exactly `a` here: quote fees (base fees have their own checks).
+        let mut c = random_config(&mut rng);
+        c.p.base_fees = false;
         let total = rng.range(1, c.sale_amount);
         let mut one = Curve::launch(0);
         let Ok(whole) = one.trade(&c, Kind::BuyExactOut, total, u64::MAX, 0, false) else { continue };
@@ -187,7 +212,9 @@ fn fee_schedules_stay_between_their_ends_and_only_fall() {
 fn graduation_and_vesting() {
     let mut rng = Rng(0x5eed_0006);
     for _ in 0..cases() {
-        let c = random_config(&mut rng);
+        // Exact-out buys sell exactly `a` here: quote fees (base fees have their own checks).
+        let mut c = random_config(&mut rng);
+        c.p.base_fees = false;
         let mut curve = Curve::launch(0);
         assert_eq!(curve.graduate(&c, 0).unwrap_err(), Error::NotSoldOut);
         curve.trade(&c, Kind::BuyExactOut, c.sale_amount, u64::MAX, 0, false).unwrap();
