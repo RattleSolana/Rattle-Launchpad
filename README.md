@@ -355,6 +355,11 @@ upgraded. Not audited:
 contracts in the source have not yet been checked by Rattle's prover. Both
 programs' upgrade authority is a single devnet key; it must become a
 multisig (or the programs immutable) before any mainnet use.
+[`docs/MAINNET-RUNBOOK.md`](docs/MAINNET-RUNBOOK.md) is the plan for that:
+the gaps that must close first, the deploy order, the authority, configs
+(with Raydium CPMM's mainnet accounts as read from the chain), RPC,
+monitoring, what can and can't be stopped, and how to describe it
+honestly.
 
 ### Building and upgrading
 
