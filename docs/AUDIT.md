@@ -310,6 +310,16 @@ should start.
 * Tests: `lp_tokens_keep_the_books` (model), `lp_tokens_match_the_model`,
   `lp_rules_hold`, `lp_instructions_refuse_every_substitution` (VM).
 
+**Source sha256** (launchpad: one more 32-byte copy at launch):
+
+* Each launch records the sha256 of the v3 sources (curve offset 296),
+  a build-time constant in `ids.rt`, next to the commit it already
+  recorded. The page recomputes it from the repository at that commit and
+  shows a badge; it is a provenance aid, not a substitute for rebuilding
+  ("Verify this program" still compares the deployed bytes).
+* Tests: `launch_mints_the_fixed_supply_and_records_the_source`,
+  `the_page_hashes_the_sources_as_the_build_does`.
+
 ## Trust model and known limitations
 
 * **Partners set the terms.** A config is the partner's and fixed once

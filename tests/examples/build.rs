@@ -32,6 +32,8 @@ fn main() {
     for i in 0..20 {
         revision[i] = u8::from_str_radix(&commit[2 * i..2 * i + 2], 16).unwrap();
     }
+    let sha: String = rattle_launchpad_tests::source_sha256().iter().map(|b| format!("{b:02x}")).collect();
+    println!("v3 sources' sha256: {sha}");
     for (name, root_file) in [("launchpad-v3", "launchpad.rt"), ("pool-v3", "pool.rt")] {
         let so = rattle_launchpad_tests::compile_v3(root_file, &revision);
         std::fs::write(format!("{out}/{name}.so"), &so).unwrap();

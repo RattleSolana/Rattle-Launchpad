@@ -725,6 +725,8 @@ fn launch_mints_the_fixed_supply_and_records_the_source() {
         assert_eq!(env.amount(&l.quote_vault), 0);
         let d = env.data(&l.curve);
         assert_eq!(&d[104..136], &SOURCE_HASH, "the source hash");
+        assert_eq!(&d[296..328], &rattle_launchpad_tests::source_sha256(), "the sources' sha256");
+        assert_ne!(&d[296..328], &[0u8; 32]);
         assert_eq!(&d[40..72], creator.pubkey().as_ref());
         let c = env.curve(&l);
         assert_eq!(c, model::Curve::launch(c.launch_slot));
@@ -2136,4 +2138,26 @@ fn lp_instructions_refuse_every_substitution() {
     let ix = env.unstake_ix(&l, &pos, &h.t.kp.pubkey(), &h.lp, 1 << 10);
     let alt = env.unstake_ix(&l2, &pos2, &h2.t.kp.pubkey(), &h2.lp, 1 << 10);
     matrix(&mut env, &ix, &alt, &[&h.t.kp], &[4], "unstake");
+}
+
+/// The page computes the sources' sha256 (app/verify_v3.js) exactly as the
+/// build does (src/lib.rs): run it in Node over the same files.
+#[test]
+fn the_page_hashes_the_sources_as_the_build_does() {
+    let app = concat!(env!("CARGO_MANIFEST_DIR"), "/../app");
+    let script = r#"
+import { readFileSync } from "node:fs";
+import { sourceSha256, HASHED } from "./verify_v3.js";
+const files = Object.fromEntries(HASHED.map((f) => [f, readFileSync(`../programs/v3/${f}`, "utf8")]));
+console.log(await sourceSha256(files));
+"#;
+    let out = match std::process::Command::new("node").args(["--no-deprecation", "--input-type=module", "-e", script]).current_dir(app).output() {
+        Ok(o) => o,
+        Err(_) => return eprintln!("node not found: skipped"),
+    };
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let page = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let build: String = rattle_launchpad_tests::source_sha256().iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(page, build);
+    assert_eq!(rattle_launchpad_tests::V3_FILES, ["cpi.rt", "curve.rt", "ids.rt", "launchpad.rt", "pool.rt", "state.rt"]);
 }

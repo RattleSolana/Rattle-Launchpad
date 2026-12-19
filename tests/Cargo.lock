@@ -1905,6 +1905,7 @@ dependencies = [
  "litesvm",
  "rattle-svm 0.1.0 (git+https://github.com/RattleSolana/Rattle-Svm?rev=380581199daf0183171718ee26489de43bab185a)",
  "rattle-svm 0.1.0 (git+https://github.com/RattleSolana/Rattle-Svm)",
+ "sha2 0.10.9",
  "solana-account",
  "solana-address 2.8.0",
  "solana-clock 3.2.1",

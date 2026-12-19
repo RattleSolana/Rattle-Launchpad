@@ -135,7 +135,21 @@ The config is 344 + 16 × 32 = 856 bytes.
 | 248 | pool [32], once graduated |
 | 280 | creator_base_fees (tokens, unclaimed; BASE_FEES configs) |
 | 288 | platform_base_fees (tokens, unclaimed) |
-| 296..384 | reserved, zero |
+| 296 | source_sha256 [32]: the sha256 of the program's sources (below) |
+| 328..384 | reserved, zero |
+
+**Source hash.** The build writes two constants into `programs/v3/ids.rt`
+in place of their 32 zero bytes, and every launch records both:
+`source_hash()`, the git commit the programs were built from (20 bytes,
+then zeros), and `source_sha256()`, the sha256 of the sources as they
+are in the repository: for each of `cpi.rt`, `curve.rt`, `ids.rt` (with
+both constants zero), `launchpad.rt`, `pool.rt`, `state.rt`, in that
+order, the file's name, a newline, its length in bytes in decimal, a
+newline, then its bytes. The page fetches those files at the recorded
+commit, hashes them the same way and shows a badge when the result is
+the recorded hash; "Verify this program" goes further and rebuilds the
+programs to compare their bytes with what is deployed. Launches before
+this field existed have it zero.
 
 The base vault and quote vault are SPL token accounts at the program
 addresses `("base", curve)` and `("quote", curve)`, owned by the authority

@@ -32,3 +32,10 @@ pub fn system_program_id() -> u64 {
 pub fn source_hash() -> u64 {
     b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".as_ptr()
 }
+
+/// The sha256 of the v3 sources as they are in the repository (this file
+/// with both of these zero), written in by the build in place of its 32
+/// zero bytes; each launch records it. docs/SPEC-v3.md, "Source hash".
+pub fn source_sha256() -> u64 {
+    b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".as_ptr()
+}

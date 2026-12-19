@@ -83,6 +83,8 @@ pub struct Curve {
     // in the tokens bought. They stay in the base vault until claimed.
     creator_base_fees: u64,
     platform_base_fees: u64,
+    // The sha256 of the program's sources (ids.rt, source_sha256()).
+    source_sha256: [u8; 32],
 }
 
 pub const CURVE_SIZE: u64 = 384;

@@ -585,6 +585,7 @@ fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     copy32(cur.creator.as_ptr(), creator + ACC_KEY);
     copy32(cur.mint.as_ptr(), mint + ACC_KEY);
     copy32(cur.source_hash.as_ptr(), source_hash());
+    copy32(cur.source_sha256.as_ptr(), source_sha256());
     let now = slot();
     cur.launch_slot = now;
     cur.vol_slot = now;
