@@ -59,6 +59,7 @@ const WRONG_ADDRESS: u64 = 21;
 const WRONG_MINT: u64 = 22;
 const CALL_FAILED: u64 = 23;
 const NOT_MINT_AUTHORITY: u64 = 24;
+const NOT_A_PLAIN_VAULT: u64 = 26;
 
 const POOL_MAGIC: u64 = 0x3130_4c4f_4f50_5452; // "RTPOOL01"
 const FEE_BPS: u64 = 25;
@@ -444,6 +445,11 @@ fn create(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     cpi_find_address(2, program_id);
     if !key_eq(vault + ACC_DATA + TOKEN_ACCOUNT_OWNER, CPI_ADDRESS) {
         return WRONG_ADDRESS;
+    }
+    // A plain account: no delegate, initialized and not frozen, no close
+    // authority. Nobody but the pool may move or close what it holds.
+    if load_u32(vault + ACC_DATA + 72) != 0 || load_u8(vault + ACC_DATA + 108) != 1 || load_u32(vault + ACC_DATA + 129) != 0 {
+        return NOT_A_PLAIN_VAULT;
     }
 
     let sol = load_u64(data + 8);

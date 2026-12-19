@@ -1789,3 +1789,49 @@ fn graduation_refuses_a_vault_with_tokens_in_it() {
     let (_, r) = env.try_graduate(&holder.kp, &curve);
     r.unwrap();
 }
+
+/// Review finding 4: a pool vault must be a plain token account: no delegate,
+/// no close authority, not frozen. A close authority kept by the attacker
+/// could close the vault if its balance ever reached zero.
+#[test]
+fn a_pool_vault_must_be_a_plain_token_account() {
+    let mut env = Env::new();
+    let cr = funded(&mut env);
+    let p = Params { for_sale: 1_000_000_000, ..Params::default() };
+    let (curve, holder) = env.sold_out(&cr, &p);
+    let ak = holder.kp.pubkey();
+    let mint = env.mint(&curve);
+    // (what is set, byte offset, bytes): delegate, state frozen, close authority.
+    let mut accepted = vec![];
+    for (what, at, bytes) in [("a delegate", 72, vec![1u8, 0, 0, 0]), ("frozen", 108, vec![2u8]), ("a close authority", 129, vec![1u8, 0, 0, 0])] {
+        let pool = Keypair::new();
+        let pk = pool.pubkey();
+        env.blank_owned(&pk, POOL_SIZE, pool_program());
+        let vault = Address::new_unique();
+        let mut data = vec![0u8; 165];
+        data[0..32].copy_from_slice(mint.as_ref());
+        data[32..64].copy_from_slice(pool_authority(&pk).as_ref());
+        data[108] = 1; // initialized
+        data[at..at + bytes.len()].copy_from_slice(&bytes);
+        if at == 72 {
+            data[76..108].copy_from_slice(ak.as_ref());
+        }
+        if at == 129 {
+            data[133..165].copy_from_slice(ak.as_ref());
+        }
+        let lamports = env.svm.minimum_balance_for_rent_exemption(165);
+        env.svm.set_account(vault, Account { lamports, data, owner: token_program(), executable: false, rent_epoch: 0 }).unwrap();
+        let mut ix = env.graduate_ix(&curve, &pk);
+        ix.accounts[2].pubkey = vault;
+        let r = env.send(&[ix], &[&holder.kp, &pool]);
+        if r.is_ok() {
+            accepted.push(what);
+            break; // graduated: no more tries
+        }
+        if what != "frozen" {
+            // (SPL Token itself refuses to mint into a frozen account.)
+            assert_eq!(code(r), 26, "a vault with {what}");
+        }
+    }
+    assert!(accepted.is_empty(), "attack succeeded: a vault with {accepted:?} was accepted");
+}
