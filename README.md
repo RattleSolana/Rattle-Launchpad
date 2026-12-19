@@ -346,8 +346,8 @@ cd app && python3 -m http.server 8080   # the page, with a wallet on devnet
 
 In development, on devnet only; never deployed to mainnet. `main` (v3
 built with rattlec v0.4.0, with Raydium CPMM graduation) is the candidate
-to freeze for a first mainnet version, pending an independent review of
-the compiler move; Token-2022 launch tokens are on the `token-2022`
+to freeze for a first mainnet version (the compiler move's independent
+review found no blocking problems, its findings fixed: AUDIT.md); Token-2022 launch tokens are on the `token-2022`
 branch, outside that scope. Devnet still runs the programs at `76564a4`
 (built with rattle-svm `3805811`), without CPMM graduation, until they are
 upgraded. Not audited:
