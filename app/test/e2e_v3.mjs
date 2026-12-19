@@ -252,6 +252,8 @@ try {
     await page.waitForSelector("#pool-box:not([hidden])");
     console.log(`  price ${await text("p-price")} · liquidity ${await text("p-liq")} · fee ${await text("p-fee")}`);
     await check(/tUSDC/.test(await text("p-price")) && /tUSDC/.test(await text("p-liq")), "the pool shows its price and liquidity");
+    // The positions are read after the pool (more reads; slower when rate-limited).
+    await page.waitForFunction(() => [...document.querySelectorAll(".position")].some((e) => e.textContent.startsWith("Creator's locked position")), { timeout: 120_000, polling: 1_000 }).catch(() => {});
     const positions = await page.$$eval(".position", (els) => els.map((e) => e.textContent));
     positions.forEach((p) => console.log("  ", p.replace(/\s+/g, " ")));
     await check(positions.some((p) => p.startsWith("Creator's locked position (yours)") && p.includes("locked")), "the creator's locked position is shown as yours");
