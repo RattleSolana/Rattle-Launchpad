@@ -1,5 +1,7 @@
 # Rattle Launchpad
 
+> **New to this repository?** Start with [docs/HANDOFF.md](docs/HANDOFF.md): current state, how to build and test, and what is unfinished.
+
 A token launchpad for Solana whose on-chain program is written in
 [Rattle](https://github.com/anthropics/rattle) and compiled straight to sBPF
 by [rattlec](https://github.com/RattleSolana/rattlec): no Rust
