@@ -499,6 +499,10 @@ from a plain wallet):
   the metadata. The metadata's update authority can be changed or set
   to none (`update_the_authority`, `[215,228,166,228,84,100,86,123]`);
   once none, nobody can change it.
+- The mint's rent stays in it for good, with anything anyone sends it
+  before or after the launch: the mint has no close authority, and
+  Token-2022's `WithdrawExcessLamports` needs the mint authority, which
+  is removed.
 - Accounts of such a mint are 165 bytes with no extension needed, and a
   plain `Transfer` (3) moves the tokens (1,456 units): no `TransferChecked`,
   as the mint has no transfer fee or hook.
@@ -521,7 +525,10 @@ base vault are Token-2022 accounts (165 bytes) for these launches.
 Holders' accounts may be longer: a wallet's associated account carries
 ImmutableOwner (170 bytes), and a holder may add more; a Token-2022
 account longer than 165 bytes is taken when byte 165, the account type,
-is 2 (an account). Every instruction that moves base tokens names the
+is 2 (an account), unless it is 355 bytes, a Multisig's size (the token
+program reads such an account as a Multisig, whose bytes past the first
+three are signer keys of its maker's choosing). An SPL Token account is
+taken only at exactly 165 bytes. Every instruction that moves base tokens names the
 base token program:
 - launch takes 11 accounts (12 with the partner for policy 2): curve w s,
   config, creator w s, mint w, authority, base vault w, quote vault w,

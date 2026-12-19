@@ -21,6 +21,7 @@
 // ---------------------------------------------------------------------------
 
 use sol::*;
+use crate::ids::*;
 
 pub const HEAP: u64 = 0x3_0000_0000;
 pub const CPI_IX: u64 = HEAP;
@@ -197,6 +198,8 @@ pub const BAD_TOKEN_ACCOUNT: u64 = 30;
 
 pub const MINT_SIZE: u64 = 82;
 pub const TOKEN_ACCOUNT_SIZE: u64 = 165;
+/// A token program's Multisig account.
+pub const MULTISIG_SIZE: u64 = 355;
 // An SPL token account's fields.
 pub const TA_MINT: u64 = 0;
 pub const TA_OWNER: u64 = 32;
@@ -250,17 +253,24 @@ pub fn rent(space: u64) -> u64 {
 
 /// Checks that `acc` is an initialized token account (not frozen) of the
 /// token program whose id is at `token_id` and of the mint whose key is at
-/// `mint`; returns 0 or an error. A Token-2022 account may carry its own
-/// extensions (an associated account has ImmutableOwner): then it is
-/// longer, with the account type (2, an account) after the 165 bytes.
+/// `mint`; returns 0 or an error. An SPL Token account is exactly 165
+/// bytes. A Token-2022 account may carry its own extensions (an associated
+/// account has ImmutableOwner): then it is longer, with the account type
+/// (2, an account) after the 165 bytes; but never 355 bytes, a Multisig's
+/// size, whose bytes past the first three are signer keys anyone can
+/// choose (the token program reads an account of that size as a Multisig).
 pub fn token_account_of(acc: u64, mint: u64, token_id: u64) -> u64 {
     if !key_eq(acc + ACC_OWNER, token_id) {
         return NOT_OWNED;
     }
     let len = load_u64(acc + ACC_DATA_LEN);
-    // (SPL Token's accounts are never longer.)
-    if len != TOKEN_ACCOUNT_SIZE && (len < TOKEN_ACCOUNT_SIZE + 1 || load_u8(acc + ACC_DATA + TOKEN_ACCOUNT_SIZE) != 2) {
-        return BAD_TOKEN_ACCOUNT;
+    if len != TOKEN_ACCOUNT_SIZE {
+        if !key_eq(token_id, token_2022_program_id()) || len < TOKEN_ACCOUNT_SIZE + 1 || len == MULTISIG_SIZE {
+            return BAD_TOKEN_ACCOUNT;
+        }
+        if load_u8(acc + ACC_DATA + TOKEN_ACCOUNT_SIZE) != 2 {
+            return BAD_TOKEN_ACCOUNT;
+        }
     }
     let d = acc + ACC_DATA;
     if !key_eq(d + TA_MINT, mint) {
