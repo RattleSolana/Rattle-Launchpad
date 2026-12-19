@@ -107,7 +107,7 @@ export async function verify(conn, programId, root, files, wasm) {
     bytes = await fetch(new URL(`./vendor/${wasm}`, import.meta.url)).then((r) => r.arrayBuffer());
     if ((await sha256(bytes)) !== known.sha256) throw new Error(`this page's copy of ${wasm} isn't the recorded one (sha256 differs)`);
   }
-  const key = typeof wasm === "string" ? wasm : "given";
+  const key = await sha256(bytes);
   compilers[key] ??= await loadCompiler(bytes);
   const r = compilers[key].compileFiles(root, files);
   if (!r.ok) return { same: false, why: `the source doesn't compile: ${r.error}` };
