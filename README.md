@@ -2,7 +2,7 @@
 
 A token launchpad for Solana whose on-chain program is written in
 [Rattle](https://github.com/anthropics/rattle) and compiled straight to sBPF
-by [rattle-svm](https://github.com/RattleSolana/Rattle-Svm): no Rust
+by [rattlec](https://github.com/RattleSolana/rattlec): no Rust
 compiler, no LLVM.
 
 Tokens launch on a bonding curve: the price follows x · y = k over virtual
@@ -16,7 +16,7 @@ for good.
 ## v3 (in development, devnet)
 
 A second generation, in [`programs/v3/`](programs/v3), specified in
-[`docs/SPEC-v3.md`](docs/SPEC-v3.md) and built with rattle-svm at a pinned
+[`docs/SPEC-v3.md`](docs/SPEC-v3.md) and built with rattlec at a pinned
 commit, `3805811` (u128, structs, modules, rent from the rent sysvar). v2
 below stays deployed and unchanged.
 
@@ -48,7 +48,7 @@ below stays deployed and unchanged.
   linearly after graduation.
 * **Proof badge.** Each launch records the git commit its program was built
   from. The [v3 page](app/v3.html) rebuilds the programs from that commit in
-  the browser, with rattle-svm compiled to WebAssembly, and compares the
+  the browser, with rattlec compiled to WebAssembly, and compares the
   bytes with the deployed programs.
 * **The page.** [`app/v3.html`](app/v3.html): a launch wizard that draws the
   config's price curve (segments, graduation, and where your first buy lands)
@@ -283,7 +283,7 @@ checked against the app's quotes:
 * [`programs/launchpad_v1.rt`](programs/launchpad_v1.rt): the first
   version, still deployed, kept so its program can be checked against its
   source.
-* [`tests/`](tests): compiles both programs with rattle-svm and runs them
+* [`tests/`](tests): compiles both programs with rattlec and runs them
   in Solana's VM ([litesvm](https://github.com/LiteSVM/litesvm), mainnet
   features) with the real SPL Token, associated token account and Token
   Metadata programs (the last fetched from devnet by
