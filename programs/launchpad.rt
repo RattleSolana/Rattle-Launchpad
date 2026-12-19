@@ -1,20 +1,27 @@
 #![dialect(Rust)]
-//! Rattle Launchpad: token launches on bonding curves, with creator rewards,
-//! a platform fee, and an anti-sniper fee that decays after launch.
+//! Rattle Launchpad: token launches on bonding curves, with real SPL tokens,
+//! creator rewards, a platform fee, and an anti-sniper fee that decays after
+//! launch.
 //!
 //! Price follows a constant product over virtual reserves, x · y = k. Each
 //! launch picks its own reserves, supply for sale, creator fee and
 //! anti-sniper fee, within bounds this program enforces.
 //!
+//! Every launch has its own SPL Token mint (6 decimals) at the program address
+//! for ("mint", curve). Its mint authority is the program address for
+//! ("authority", curve), and it has no freeze authority. A buy mints tokens
+//! straight into the buyer's token account; a sell burns them, signed by the
+//! seller. So the mint's supply always equals the tokens sold.
+//!
 //! Accounts this program owns (each created by its user with the system
 //! program, then initialized here):
 //!
-//!   Config, 96 bytes          Curve, 240 bytes            Position, 80 bytes
-//!    0 magic                    0 magic                     0 magic
-//!    8 admin (32)               8 virtual SOL               8 token balance
-//!   40 fee recipient (32)      16 virtual tokens           16 curve key (32)
-//!   72 platform fee, bps       24 real SOL                 48 owner key (32)
-//!   80 max creator fee, bps    32 real tokens
+//!   Config, 96 bytes          Curve, 280 bytes
+//!    0 magic                    0 magic
+//!    8 admin (32)               8 virtual SOL
+//!   40 fee recipient (32)      16 virtual tokens
+//!   72 platform fee, bps       24 real SOL
+//!   80 max creator fee, bps    32 real tokens (left for sale)
 //!                              40 creator fees
 //!                              48 platform fees
 //!                              56 base lamports (rent)
@@ -31,22 +38,29 @@
 //!                             216 SOL raised at graduation
 //!                             224 virtual SOL at launch
 //!                             232 virtual tokens at launch
+//!                             240 mint (32)
+//!                             272 the mint authority's bump seed
 //!
-//! SOL accounting, checked on every trade and claim:
-//!   curve lamports = base lamports + real SOL + creator fees + platform fees
-//!                    (+ a buyer's deposit, within the buy's transaction)
+//! SOL accounting, checked around every instruction that moves SOL:
+//!   curve lamports ≥ base lamports + real SOL + creator fees + platform fees
+//! and no instruction changes the surplus (SOL anyone sent the curve unasked),
+//! so a stray transfer can neither be claimed nor block trading.
 //!
 //! Instructions (data starts with a u64 tag; numbers are u64):
 //!   0 init_config(platform_bps, max_creator_bps, recipient[32])  [config w s, admin s]
 //!   1 update_config(platform_bps, max_creator_bps, recipient[32]) [config w, admin s]
 //!   2 launch(name[32], virtual_sol, virtual_tokens, tokens_for_sale,
-//!            creator_bps, sniper_bps, sniper_slots)  [curve w s, config, creator s]
-//!   3 open_position()                       [position w s, curve, owner s]
-//!   4 buy(min_tokens_out)                   [curve w, position w, buyer w s]
-//!       Pays what the transaction deposited into the curve just before.
-//!   5 sell(tokens_in, min_sol_out)          [curve w, position w, seller w s]
-//!   6 claim_creator_fees()                  [curve w, creator w s]
-//!   7 claim_platform_fees()                 [curve w, config, recipient w s]
+//!            creator_bps, sniper_bps, sniper_slots, mint_lamports)
+//!       [curve w s, config, creator w s, mint w, mint authority, system, token]
+//!   3 buy(sol_in, min_tokens_out)
+//!       [curve w, buyer w s, buyer's token account w, mint w, mint authority, system, token]
+//!   4 sell(tokens_in, min_sol_out)
+//!       [curve w, seller w s, seller's token account w, mint w, token]
+//!   5 claim_creator_fees()                  [curve w, creator w s]
+//!   6 claim_platform_fees()                 [curve w, config, recipient w s]
+//!
+//! A buy pays at most `sol_in`: when it would buy past the last token for
+//! sale, it buys exactly the rest and pays only what they cost.
 //!
 //! Fees are taken in SOL, on what a buyer pays in and on what a seller's
 //! tokens are worth, and rounded against the trader. The creator's share is
@@ -57,9 +71,8 @@
 //!
 //! When the last token for sale is bought, the curve graduates: buys stop,
 //! the SOL raised is recorded, and sells stay open so no one is locked in.
-//! Tokens are balances in positions; this version mints no SPL token.
 
-use sol::{log, log_u64, load_u8, load_u64, store_u64, slot};
+use sol::*;
 
 const UNKNOWN_INSTRUCTION: u64 = 1;
 const WRONG_ACCOUNT_COUNT: u64 = 2;
@@ -70,7 +83,6 @@ const NOT_WRITABLE: u64 = 6;
 const BAD_DATA: u64 = 7;
 const ALREADY_INITIALIZED: u64 = 8;
 const WRONG_ACCOUNT_TYPE: u64 = 9;
-const WRONG_CURVE: u64 = 10;
 const WRONG_OWNER: u64 = 11;
 const ZERO_AMOUNT: u64 = 12;
 const SLIPPAGE: u64 = 13;
@@ -80,11 +92,14 @@ const ACCOUNTING: u64 = 16;
 const TOO_SMALL: u64 = 17;
 const BAD_PARAMS: u64 = 18;
 const WRONG_CONFIG: u64 = 19;
+const WRONG_PROGRAM: u64 = 20;
+const WRONG_ADDRESS: u64 = 21;
+const WRONG_MINT: u64 = 22;
+const CALL_FAILED: u64 = 23;
 
 /// Tags that tell the account types apart, so one can't pose as another.
 const CONFIG_MAGIC: u64 = 0x4749_464e_4f43_5452; // "RTCONFIG"
-const CURVE_MAGIC: u64 = 0x4556_5255_4345_5452; // "RTECURVE"
-const POSITION_MAGIC: u64 = 0x4e4f_4954_4953_4f50; // "POSITION"
+const CURVE_MAGIC: u64 = 0x3256_5255_4345_5452; // "RTECURV2"
 
 /// Bounds on what a config and a launch may choose.
 const MAX_PLATFORM_BPS: u64 = 500;
@@ -95,6 +110,8 @@ const MIN_VIRTUAL_SOL: u64 = 1_000_000_000;
 const MAX_VIRTUAL_SOL: u64 = 1_000_000_000_000;
 const MAX_VIRTUAL_TOKENS: u64 = 1_000_000_000_000_000_000;
 const BPS: u64 = 10_000;
+const DECIMALS: u8 = 6;
+const MINT_SIZE: u64 = 82;
 
 // Config fields.
 const MAGIC: u64 = 0;
@@ -125,28 +142,29 @@ const TOKENS_FOR_SALE: u64 = 208;
 const RAISED_SOL: u64 = 216;
 const START_VIRTUAL_SOL: u64 = 224;
 const START_VIRTUAL_TOKENS: u64 = 232;
-const CURVE_SIZE: u64 = 240;
+const MINT: u64 = 240;
+const AUTHORITY_BUMP: u64 = 272;
+const CURVE_SIZE: u64 = 280;
 
-// Position fields.
-const BALANCE: u64 = 8;
-const POSITION_CURVE: u64 = 16;
-const POSITION_OWNER: u64 = 48;
-const POSITION_SIZE: u64 = 80;
-
-// An account in Solana's input region, from the address of its header.
-const IS_SIGNER: u64 = 1;
-const IS_WRITABLE: u64 = 2;
-const KEY: u64 = 8;
-const OWNER: u64 = 40;
-const LAMPORTS: u64 = 72;
-const DATA_LEN: u64 = 80;
-const DATA: u64 = 88;
-const GROWTH_ROOM: u64 = 10240;
-const NOT_DUPLICATE: u8 = 0xff;
+// An SPL token account's fields.
+const TOKEN_ACCOUNT_MINT: u64 = 0;
+const TOKEN_ACCOUNT_AMOUNT: u64 = 64;
+const TOKEN_ACCOUNT_SIZE: u64 = 165;
 
 const LOW_32: u64 = 0xffff_ffff;
 
+/// SPL Token's program id.
+fn token_program_id() -> u64 {
+    b"\x06\xdd\xf6\xe1\xd7\x65\xa1\x93\xd9\xcb\xe1\x46\xce\xeb\x79\xac\x1c\xb4\x85\xed\x5f\x5b\x37\x91\x3a\x8c\xf5\x85\x7e\xff\x00\xa9".as_ptr()
+}
+
+/// The system program's id: 32 zero bytes.
+fn system_program_id() -> u64 {
+    b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".as_ptr()
+}
+
 // ------------------------------------------------------------------ maths
+
 
 /// The high 64 bits of the 128-bit product a · b.
 #[total]
@@ -246,18 +264,57 @@ fn split_fee(d: u64, amount: u64, rate: u64) {
     store_u64(d + PLATFORM_FEES, load_u64(d + PLATFORM_FEES) + total - creator);
 }
 
-// --------------------------------------------------------------- accounts
+
+// ---------------------------------------------------------------------------
+// Cross-program invocation helpers for rattle-svm programs.
+//
+// Copy this block into a program (rattle-svm compiles one file at a time).
+// It builds the C-ABI structs that `sol::invoke_signed` takes in the heap,
+// which the runtime gives every program at 0x3_0000_0000 (32 KiB):
+//
+//   HEAP +    0  SolInstruction   { program_id, metas, n_metas, data, data_len }
+//   HEAP +   64  SolAccountMeta[8] { key, is_writable: u8, is_signer: u8 }   16 bytes each
+//   HEAP +  256  SolAccountInfo[8] { key, lamports, data_len, data, owner,
+//                                    rent_epoch, is_signer, is_writable, executable }  56 bytes each
+//   HEAP +  768  instruction data, up to 256 bytes
+//   HEAP + 1024  SolSignerSeed[8]  { address, length }   16 bytes each
+//   HEAP + 1280  SolSignerSeeds[1] { seeds, n_seeds }
+//   HEAP + 1344  a derived address, 32 bytes
+//   HEAP + 1376  its bump seed, 1 byte
+//
+// Account infos must point at the account's own fields in the input region;
+// the runtime checks that.
+// ---------------------------------------------------------------------------
+
+const HEAP: u64 = 0x3_0000_0000;
+const CPI_IX: u64 = HEAP;
+const CPI_METAS: u64 = HEAP + 64;
+const CPI_INFOS: u64 = HEAP + 256;
+const CPI_DATA: u64 = HEAP + 768;
+const CPI_SEEDS: u64 = HEAP + 1024;
+const CPI_SIGNERS: u64 = HEAP + 1280;
+const CPI_ADDRESS: u64 = HEAP + 1344;
+const CPI_BUMP: u64 = HEAP + 1376;
+
+// An account in the input region, from the address of its header.
+const ACC_IS_SIGNER: u64 = 1;
+const ACC_IS_WRITABLE: u64 = 2;
+const ACC_EXECUTABLE: u64 = 3;
+const ACC_KEY: u64 = 8;
+const ACC_OWNER: u64 = 40;
+const ACC_LAMPORTS: u64 = 72;
+const ACC_DATA_LEN: u64 = 80;
+const ACC_DATA: u64 = 88;
+const ACC_GROWTH_ROOM: u64 = 10240;
 
 /// The header of the account after the one at `at`.
-#[total]
 fn next_account(at: u64) -> u64 {
-    let end = at + DATA + load_u64(at + DATA_LEN) + GROWTH_ROOM;
+    let end = at + ACC_DATA + load_u64(at + ACC_DATA_LEN) + ACC_GROWTH_ROOM;
     ((end + 7) & !7) + 8
 }
 
-/// The header of account `index`; the caller has checked there are no
-/// duplicates, so every account has a full header.
-#[total]
+/// The header of account `index`. Callers must first check there are no
+/// duplicate accounts, which have a short header.
 fn account(input: u64, index: u64) -> u64 {
     let mut at = input + 8;
     let mut i: u64 = 0;
@@ -269,14 +326,110 @@ fn account(input: u64, index: u64) -> u64 {
 }
 
 /// Whether there are exactly `count` accounts and none is a duplicate.
-fn accounts_ok(input: u64, count: u64) -> u64 {
+fn accounts_ok(input: u64, count: u64) -> bool {
+    if load_u64(input) != count {
+        return false;
+    }
+    let mut at = input + 8;
+    let mut i: u64 = 0;
+    while i < count {
+        if load_u8(at) != 0xff {
+            return false;
+        }
+        at = next_account(at);
+        i += 1;
+    }
+    true
+}
+
+/// The address of the program id, which follows the instruction data.
+fn program_id_at(input: u64) -> u64 {
+    let len_at = account(input, load_u64(input));
+    len_at + 8 + load_u64(len_at)
+}
+
+/// The instruction data's address; its length is the u64 just before it.
+fn ix_data_at(input: u64) -> u64 {
+    account(input, load_u64(input)) + 8
+}
+
+/// Whether the 32 bytes at `a` and at `b` are equal.
+fn key_eq(a: u64, b: u64) -> bool {
+    load_u64(a) == load_u64(b)
+        && load_u64(a + 8) == load_u64(b + 8)
+        && load_u64(a + 16) == load_u64(b + 16)
+        && load_u64(a + 24) == load_u64(b + 24)
+}
+
+/// Fills account info `slot` from the account whose header is at `acc`.
+fn cpi_info(slot: u64, acc: u64) {
+    let at = CPI_INFOS + slot * 56;
+    store_u64(at, acc + ACC_KEY);
+    store_u64(at + 8, acc + ACC_LAMPORTS);
+    store_u64(at + 16, load_u64(acc + ACC_DATA_LEN));
+    store_u64(at + 24, acc + ACC_DATA);
+    store_u64(at + 32, acc + ACC_OWNER);
+    store_u64(at + 40, load_u64(next_account(acc) - 8));
+    store_u8(at + 48, load_u8(acc + ACC_IS_SIGNER));
+    store_u8(at + 49, load_u8(acc + ACC_IS_WRITABLE));
+    store_u8(at + 50, load_u8(acc + ACC_EXECUTABLE));
+}
+
+/// Fills account meta `slot`: the key at `key`, and its flags.
+fn cpi_meta(slot: u64, key: u64, writable: bool, signer: bool) {
+    let at = CPI_METAS + slot * 16;
+    store_u64(at, key);
+    store_u8(at + 8, writable as u8);
+    store_u8(at + 9, signer as u8);
+}
+
+/// Fills seed `slot` with `len` bytes at `addr`.
+fn cpi_seed(slot: u64, addr: u64, len: u64) {
+    let at = CPI_SEEDS + slot * 16;
+    store_u64(at, addr);
+    store_u64(at + 8, len);
+}
+
+/// Calls the program whose id is at `program`, with `n_metas` metas, the
+/// instruction data at CPI_DATA (`data_len` bytes) and `n_infos` infos. With
+/// `n_seeds` > 0, this program signs for the address of seeds 0..n_seeds.
+fn cpi_call(program: u64, n_metas: u64, data_len: u64, n_infos: u64, n_seeds: u64) -> u64 {
+    store_u64(CPI_IX, program);
+    store_u64(CPI_IX + 8, CPI_METAS);
+    store_u64(CPI_IX + 16, n_metas);
+    store_u64(CPI_IX + 24, CPI_DATA);
+    store_u64(CPI_IX + 32, data_len);
+    if n_seeds == 0 {
+        return invoke_signed(CPI_IX, CPI_INFOS, n_infos, 0, 0);
+    }
+    store_u64(CPI_SIGNERS, CPI_SEEDS);
+    store_u64(CPI_SIGNERS + 8, n_seeds);
+    invoke_signed(CPI_IX, CPI_INFOS, n_infos, CPI_SIGNERS, 1)
+}
+
+/// Finds the address and bump for seeds 0..n_seeds under `program`, into
+/// CPI_ADDRESS and CPI_BUMP; then adds the bump as seed n_seeds.
+fn cpi_find_address(n_seeds: u64, program: u64) {
+    if try_find_program_address(CPI_SEEDS, n_seeds, program, CPI_ADDRESS, CPI_BUMP) != 0 {
+        log("no program address for these seeds");
+        sol::abort();
+    }
+    cpi_seed(n_seeds, CPI_BUMP, 1);
+}
+// --------------------------------------------------------- end of helpers
+
+// --------------------------------------------------------------- accounts
+
+/// 0 if there are exactly `count` accounts and none is a duplicate; else an
+/// error.
+fn check_accounts(input: u64, count: u64) -> u64 {
     if load_u64(input) != count {
         return WRONG_ACCOUNT_COUNT;
     }
     let mut at = input + 8;
     let mut i: u64 = 0;
     while i < count {
-        if load_u8(at) != NOT_DUPLICATE {
+        if load_u8(at) != 0xff {
             return DUPLICATE_ACCOUNT;
         }
         at = next_account(at);
@@ -285,40 +438,28 @@ fn accounts_ok(input: u64, count: u64) -> u64 {
     0
 }
 
-/// Whether the 32 bytes at `a` and at `b` are equal.
-#[total]
-fn key_eq(a: u64, b: u64) -> bool {
-    load_u64(a) == load_u64(b)
-        && load_u64(a + 8) == load_u64(b + 8)
-        && load_u64(a + 16) == load_u64(b + 16)
-        && load_u64(a + 24) == load_u64(b + 24)
-}
-
 fn copy32(to: u64, from: u64) {
-    store_u64(to, load_u64(from));
-    store_u64(to + 8, load_u64(from + 8));
-    store_u64(to + 16, load_u64(from + 16));
-    store_u64(to + 24, load_u64(from + 24));
+    memcpy(to, from, 32);
 }
 
 fn signer(at: u64) -> bool {
-    load_u8(at + IS_SIGNER) != 0
+    load_u8(at + ACC_IS_SIGNER) != 0
 }
 
 fn writable(at: u64) -> bool {
-    load_u8(at + IS_WRITABLE) != 0
+    load_u8(at + ACC_IS_WRITABLE) != 0
 }
 
 /// Checks that `at` is an account this program owns, of type `magic`, with
 /// at least `size` bytes; returns 0 or an error.
 fn program_account(at: u64, program_id: u64, magic: u64, size: u64) -> u64 {
-    if !key_eq(at + OWNER, program_id) {
+    if !key_eq(at + ACC_OWNER, program_id) {
         return NOT_OWNED;
     }
-    if load_u64(at + DATA_LEN) < size {
+    if load_u64(at + ACC_DATA_LEN) < size {
         return TOO_SMALL;
     }
-    if load_u64(at + DATA + MAGIC) != magic {
+    if load_u64(at + ACC_DATA + MAGIC) != magic {
         return WRONG_ACCOUNT_TYPE;
     }
     0
@@ -327,10 +468,10 @@ fn program_account(at: u64, program_id: u64, magic: u64, size: u64) -> u64 {
 /// Checks that `at` is a blank account this program owns, with at least
 /// `size` bytes, writable and signed for; returns 0 or an error.
 fn blank_account(at: u64, program_id: u64, size: u64) -> u64 {
-    if !key_eq(at + OWNER, program_id) {
+    if !key_eq(at + ACC_OWNER, program_id) {
         return NOT_OWNED;
     }
-    if load_u64(at + DATA_LEN) < size {
+    if load_u64(at + ACC_DATA_LEN) < size {
         return TOO_SMALL;
     }
     if !writable(at) {
@@ -340,7 +481,7 @@ fn blank_account(at: u64, program_id: u64, size: u64) -> u64 {
     if !signer(at) {
         return NOT_SIGNER;
     }
-    if load_u64(at + DATA + MAGIC) != 0 {
+    if load_u64(at + ACC_DATA + MAGIC) != 0 {
         return ALREADY_INITIALIZED;
     }
     0
@@ -348,42 +489,60 @@ fn blank_account(at: u64, program_id: u64, size: u64) -> u64 {
 
 /// Moves lamports out of an account this program owns.
 fn pay(from: u64, to: u64, lamports: u64) {
-    store_u64(from + LAMPORTS, load_u64(from + LAMPORTS) - lamports);
-    store_u64(to + LAMPORTS, load_u64(to + LAMPORTS) + lamports);
+    store_u64(from + ACC_LAMPORTS, load_u64(from + ACC_LAMPORTS) - lamports);
+    store_u64(to + ACC_LAMPORTS, load_u64(to + ACC_LAMPORTS) + lamports);
 }
 
-/// The SOL the curve holds beyond what it owes: a buyer's deposit. Aborts if
-/// the curve holds less than it owes.
-fn deposit(curve: u64) -> u64 {
-    let d = curve + DATA;
-    load_u64(curve + LAMPORTS)
-        - load_u64(d + BASE_LAMPORTS)
-        - load_u64(d + REAL_SOL)
-        - load_u64(d + CREATOR_FEES)
-        - load_u64(d + PLATFORM_FEES)
+/// What the curve owes: its rent, its SOL reserve and both fee pots.
+fn owed(curve: u64) -> u64 {
+    let d = curve + ACC_DATA;
+    load_u64(d + BASE_LAMPORTS) + load_u64(d + REAL_SOL) + load_u64(d + CREATOR_FEES) + load_u64(d + PLATFORM_FEES)
 }
 
-/// Checks a curve and a position that belongs to it and to `user`.
-fn curve_and_position(curve: u64, position: u64, user: u64, program_id: u64) -> u64 {
-    let e = program_account(curve, program_id, CURVE_MAGIC, CURVE_SIZE);
-    if e != 0 {
-        return e;
+/// The SOL the curve holds beyond what it owes, which no instruction may
+/// change. Aborts if the curve holds less than it owes.
+fn surplus(curve: u64) -> u64 {
+    load_u64(curve + ACC_LAMPORTS) - owed(curve)
+}
+
+/// Seeds 0..3 for the curve's mint authority: ("authority", curve, bump).
+fn authority_seeds(curve: u64) {
+    cpi_seed(0, "authority".as_ptr(), 9);
+    cpi_seed(1, curve + ACC_KEY, 32);
+    cpi_seed(2, curve + ACC_DATA + AUTHORITY_BUMP, 1);
+}
+
+/// Checks the token program, the curve's mint and, unless `authority` is 0,
+/// the curve's mint authority; returns 0 or an error.
+fn check_token_accounts(curve: u64, mint: u64, authority: u64, token: u64, program_id: u64) -> u64 {
+    if !key_eq(token + ACC_KEY, token_program_id()) {
+        return WRONG_PROGRAM;
     }
-    let e = program_account(position, program_id, POSITION_MAGIC, POSITION_SIZE);
-    if e != 0 {
-        return e;
+    if !key_eq(mint + ACC_KEY, curve + ACC_DATA + MINT) {
+        return WRONG_MINT;
     }
-    if !writable(curve) || !writable(position) || !writable(user) {
-        return NOT_WRITABLE;
+    if authority != 0 {
+        authority_seeds(curve);
+        if create_program_address(CPI_SEEDS, 3, program_id, CPI_ADDRESS) != 0 {
+            return WRONG_ADDRESS;
+        }
+        if !key_eq(CPI_ADDRESS, authority + ACC_KEY) {
+            return WRONG_ADDRESS;
+        }
     }
-    if !signer(user) {
-        return NOT_SIGNER;
+    0
+}
+
+/// Checks that `account` is an SPL token account of the curve's mint.
+fn token_account_of(account: u64, curve: u64) -> u64 {
+    if !key_eq(account + ACC_OWNER, token_program_id()) {
+        return NOT_OWNED;
     }
-    if !key_eq(position + DATA + POSITION_CURVE, curve + KEY) {
-        return WRONG_CURVE;
+    if load_u64(account + ACC_DATA_LEN) < TOKEN_ACCOUNT_SIZE {
+        return TOO_SMALL;
     }
-    if !key_eq(position + DATA + POSITION_OWNER, user + KEY) {
-        return WRONG_OWNER;
+    if !key_eq(account + ACC_DATA + TOKEN_ACCOUNT_MINT, curve + ACC_DATA + MINT) {
+        return WRONG_MINT;
     }
     0
 }
@@ -404,7 +563,7 @@ fn set_config(c: u64, data: u64) -> u64 {
 }
 
 fn init_config(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
-    let e = accounts_ok(input, 2);
+    let e = check_accounts(input, 2);
     if e != 0 {
         return e;
     }
@@ -420,19 +579,19 @@ fn init_config(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     if !signer(admin) {
         return NOT_SIGNER;
     }
-    let c = config + DATA;
+    let c = config + ACC_DATA;
     let e = set_config(c, data);
     if e != 0 {
         return e;
     }
-    copy32(c + ADMIN, admin + KEY);
+    copy32(c + ADMIN, admin + ACC_KEY);
     store_u64(c + MAGIC, CONFIG_MAGIC);
     log("config created");
     0
 }
 
 fn update_config(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
-    let e = accounts_ok(input, 2);
+    let e = check_accounts(input, 2);
     if e != 0 {
         return e;
     }
@@ -451,8 +610,8 @@ fn update_config(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     if !signer(admin) {
         return NOT_SIGNER;
     }
-    let c = config + DATA;
-    if !key_eq(c + ADMIN, admin + KEY) {
+    let c = config + ACC_DATA;
+    if !key_eq(c + ADMIN, admin + ACC_KEY) {
         return WRONG_OWNER;
     }
     let e = set_config(c, data);
@@ -463,17 +622,22 @@ fn update_config(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     0
 }
 
+
 fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
-    let e = accounts_ok(input, 3);
+    let e = check_accounts(input, 7);
     if e != 0 {
         return e;
     }
-    if data_len != 88 {
+    if data_len != 96 {
         return BAD_DATA;
     }
     let curve = account(input, 0);
     let config = account(input, 1);
     let creator = account(input, 2);
+    let mint = account(input, 3);
+    let authority = account(input, 4);
+    let system = account(input, 5);
+    let token = account(input, 6);
     let e = blank_account(curve, program_id, CURVE_SIZE);
     if e != 0 {
         return e;
@@ -485,13 +649,20 @@ fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     if !signer(creator) {
         return NOT_SIGNER;
     }
+    if !writable(creator) || !writable(mint) {
+        return NOT_WRITABLE;
+    }
+    if !key_eq(system + ACC_KEY, system_program_id()) || !key_eq(token + ACC_KEY, token_program_id()) {
+        return WRONG_PROGRAM;
+    }
     let virtual_sol = load_u64(data + 40);
     let virtual_tokens = load_u64(data + 48);
     let for_sale = load_u64(data + 56);
     let creator_bps = load_u64(data + 64);
     let sniper_bps = load_u64(data + 72);
     let sniper_slots = load_u64(data + 80);
-    let c = config + DATA;
+    let mint_lamports = load_u64(data + 88);
+    let c = config + ACC_DATA;
     // These bounds keep every later price computation inside 64 bits:
     // virtual minus real tokens never changes, and starts at no less than a
     // tenth of the virtual tokens.
@@ -506,16 +677,57 @@ fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     {
         return BAD_PARAMS;
     }
-    let d = curve + DATA;
+    let d = curve + ACC_DATA;
+
+    // The mint authority: ("authority", curve). Keep its bump.
+    cpi_seed(0, "authority".as_ptr(), 9);
+    cpi_seed(1, curve + ACC_KEY, 32);
+    cpi_find_address(2, program_id);
+    if !key_eq(CPI_ADDRESS, authority + ACC_KEY) {
+        return WRONG_ADDRESS;
+    }
+    store_u64(d + AUTHORITY_BUMP, load_u8(CPI_BUMP) as u64);
+
+    // The mint: ("mint", curve), created by the creator, owned by SPL Token.
+    cpi_seed(0, "mint".as_ptr(), 4);
+    cpi_seed(1, curve + ACC_KEY, 32);
+    cpi_find_address(2, program_id);
+    if !key_eq(CPI_ADDRESS, mint + ACC_KEY) {
+        return WRONG_ADDRESS;
+    }
+    store_u32(CPI_DATA, 0);
+    store_u64(CPI_DATA + 4, mint_lamports);
+    store_u64(CPI_DATA + 12, MINT_SIZE);
+    memcpy(CPI_DATA + 20, token + ACC_KEY, 32);
+    cpi_meta(0, creator + ACC_KEY, true, true);
+    cpi_meta(1, mint + ACC_KEY, true, true);
+    cpi_info(0, creator);
+    cpi_info(1, mint);
+    cpi_info(2, system);
+    if cpi_call(system + ACC_KEY, 2, 52, 3, 3) != 0 {
+        return CALL_FAILED;
+    }
+    // InitializeMint2 { decimals, mint_authority, freeze_authority: None }.
+    store_u8(CPI_DATA, 20);
+    store_u8(CPI_DATA + 1, DECIMALS);
+    memcpy(CPI_DATA + 2, authority + ACC_KEY, 32);
+    store_u8(CPI_DATA + 34, 0);
+    cpi_meta(0, mint + ACC_KEY, true, false);
+    cpi_info(0, mint);
+    cpi_info(1, token);
+    if cpi_call(token + ACC_KEY, 1, 35, 2, 0) != 0 {
+        return CALL_FAILED;
+    }
+
     store_u64(d + VIRTUAL_SOL, virtual_sol);
     store_u64(d + VIRTUAL_TOKENS, virtual_tokens);
     store_u64(d + REAL_SOL, 0);
     store_u64(d + REAL_TOKENS, for_sale);
     store_u64(d + CREATOR_FEES, 0);
     store_u64(d + PLATFORM_FEES, 0);
-    store_u64(d + BASE_LAMPORTS, load_u64(curve + LAMPORTS));
-    copy32(d + CREATOR, creator + KEY);
-    copy32(d + CURVE_CONFIG, config + KEY);
+    store_u64(d + BASE_LAMPORTS, load_u64(curve + ACC_LAMPORTS));
+    copy32(d + CREATOR, creator + ACC_KEY);
+    copy32(d + CURVE_CONFIG, config + ACC_KEY);
     copy32(d + NAME, data + 8);
     store_u64(d + CREATOR_BPS, creator_bps);
     store_u64(d + PLATFORM_BPS, load_u64(c + CONFIG_PLATFORM_BPS));
@@ -527,67 +739,59 @@ fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     store_u64(d + RAISED_SOL, 0);
     store_u64(d + START_VIRTUAL_SOL, virtual_sol);
     store_u64(d + START_VIRTUAL_TOKENS, virtual_tokens);
+    copy32(d + MINT, mint + ACC_KEY);
     store_u64(d + MAGIC, CURVE_MAGIC);
     log("launched");
     0
 }
 
-fn open_position(input: u64, data_len: u64, program_id: u64) -> u64 {
-    let e = accounts_ok(input, 3);
+fn buy(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
+    let e = check_accounts(input, 7);
     if e != 0 {
         return e;
     }
-    if data_len != 8 {
+    if data_len != 24 {
         return BAD_DATA;
     }
-    let position = account(input, 0);
-    let curve = account(input, 1);
-    let owner = account(input, 2);
-    let e = blank_account(position, program_id, POSITION_SIZE);
-    if e != 0 {
-        return e;
-    }
+    let curve = account(input, 0);
+    let buyer = account(input, 1);
+    let destination = account(input, 2);
+    let mint = account(input, 3);
+    let authority = account(input, 4);
+    let system = account(input, 5);
+    let token = account(input, 6);
     let e = program_account(curve, program_id, CURVE_MAGIC, CURVE_SIZE);
     if e != 0 {
         return e;
     }
-    if !signer(owner) {
+    if !writable(curve) || !writable(buyer) || !writable(destination) || !writable(mint) {
+        return NOT_WRITABLE;
+    }
+    if !signer(buyer) {
         return NOT_SIGNER;
     }
-    let p = position + DATA;
-    store_u64(p + BALANCE, 0);
-    copy32(p + POSITION_CURVE, curve + KEY);
-    copy32(p + POSITION_OWNER, owner + KEY);
-    store_u64(p + MAGIC, POSITION_MAGIC);
-    log("position opened");
-    0
-}
-
-fn buy(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
-    let e = accounts_ok(input, 3);
+    if !key_eq(system + ACC_KEY, system_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    let e = check_token_accounts(curve, mint, authority, token, program_id);
     if e != 0 {
         return e;
     }
-    if data_len != 16 {
-        return BAD_DATA;
-    }
-    let curve = account(input, 0);
-    let position = account(input, 1);
-    let buyer = account(input, 2);
-    let e = curve_and_position(curve, position, buyer, program_id);
+    let e = token_account_of(destination, curve);
     if e != 0 {
         return e;
     }
-    let min_tokens_out = load_u64(data + 8);
-    let d = curve + DATA;
+    let sol_in = load_u64(data + 8);
+    let min_tokens_out = load_u64(data + 16);
+    let d = curve + ACC_DATA;
     let real_tokens = load_u64(d + REAL_TOKENS);
     if load_u64(d + GRADUATED) != 0 || real_tokens == 0 {
         return SOLD_OUT;
     }
-    let sol_in = deposit(curve);
     if sol_in == 0 {
         return ZERO_AMOUNT;
     }
+    let extra = surplus(curve);
     let virtual_sol = load_u64(d + VIRTUAL_SOL);
     let virtual_tokens = load_u64(d + VIRTUAL_TOKENS);
     let rate = total_bps(d);
@@ -598,9 +802,8 @@ fn buy(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     let mut fee = bps_up(sol_in, rate);
     let mut net = sol_in - fee;
     let mut tokens_out = mul_div(virtual_tokens, net, virtual_sol + net);
-    let mut refund: u64 = 0;
     if tokens_out >= real_tokens {
-        // The last tokens: charge only what they cost and refund the rest.
+        // The last tokens: pay only what they cost.
         tokens_out = real_tokens;
         net = mul_div(virtual_sol, tokens_out, virtual_tokens - tokens_out) + 1;
         fee_base = net;
@@ -608,7 +811,6 @@ fn buy(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
         if net + fee > sol_in {
             return SLIPPAGE;
         }
-        refund = sol_in - net - fee;
     }
     if tokens_out == 0 {
         return ZERO_AMOUNT;
@@ -618,32 +820,56 @@ fn buy(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
         log_u64(tokens_out, min_tokens_out, 0, 0, 0);
         return SLIPPAGE;
     }
+    let paid = net + fee;
+
+    // Take the SOL: the system program moves it from the buyer, who signed.
+    store_u32(CPI_DATA, 2);
+    store_u64(CPI_DATA + 4, paid);
+    cpi_meta(0, buyer + ACC_KEY, true, true);
+    cpi_meta(1, curve + ACC_KEY, true, false);
+    cpi_info(0, buyer);
+    cpi_info(1, curve);
+    cpi_info(2, system);
+    if cpi_call(system + ACC_KEY, 2, 12, 3, 0) != 0 {
+        return CALL_FAILED;
+    }
+
     split_fee(d, fee_base, rate);
     store_u64(d + VIRTUAL_SOL, virtual_sol + net);
     store_u64(d + VIRTUAL_TOKENS, virtual_tokens - tokens_out);
     store_u64(d + REAL_SOL, load_u64(d + REAL_SOL) + net);
     store_u64(d + REAL_TOKENS, real_tokens - tokens_out);
-    let p = position + DATA;
-    store_u64(p + BALANCE, load_u64(p + BALANCE) + tokens_out);
-    if refund > 0 {
-        pay(curve, buyer, refund);
-    }
     if tokens_out == real_tokens {
         store_u64(d + GRADUATED, 1);
         store_u64(d + RAISED_SOL, load_u64(d + REAL_SOL));
         log("graduated: SOL raised");
         log_u64(load_u64(d + REAL_SOL), 0, 0, 0, 0);
     }
-    if deposit(curve) != 0 {
+    if surplus(curve) != extra {
         return ACCOUNTING;
     }
-    log("buy: sol in, tokens out, fee, refund");
-    log_u64(net, tokens_out, fee, refund, 0);
+
+    // MintTo { amount }, signed by the mint authority's address.
+    store_u8(CPI_DATA, 7);
+    store_u64(CPI_DATA + 1, tokens_out);
+    cpi_meta(0, mint + ACC_KEY, true, false);
+    cpi_meta(1, destination + ACC_KEY, true, false);
+    cpi_meta(2, authority + ACC_KEY, false, true);
+    cpi_info(0, mint);
+    cpi_info(1, destination);
+    cpi_info(2, authority);
+    cpi_info(3, token);
+    authority_seeds(curve);
+    if cpi_call(token + ACC_KEY, 3, 9, 4, 3) != 0 {
+        return CALL_FAILED;
+    }
+    log("buy: sol in, tokens out, fee");
+    log_u64(net, tokens_out, fee, 0, 0);
     0
 }
 
 fn sell(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
-    let e = accounts_ok(input, 3);
+    let e = check_accounts(input, 5);
     if e != 0 {
         return e;
     }
@@ -651,27 +877,38 @@ fn sell(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
         return BAD_DATA;
     }
     let curve = account(input, 0);
-    let position = account(input, 1);
-    let seller = account(input, 2);
-    let e = curve_and_position(curve, position, seller, program_id);
+    let seller = account(input, 1);
+    let source = account(input, 2);
+    let mint = account(input, 3);
+    let token = account(input, 4);
+    let e = program_account(curve, program_id, CURVE_MAGIC, CURVE_SIZE);
     if e != 0 {
         return e;
     }
-    // Nothing may be sitting in the curve before a sell.
-    if deposit(curve) != 0 {
-        return ACCOUNTING;
+    if !writable(curve) || !writable(seller) || !writable(source) || !writable(mint) {
+        return NOT_WRITABLE;
+    }
+    if !signer(seller) {
+        return NOT_SIGNER;
+    }
+    let e = check_token_accounts(curve, mint, 0, token, program_id);
+    if e != 0 {
+        return e;
+    }
+    let e = token_account_of(source, curve);
+    if e != 0 {
+        return e;
     }
     let tokens_in = load_u64(data + 8);
     let min_sol_out = load_u64(data + 16);
     if tokens_in == 0 {
         return ZERO_AMOUNT;
     }
-    let p = position + DATA;
-    let balance = load_u64(p + BALANCE);
-    if tokens_in > balance {
+    if tokens_in > load_u64(source + ACC_DATA + TOKEN_ACCOUNT_AMOUNT) {
         return INSUFFICIENT_BALANCE;
     }
-    let d = curve + DATA;
+    let extra = surplus(curve);
+    let d = curve + ACC_DATA;
     let virtual_sol = load_u64(d + VIRTUAL_SOL);
     let virtual_tokens = load_u64(d + VIRTUAL_TOKENS);
     let real_sol = load_u64(d + REAL_SOL);
@@ -690,14 +927,28 @@ fn sell(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
         log_u64(out, min_sol_out, 0, 0, 0);
         return SLIPPAGE;
     }
+
+    // Burn { amount }: SPL Token checks the seller owns the tokens and signed.
+    store_u8(CPI_DATA, 8);
+    store_u64(CPI_DATA + 1, tokens_in);
+    cpi_meta(0, source + ACC_KEY, true, false);
+    cpi_meta(1, mint + ACC_KEY, true, false);
+    cpi_meta(2, seller + ACC_KEY, false, true);
+    cpi_info(0, source);
+    cpi_info(1, mint);
+    cpi_info(2, seller);
+    cpi_info(3, token);
+    if cpi_call(token + ACC_KEY, 3, 9, 4, 0) != 0 {
+        return CALL_FAILED;
+    }
+
     split_fee(d, gross, rate);
     store_u64(d + VIRTUAL_SOL, virtual_sol - gross);
     store_u64(d + VIRTUAL_TOKENS, virtual_tokens + tokens_in);
     store_u64(d + REAL_SOL, real_sol - gross);
     store_u64(d + REAL_TOKENS, load_u64(d + REAL_TOKENS) + tokens_in);
-    store_u64(p + BALANCE, balance - tokens_in);
     pay(curve, seller, out);
-    if deposit(curve) != 0 {
+    if surplus(curve) != extra {
         return ACCOUNTING;
     }
     log("sell: tokens in, sol out, fee");
@@ -706,7 +957,7 @@ fn sell(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
 }
 
 fn claim_creator_fees(input: u64, data_len: u64, program_id: u64) -> u64 {
-    let e = accounts_ok(input, 2);
+    let e = check_accounts(input, 2);
     if e != 0 {
         return e;
     }
@@ -725,26 +976,27 @@ fn claim_creator_fees(input: u64, data_len: u64, program_id: u64) -> u64 {
     if !signer(creator) {
         return NOT_SIGNER;
     }
-    let d = curve + DATA;
-    if !key_eq(d + CREATOR, creator + KEY) {
+    let d = curve + ACC_DATA;
+    if !key_eq(d + CREATOR, creator + ACC_KEY) {
         return WRONG_OWNER;
     }
-    if deposit(curve) != 0 {
-        return ACCOUNTING;
-    }
+    let extra = surplus(curve);
     let fees = load_u64(d + CREATOR_FEES);
     if fees == 0 {
         return ZERO_AMOUNT;
     }
     store_u64(d + CREATOR_FEES, 0);
     pay(curve, creator, fees);
+    if surplus(curve) != extra {
+        return ACCOUNTING;
+    }
     log("creator fees claimed");
     log_u64(fees, 0, 0, 0, 0);
     0
 }
 
 fn claim_platform_fees(input: u64, data_len: u64, program_id: u64) -> u64 {
-    let e = accounts_ok(input, 3);
+    let e = check_accounts(input, 3);
     if e != 0 {
         return e;
     }
@@ -762,8 +1014,8 @@ fn claim_platform_fees(input: u64, data_len: u64, program_id: u64) -> u64 {
     if e != 0 {
         return e;
     }
-    let d = curve + DATA;
-    if !key_eq(d + CURVE_CONFIG, config + KEY) {
+    let d = curve + ACC_DATA;
+    if !key_eq(d + CURVE_CONFIG, config + ACC_KEY) {
         return WRONG_CONFIG;
     }
     if !writable(curve) || !writable(recipient) {
@@ -772,18 +1024,19 @@ fn claim_platform_fees(input: u64, data_len: u64, program_id: u64) -> u64 {
     if !signer(recipient) {
         return NOT_SIGNER;
     }
-    if !key_eq(config + DATA + RECIPIENT, recipient + KEY) {
+    if !key_eq(config + ACC_DATA + RECIPIENT, recipient + ACC_KEY) {
         return WRONG_OWNER;
     }
-    if deposit(curve) != 0 {
-        return ACCOUNTING;
-    }
+    let extra = surplus(curve);
     let fees = load_u64(d + PLATFORM_FEES);
     if fees == 0 {
         return ZERO_AMOUNT;
     }
     store_u64(d + PLATFORM_FEES, 0);
     pay(curve, recipient, fees);
+    if surplus(curve) != extra {
+        return ACCOUNTING;
+    }
     log("platform fees claimed");
     log_u64(fees, 0, 0, 0, 0);
     0
@@ -792,10 +1045,10 @@ fn claim_platform_fees(input: u64, data_len: u64, program_id: u64) -> u64 {
 #[entrypoint]
 fn entrypoint(input: u64) -> u64 {
     let n = load_u64(input);
-    if n == 0 || n > 3 {
+    if n == 0 || n > 7 {
         return WRONG_ACCOUNT_COUNT;
     }
-    let e = accounts_ok(input, n);
+    let e = check_accounts(input, n);
     if e != 0 {
         return e;
     }
@@ -817,18 +1070,15 @@ fn entrypoint(input: u64) -> u64 {
         return launch(input, data, data_len, program_id);
     }
     if tag == 3 {
-        return open_position(input, data_len, program_id);
-    }
-    if tag == 4 {
         return buy(input, data, data_len, program_id);
     }
-    if tag == 5 {
+    if tag == 4 {
         return sell(input, data, data_len, program_id);
     }
-    if tag == 6 {
+    if tag == 5 {
         return claim_creator_fees(input, data_len, program_id);
     }
-    if tag == 7 {
+    if tag == 6 {
         return claim_platform_fees(input, data_len, program_id);
     }
     UNKNOWN_INSTRUCTION
