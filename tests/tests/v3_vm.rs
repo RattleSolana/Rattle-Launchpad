@@ -2154,14 +2154,14 @@ fn lp_instructions_refuse_every_substitution() {
     matrix(&mut env, &ix, &alt, &[&h.t.kp], &[4], "unstake");
 }
 
-/// The page computes the sources' sha256 (app/verify_v3.js) exactly as the
+/// The page computes the sources' sha256 (app/source_hash.js) exactly as the
 /// build does (src/lib.rs): run it in Node over the same files.
 #[test]
 fn the_page_hashes_the_sources_as_the_build_does() {
     let app = concat!(env!("CARGO_MANIFEST_DIR"), "/../app");
     let script = r#"
 import { readFileSync } from "node:fs";
-import { sourceSha256, HASHED } from "./verify_v3.js";
+import { sourceSha256, HASHED } from "./source_hash.js";
 const files = Object.fromEntries(HASHED.map((f) => [f, readFileSync(`../programs/v3/${f}`, "utf8")]));
 console.log(await sourceSha256(files));
 "#;

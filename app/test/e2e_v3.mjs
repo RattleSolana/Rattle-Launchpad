@@ -197,7 +197,9 @@ try {
   const verdict = await text("verify-result");
   console.log("  " + verdict);
   if (!verdict.startsWith("✓")) throw new Error("verification failed");
-  await check(!!(await page.$("#d-badge .verified")), "the verified badge shows");
+  await check(!!(await page.waitForSelector("#d-badge .verified", { timeout: 30_000 }).catch(() => null)), "the verified badge shows");
+  await check(!!(await page.waitForSelector("#d-badge .sha.ok", { timeout: 60_000 }).catch(() => null)),
+    `the launch's recorded source sha256 matches the repository: ${await page.$eval("#d-badge", (e) => e.textContent).catch(() => "")}`);
 
   step("pool page");
   await page.waitForSelector("#pool-box:not([hidden])");
@@ -219,22 +221,23 @@ try {
   await page.waitForSelector("#lp-enable-line:not([hidden])");
   await page.click("#lp-enable");
   await waitFor("Enable LP tokens: done");
-  await page.waitForFunction(() => /LP tokens in all/.test(document.getElementById("p-state").textContent), { timeout: 60_000 });
+  await page.waitForFunction(() => /LP tokens in all/.test(document.getElementById("p-state").textContent), { timeout: 150_000 })
+    .catch(async (e) => { throw new Error(`the pool box after enable_lp: "${await text("p-state")}" (${e.message})`); });
   await check(/staked, the locked liquidity's included/.test(await text("p-state")), "the pool counts its LP, staked included");
   await page.$eval("#lp-quote", (e) => (e.value = "5"));
   await page.click("#lp-add");
   await waitFor("Add liquidity: done");
-  await page.waitForSelector("#lp-stake:not([hidden])", { timeout: 60_000 });
+  await page.waitForSelector("#lp-stake:not([hidden])", { timeout: 150_000 });
   await check(/LP tokens/.test(await text("lp-mine")), `the LP tokens are yours: ${await text("lp-mine")}`);
   await page.click("#lp-stake");
   await waitFor("Stake LP: done");
-  await page.waitForSelector("#lp-unstake:not([hidden])", { timeout: 60_000 });
+  await page.waitForSelector("#lp-unstake:not([hidden])", { timeout: 150_000 });
   await page.click("#lp-unstake");
   await waitFor("Unstake LP: done");
-  await page.waitForSelector("#lp-remove:not([hidden])", { timeout: 60_000 });
+  await page.waitForSelector("#lp-remove:not([hidden])", { timeout: 150_000 });
   await page.click("#lp-remove");
   await waitFor("Remove liquidity: done");
-  await page.waitForFunction(() => document.getElementById("lp-remove").hidden, { timeout: 60_000 });
+  await page.waitForFunction(() => document.getElementById("lp-remove").hidden, { timeout: 150_000 });
   await check(true, "LP added, staked, unstaked and burned through the page");
 
   step("dashboard");
@@ -266,6 +269,12 @@ try {
 } catch (e) {
   console.error("FAILED:", e.message);
   failed = true;
+  // What the page showed when it failed.
+  if (process.env.SHOTS) {
+    for (const pg of await browser.pages().catch(() => [])) {
+      await pg.screenshot({ path: `${process.env.SHOTS}/v3-e2e-failed.png`, fullPage: true }).catch(() => {});
+    }
+  }
 } finally {
   await browser.close();
   server.kill();

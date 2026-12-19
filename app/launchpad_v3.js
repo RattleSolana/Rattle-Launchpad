@@ -714,12 +714,34 @@ export function tradesIn(signature, tx) {
 }
 
 /** A launch's recent curve trades (newest `limit` transactions), oldest first. */
-export async function fetchTrades(conn, curve, limit = 50) {
-  const sigs = (await conn.getSignaturesForAddress(curve, { limit })).filter((s) => !s.err).map((s) => s.signature);
+/** Retries `call` while the RPC says it is rate-limited, waiting longer each time. */
+export async function rateLimited(call, tries = 6, wait = 1_000) {
+  for (let i = 0; ; i++) {
+    try {
+      return await call();
+    } catch (e) {
+      if (i + 1 >= tries || !/429|Too many requests/i.test(String(e?.message ?? e))) throw e;
+      await new Promise((r) => setTimeout(r, wait * 2 ** i));
+    }
+  }
+}
+
+/**
+ * A curve's trades, newest `limit` signatures. Transactions are read one at a
+ * time (the public RPC rate-limits batches of getTransaction), each retried
+ * while rate-limited, and only once when given the same `cache`.
+ */
+export async function fetchTrades(conn, curve, limit = 50, cache = new Map()) {
+  const sigs = (await rateLimited(() => conn.getSignaturesForAddress(curve, { limit }))).filter((s) => !s.err).map((s) => s.signature);
   const out = [];
-  for (let i = 0; i < sigs.length; i += 10) {
-    const txs = await conn.getTransactions(sigs.slice(i, i + 10), { maxSupportedTransactionVersion: 0, commitment: "confirmed" });
-    txs.forEach((tx, j) => out.push(...tradesIn(sigs[i + j], tx)));
+  for (const sig of sigs) {
+    // A transaction never changes once confirmed: read each one once (`cache`: signature → its trades).
+    if (!cache.has(sig)) {
+      const tx = await rateLimited(() => conn.getTransaction(sig, { maxSupportedTransactionVersion: 0, commitment: "confirmed" }));
+      if (!tx) continue; // not indexed yet: read it next time
+      cache.set(sig, tradesIn(sig, tx));
+    }
+    out.push(...cache.get(sig));
   }
   return out.sort((a, b) => a.time - b.time);
 }

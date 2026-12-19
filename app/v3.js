@@ -447,6 +447,8 @@ async function showDetail(address) {
   const l = launches.find((x) => x.curve.address.equals(address));
   const config = configs.find((c) => c.address.equals(curve.config));
   const keys = { ...v3.launchKeys(address), config: config.address };
+  // Showing the same launch again (after an action) keeps its verification result.
+  const same = open?.curve.address.equals(address);
   open = { curve, config, keys, name: l?.name ?? "?", symbol: l?.symbol ?? "" };
   const c = config;
   $("d-name").textContent = `${open.name} `;
@@ -467,15 +469,18 @@ async function showDetail(address) {
   const commit = v3.sourceCommit(curve);
   $("d-proof").textContent = commit ? `Built from commit ${commit.slice(0, 10)}.` : "No source commit recorded.";
   $("verify").hidden = !commit;
-  $("verify-result").textContent = "";
+  if (!same) $("verify-result").textContent = "";
   showVerified(commit);
   checkSourceHash(open, commit);
 
-  pool = null;
+  // Keep showing (and quoting against) the pool already loaded until the
+  // fresh one arrives: a trade typed meanwhile must not find it gone.
+  let fresh = null;
   if (curve.state === 2) {
     const pk = v3.poolKeys(keys.mint);
-    pool = v3.decodePool((await conn.getAccountInfo(pk.pool))?.data, pk.pool);
+    fresh = v3.decodePool((await conn.getAccountInfo(pk.pool))?.data, pk.pool);
   }
+  pool = fresh;
   if (pool) {
     // The pool's price, once graduated: quote per whole token.
     const pp = (Number(pool.quote) / Number(pool.base)) * 10 ** Number(c.tokenDecimals - c.quote.decimals);
@@ -498,6 +503,9 @@ for (const t of document.querySelectorAll(".tab[data-chart]")) {
   };
 }
 
+/** Trades already read, by signature: a refresh reads only new transactions. */
+const tradeCache = new Map();
+
 async function showChart(o) {
   const c = o.config;
   if (chartKind === "curve") {
@@ -509,7 +517,7 @@ async function showChart(o) {
   // The public RPC rate-limits bursts: try a few times, waiting longer each time.
   for (let i = 0; !o.trades; i++) {
     try {
-      o.trades = await v3.fetchTrades(conn, o.curve.address, 60);
+      o.trades = await v3.fetchTrades(conn, o.curve.address, 60, tradeCache);
     } catch (e) {
       if (i >= 3) {
         if (open === o) $("chart-note").textContent = `Couldn't read trades (${e.message.slice(0, 60)}): click Trades to try again`;
@@ -659,6 +667,9 @@ async function refreshWallet() {
   $("pool-box").hidden = !pool;
   $("lpfee-line").hidden = !pool;
   if (pool) {
+    // Until this render knows the claims, the button from the last one stays hidden.
+    o.lpClaims = [];
+    $("claim-lp").hidden = true;
     const pk = v3.poolKeys(keys.mint);
     const scale = 10 ** Number(c.tokenDecimals - c.quote.decimals);
     $("p-price").textContent = priceText(c, (Number(pool.quote) / Number(pool.base)) * scale);
@@ -738,7 +749,7 @@ $("verify").onclick = async () => {
       : `✗ Launchpad: ${a.why}; pool: ${b.why}. The programs were upgraded since, or not built from that commit.`;
     if (a.same && b.same) {
       sessionStorage.setItem(`verified:${commit}:${await deployedKey()}`, $("verify-result").textContent);
-      showVerified(commit);
+      await showVerified(commit);
     }
   } catch (e) {
     $("verify-result").textContent = `Couldn't verify: ${e.message}`;
@@ -780,6 +791,7 @@ function plan() {
   const keep = BigInt(Math.round((1 - slip / 100) * 10_000));
   const extra = BigInt(Math.round((1 + slip / 100) * 10_000));
   if (poolMode) {
+    if (!pool) return null; // still loading
     const q = v3.quoteSwap(pool, buy ? 0 : 1, amount);
     if (q.error) return { error: v3.ERRORS[q.error] };
     const min = (q.out * keep) / 10_000n;
@@ -883,7 +895,7 @@ $("claim-vest").onclick = async () => {
 $("claim-lp").onclick = async () => {
   const o = open;
   if (!o) return;
-  for (const pos of o.lpClaims) {
+  for (const pos of o.lpClaims ?? []) {
     await send(v3.poolClaimTx(o.keys.mint, o.config.quoteMint, pos, wallet.publicKey), "Claim liquidity fees");
   }
   await reshow(o);
