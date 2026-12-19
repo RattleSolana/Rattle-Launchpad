@@ -92,7 +92,7 @@
 //!       [curve w, pool w s, pool vault w, mint w, mint authority, token, pool program]
 //!     The pool account is a blank account of the pool program, created and
 //!     signed for by the caller; the vault is a token account of the mint
-//!     owned by the pool's ("authority", pool) address.
+//!     owned by the pool's ("authority", pool) address, and must be empty.
 //!
 //! A buy pays at most `sol_in`: when it would buy past the last token for
 //! sale, it buys exactly the rest and pays only what they cost.
@@ -135,6 +135,7 @@ const WRONG_MINT: u64 = 22;
 const CALL_FAILED: u64 = 23;
 const NOT_SOLD_OUT: u64 = 24;
 const ALREADY_GRADUATED: u64 = 25;
+const VAULT_NOT_EMPTY: u64 = 26;
 
 /// Tags that tell the account types apart, so one can't pose as another.
 const CONFIG_MAGIC: u64 = 0x4749_464e_4f43_5452; // "RTCONFIG"
@@ -1348,6 +1349,12 @@ fn graduate(input: u64, data_len: u64, program_id: u64) -> u64 {
     }
     if load_u64(d + SOLD_OUT_FLAG) == 0 {
         return NOT_SOLD_OUT;
+    }
+    // The pool takes whatever the vault holds, so it must hold only the
+    // allotment: tokens put there first would open the pool below the
+    // curve's closing price.
+    if load_u64(vault + ACC_DATA + TOKEN_ACCOUNT_AMOUNT) != 0 {
+        return VAULT_NOT_EMPTY;
     }
     let extra = surplus(curve);
     let sol = load_u64(d + REAL_SOL);

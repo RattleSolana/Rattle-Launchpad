@@ -1752,3 +1752,40 @@ fn a_prefunded_mint_address_does_not_block_a_launch() {
     env.buy(&u, &ck, SOL, 0).unwrap();
     assert_books(&env, &ck, &p);
 }
+
+/// An SPL Token Transfer of `amount` from `from` (owned by `owner`) to `to`.
+fn token_transfer(from: &Address, to: &Address, owner: &Address, amount: u64) -> Instruction {
+    let mut data = vec![3u8];
+    data.extend_from_slice(&amount.to_le_bytes());
+    Instruction {
+        program_id: token_program(),
+        accounts: vec![AccountMeta::new(*from, false), AccountMeta::new(*to, false), AccountMeta::new_readonly(*owner, true)],
+        data,
+    }
+}
+
+/// Review finding 3: whoever graduates a curve could put tokens of their own
+/// into the pool's vault first, so the pool opened below the curve's closing
+/// price. Graduation must refuse a vault that isn't empty.
+#[test]
+fn graduation_refuses_a_vault_with_tokens_in_it() {
+    let mut env = Env::new();
+    let cr = funded(&mut env);
+    let p = Params { for_sale: 1_000_000_000, ..Params::default() };
+    let (curve, holder) = env.sold_out(&cr, &p);
+    let hk = holder.kp.pubkey();
+    let pool = env.new_pool(&holder.kp, &curve);
+    let vault = env.vault(&pool.pubkey(), &curve);
+    let ix = token_transfer(&env.wallet(&hk, &curve), &vault, &hk, 1_000);
+    env.send(&[ix], &[&holder.kp]).unwrap();
+    let ix = env.graduate_ix(&curve, &pool.pubkey());
+    let r = env.send(&[ix], &[&holder.kp, &pool]);
+    if r.is_ok() {
+        let (got, want) = (env.pool(&pool.pubkey()).tokens, pool_tokens(&p));
+        panic!("attack succeeded: the pool opened with {got} tokens instead of {want}");
+    }
+    assert_eq!(code(r), 26, "a vault with tokens in it");
+    // An empty vault still graduates.
+    let (_, r) = env.try_graduate(&holder.kp, &curve);
+    r.unwrap();
+}
