@@ -8,7 +8,7 @@
 //! sets the number of random launches (default 12).
 
 use litesvm::LiteSVM;
-use rattle_launchpad_tests::compile_v3;
+use rattle_launchpad_tests::{compile_v3_for, Cluster, CPMM_DEVNET, CPMM_MAINNET};
 use rattle_launchpad_tests::fixtures;
 use rattle_launchpad_tests::gen::*;
 use rattle_launchpad_tests::model::{self, Config, ConfigParams, FeeMode, Kind};
@@ -82,9 +82,33 @@ fn metadata_program() -> Address {
     Address::from_str("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s").unwrap()
 }
 
+thread_local! {
+    /// Which cluster's Raydium CPMM the programs name and the tests load
+    /// (`on_mainnet`); devnet unless a test says otherwise.
+    static CLUSTER: std::cell::Cell<Cluster> = const { std::cell::Cell::new(Cluster::Devnet) };
+}
+
+/// Runs `f` with the mainnet build of both programs and Raydium CPMM's
+/// mainnet program and accounts (tests/fetch-fixtures.sh).
+fn on_mainnet(f: fn()) {
+    CLUSTER.with(|c| c.set(Cluster::Mainnet));
+    f();
+    CLUSTER.with(|c| c.set(Cluster::Devnet));
+}
+
+fn cluster() -> Cluster {
+    CLUSTER.with(|c| c.get())
+}
+
 fn programs() -> &'static (Vec<u8>, Vec<u8>) {
-    static P: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
-    P.get_or_init(|| (compile_v3("launchpad.rt", &SOURCE_HASH), compile_v3("pool.rt", &SOURCE_HASH)))
+    static DEVNET: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+    static MAINNET: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+    let c = cluster();
+    let build = move || (compile_v3_for("launchpad.rt", &SOURCE_HASH, c), compile_v3_for("pool.rt", &SOURCE_HASH, c));
+    match c {
+        Cluster::Devnet => DEVNET.get_or_init(build),
+        Cluster::Mainnet => MAINNET.get_or_init(build),
+    }
 }
 
 // -------------------------------------------------------------- addresses
@@ -291,10 +315,12 @@ impl Env {
         let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/mpl_token_metadata.so");
         assert!(std::path::Path::new(fixture).exists(), "missing {fixture}: run tests/fetch-fixtures.sh");
         svm.add_program_from_file(metadata_program(), fixture).unwrap();
-        // Raydium CPMM, its AmmConfig 0 and create-pool fee receiver (devnet).
-        svm.add_program_from_file(cpmm_id(), fixtures::program_path("raydium_cpmm.so")).unwrap();
-        svm.set_account(amm_config_address(0), fixtures::account("cpmm_amm_config_0.json")).unwrap();
-        svm.set_account(cpmm_fee_receiver(), fixtures::account("cpmm_create_pool_fee.json")).unwrap();
+        // Raydium CPMM, its AmmConfig 0 and create-pool fee receiver, from
+        // the cluster the programs were built for.
+        let suffix = if cluster() == Cluster::Mainnet { "_mainnet" } else { "" };
+        svm.add_program_from_file(cpmm_id(), fixtures::program_path(&format!("raydium_cpmm{suffix}.so"))).unwrap();
+        svm.set_account(amm_config_address(0), fixtures::account(&format!("cpmm_amm_config_0{suffix}.json"))).unwrap();
+        svm.set_account(cpmm_fee_receiver(), fixtures::account(&format!("cpmm_create_pool_fee{suffix}.json"))).unwrap();
         let partner = Keypair::new();
         let recipient = Keypair::new();
         let leftover = Keypair::new();
@@ -3005,11 +3031,14 @@ fn the_accumulator_aborts_rather_than_wraps() {
 // SPEC-v3, Graduation to Raydium CPMM: the real CPMM program and devnet
 // accounts (tests/fetch-fixtures.sh).
 
+fn cpmm_ids() -> (&'static str, &'static str) {
+    if cluster() == Cluster::Mainnet { CPMM_MAINNET } else { CPMM_DEVNET }
+}
 fn cpmm_id() -> Address {
-    Address::from_str("DRaycpLY18LhpbydsBWbVJtxpNv9oXPgjRSfpF2bWpYb").unwrap()
+    Address::from_str(cpmm_ids().0).unwrap()
 }
 fn cpmm_fee_receiver() -> Address {
-    Address::from_str("3oE58BKVt8KuYkGxx8zBojugnymWmBiyafWgMrnb6eYy").unwrap()
+    Address::from_str(cpmm_ids().1).unwrap()
 }
 fn ata_program() -> Address {
     Address::from_str("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL").unwrap()
@@ -3436,8 +3465,17 @@ fn cpmm_creator_fees_are_booked_and_claimed() {
         let cu = logs.iter().rev().find(|s| s.contains(&launchpad_id().to_string()) && s.contains("consumed")).cloned().unwrap_or_default();
         println!("claim_cpmm_fees: {cu}");
         let (base, quote) = (env.amount(&l.base_vault) - base0, env.amount(&l.quote_vault) - quote0);
-        // 0.25% of the 4,000,000,000 quote paid in, and of the tokens sold back.
-        assert!(quote.abs_diff(10_000_000) <= 1, "the quote fee: {quote}");
+        if cluster() == Cluster::Devnet {
+            // Devnet's AmmConfig 0: 0.25% of the 4,000,000,000 quote paid
+            // in, and of the tokens sold back.
+            assert!(quote.abs_diff(10_000_000) <= 1, "the quote fee: {quote}");
+        } else {
+            // Mainnet's AmmConfig 0 has a creator fee of 500 per million;
+            // its CPMM pays a little under that on the input (1,900,000 of
+            // 4,000,000,000 when written). What CPMM pays is its own
+            // arithmetic; the launchpad's part is booking it, checked below.
+            assert!(quote > 0 && quote <= 2_000_000, "the quote fee: {quote}");
+        }
         assert!(base > 0, "the base fee: {base}");
         want.book_cpmm_fees(&c, base, quote).unwrap();
         let got = env.curve(&l);
@@ -3993,4 +4031,51 @@ fn token_2022_cpi_guard_stops_only_its_owner() {
     assert!(e.contains("CPI Guard") || e.contains("CpiGuard"), "refused by Token-2022's CPI Guard: {e}");
     env.trade(&l, Kind::BuyExactIn, &t, 1_000_000_000, 0, None).unwrap();
     env.trade(&l, Kind::SellExactIn, &other, amount, 0, None).unwrap();
+}
+
+// Each CPMM test again with the mainnet build and mainnet's CPMM program
+// and accounts (docs/MAINNET-RUNBOOK.md, "A mainnet ids commit").
+#[test]
+fn mainnet_cpmm_graduation_matches_the_model() {
+    on_mainnet(cpmm_graduation_matches_the_model);
+}
+#[test]
+fn mainnet_cpmm_graduation_can_burn_the_lp() {
+    on_mainnet(cpmm_graduation_can_burn_the_lp);
+}
+#[test]
+fn mainnet_cpmm_and_own_pool_paths_do_not_mix() {
+    on_mainnet(cpmm_and_own_pool_paths_do_not_mix);
+}
+#[test]
+fn mainnet_cpmm_graduation_refuses_every_substitution() {
+    on_mainnet(cpmm_graduation_refuses_every_substitution);
+}
+#[test]
+fn mainnet_lamports_sent_to_the_authority_do_not_block_cpmm_graduation() {
+    on_mainnet(lamports_sent_to_the_authority_do_not_block_cpmm_graduation);
+}
+#[test]
+fn mainnet_cpmm_creator_fees_are_booked_and_claimed() {
+    on_mainnet(cpmm_creator_fees_are_booked_and_claimed);
+}
+#[test]
+fn mainnet_cpmm_fee_claims_refuse_every_substitution() {
+    on_mainnet(cpmm_fee_claims_refuse_every_substitution);
+}
+#[test]
+fn mainnet_a_pool_created_first_at_cpmms_canonical_address_does_not_block_graduation() {
+    on_mainnet(a_pool_created_first_at_cpmms_canonical_address_does_not_block_graduation);
+}
+#[test]
+fn mainnet_sol_sent_to_cpmms_future_quote_vault_does_not_block_graduation() {
+    on_mainnet(sol_sent_to_cpmms_future_quote_vault_does_not_block_graduation);
+}
+#[test]
+fn mainnet_a_cpmm_launch_falls_back_to_pool_v3_after_a_day_sold_out() {
+    on_mainnet(a_cpmm_launch_falls_back_to_pool_v3_after_a_day_sold_out);
+}
+#[test]
+fn mainnet_claim_cpmm_fees_can_sweep_without_collecting() {
+    on_mainnet(claim_cpmm_fees_can_sweep_without_collecting);
 }

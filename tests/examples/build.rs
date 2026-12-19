@@ -7,7 +7,10 @@
 //! against. v2 uses the rattle-svm version in Cargo.lock; v3
 //! (`launchpad-v3.so`, `pool-v3.so`) is built with rattlec v0.4.0
 //! (`compile_v3`) and records the git commit it was built from, so the v3
-//! sources must be committed first.
+//! sources must be committed first. `V3_CLUSTER=mainnet` builds v3 naming
+//! mainnet's Raydium CPMM instead (`launchpad-v3-mainnet.so`,
+//! `pool-v3-mainnet.so`; tests/tests/v3_mainnet.rs checks that only those
+//! constants differ).
 
 fn main() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
@@ -35,8 +38,15 @@ fn main() {
     }
     let sha: String = rattle_launchpad_tests::source_sha256().iter().map(|b| format!("{b:02x}")).collect();
     println!("v3 sources' sha256: {sha}");
-    for (name, root_file) in [("launchpad-v3", "launchpad.rt"), ("pool-v3", "pool.rt")] {
-        let so = rattle_launchpad_tests::compile_v3(root_file, &revision);
+    let mainnet = match std::env::var("V3_CLUSTER").as_deref() {
+        Ok("mainnet") => true,
+        Ok("devnet") | Err(_) => false,
+        Ok(other) => panic!("V3_CLUSTER is devnet or mainnet, not {other}"),
+    };
+    let (cluster, suffix) = if mainnet { (rattle_launchpad_tests::Cluster::Mainnet, "-mainnet") } else { (rattle_launchpad_tests::Cluster::Devnet, "") };
+    for (base, root_file) in [("launchpad-v3", "launchpad.rt"), ("pool-v3", "pool.rt")] {
+        let name = format!("{base}{suffix}");
+        let so = rattle_launchpad_tests::compile_v3_for(root_file, &revision, cluster);
         std::fs::write(format!("{out}/{name}.so"), &so).unwrap();
         println!("{name}: {} bytes, commit {commit} -> target/deploy/{name}.so", so.len());
     }

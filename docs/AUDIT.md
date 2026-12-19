@@ -409,7 +409,7 @@ the fallback gives locked (not burned) liquidity and no CPMM creator
 fee: the platform or creator is the expected payer, and the page says
 so; vesting starts at the actual graduation slot.
 
-## Changes since the CPMM re-check (for review)
+## Changes since the CPMM re-check
 
 * **rattlec v0.4.0** (`eb8d89f`): v3 is built with rattlec v0.4.0
   (`f8f0eee`) instead of rattle-svm `3805811`, with no change to the
@@ -425,16 +425,33 @@ so; vesting starts at the actual graduation slot.
   compiler that commit pins (`tests/Cargo.toml`), so launches recorded
   before the move still verify (checked against devnet at `76564a4`);
   the vendored v0.4.0 WebAssembly build is the tag's, rebuilt byte for
-  byte, and gives the Rust build's bytes. Under independent review.
+  byte, and gives the Rust build's bytes. Reviewed (below).
 * **Test harness** (`24a5dfc`, test-only): the VM's random launches
   expected a pool add the model accepted to succeed even when the
   provider couldn't pay for it (its base drained); the program rightly
   refused it. Such adds are now expected to fail; the seed that showed it
   runs as a regression test.
 * **Token-2022 launch tokens** (`token-2022` branch, not on `main`):
-  SPEC-v3, Token-2022 launch tokens; under independent review.
+  SPEC-v3, Token-2022 launch tokens; reviewed, with the findings fixed
+  on the branch (its own AUDIT.md records them).
 
 Devnet is unchanged: both programs at `76564a4`.
+
+### The rattlec v0.4.0 move review (`eb8d89f`)
+
+An independent review of the move found no blocking problems. It checked
+that the build gives 182,824 and 108,840 bytes, that the bytes on devnet
+reproduce from `76564a4` with `3805811`, that the vendored v0.4.0
+WebAssembly build is the tag's, and that "Verify this program" can't be
+made to show a false ✓. Its findings, all in the page's verify:
+
+| # | Finding | Fix |
+|---|---|---|
+| L1 | Launches recorded at the first v3 commits (`0a7f8f7`, `23f3e47`), which pin the compiler by tag, not rev, no longer verified ("none found"). | The tag resolves through that commit's `tests/Cargo.lock` (`ce7a846` for v0.1.0), compiled with `rattle_svm-0.1.0.wasm`, the file the page carried then, checked to give the Rust `ce7a846` build's bytes for both commits' programs; a compiler the page doesn't carry is said so plainly. (`38e645b`) |
+| L2 | The vendored compilers weren't checked before loading. | Each one's sha256 is recorded and checked with `crypto.subtle` first; a different copy is refused. (`38e645b`) |
+| I3 | GitHub serves a fork's commits under this repository's path, so a launch could record a commit only a fork has. | The page asks GitHub's compare API (anonymously) for `main...<commit>` and verifies only a commit on main; otherwise it says "not on the repository's main branch". (`2136b11`) |
+| I4 | The commit message's sizes were 32 bytes off. | Text only; the sizes above are right. |
+| Nit | Compilers passed as bytes were cached under one key. | Cached by their sha256. (`89ea343`) |
 
 ## Trust model and known limitations
 

@@ -346,8 +346,8 @@ cd app && python3 -m http.server 8080   # the page, with a wallet on devnet
 
 In development, on devnet only; never deployed to mainnet. `main` (v3
 built with rattlec v0.4.0, with Raydium CPMM graduation) is the candidate
-to freeze for a first mainnet version, pending an independent review of
-the compiler move; Token-2022 launch tokens are on the `token-2022`
+to freeze for a first mainnet version (the compiler move's independent
+review found no blocking problems, its findings fixed: AUDIT.md); Token-2022 launch tokens are on the `token-2022`
 branch, outside that scope. Devnet still runs the programs at `76564a4`
 (built with rattle-svm `3805811`), without CPMM graduation, until they are
 upgraded. Not audited:
@@ -355,6 +355,11 @@ upgraded. Not audited:
 contracts in the source have not yet been checked by Rattle's prover. Both
 programs' upgrade authority is a single devnet key; it must become a
 multisig (or the programs immutable) before any mainnet use.
+[`docs/MAINNET-RUNBOOK.md`](docs/MAINNET-RUNBOOK.md) is the plan for that:
+the gaps that must close first, the deploy order, the authority, configs
+(with Raydium CPMM's mainnet accounts as read from the chain), RPC,
+monitoring, what can and can't be stopped, and how to describe it
+honestly.
 
 ### Building and upgrading
 
@@ -367,6 +372,15 @@ cd ../app && KEYPAIR=payer.json node scripts/upgrade.mjs <program-id> ../target/
 place with the upgradeable loader (buffer, extend if needed, upgrade) and
 then checks the deployed bytes against the file. If a run stops halfway,
 `--close-buffers` returns the SOL held by its buffer.
+
+[`app/scripts/devnet_v3_upgrade.mjs`](app/scripts/devnet_v3_upgrade.mjs)
+takes v3 on devnet to a commit of main (by default the freeze candidate,
+`2136b11`) in one run: it builds both programs at that commit in a
+throwaway worktree, prices every step from on-chain rent and fees, refuses
+if the payer can't cover them, the browser runs and a 0.4 SOL floor,
+upgrades the launchpad then the pool, checks the deployed bytes and the
+page's verify, and runs the Raydium CPMM and classic browser runs.
+`DRY_RUN=1` prints every step and its cost and sends nothing.
 
 ### End-to-end test in a browser
 
