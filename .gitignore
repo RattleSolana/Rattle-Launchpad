@@ -4,3 +4,4 @@ node_modules/
 .DS_Store
 tests/fixtures/
 app/local_v3.json
+app/local_v3_t22.json

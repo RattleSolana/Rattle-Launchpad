@@ -214,6 +214,18 @@ try {
 
     step("token page");
     console.log("  " + (await text("d-proof")));
+    {
+      // The launch's token program, and where its name lives: in a Token-2022 mint, or Metaplex's account.
+      const wcurve = new PublicKey((await text("d-key")).split(" ")[1]);
+      const wcfg = v3.decodeConfig((await conn.getAccountInfo(new PublicKey(state.config))).data, new PublicKey(state.config));
+      const wk = v3.launchKeys(wcurve, wcfg.token2022);
+      const mintInfo = await conn.getAccountInfo(wk.mint);
+      const md = v3.decodeLaunchMetadata(wk, (await conn.getAccountInfo(v3.metadataAccount(wk)))?.data);
+      await check(mintInfo.owner.equals(wk.baseProgram) && md?.name === name && md?.symbol === "E2E3",
+        `a ${wcfg.token2022 ? "Token-2022" : "SPL Token"} mint, its metadata ${wcfg.token2022 ? "in the mint" : "in Metaplex's account"}: ${md?.name} / ${md?.symbol}`);
+      await check((await text("d-name")).includes(name), "the token page shows its name from there");
+      await check((await text("terms")).includes(wcfg.token2022 ? "Token-2022" : "SPL Token"), "the wizard's terms said which token program");
+    }
     await check(/tUSDC/.test(await text("d-price")) && /tUSDC/.test(await text("d-mcap")), `price ${await text("d-price")}, market cap ${await text("d-mcap")}`);
     await page.waitForFunction(() => /\d/.test(document.getElementById("d-holders").textContent), { timeout: 60_000 });
     await check(Number((await text("d-holders")).replace(/[^\d]/g, "")) >= 1, `holders: ${await text("d-holders")}`);
@@ -262,10 +274,16 @@ try {
     await page.waitForFunction(() => /✓|✗|Couldn't/.test(document.getElementById("verify-result").textContent), { timeout: 180_000 });
     const verdict = await text("verify-result");
     console.log("  " + verdict);
-    if (!verdict.startsWith("✓")) throw new Error("verification failed");
-    await check(!!(await page.waitForSelector("#d-badge .verified", { timeout: 30_000 }).catch(() => null)), "the verified badge shows");
-    await check(!!(await page.waitForSelector("#d-badge .sha.ok", { timeout: 60_000 }).catch(() => null)),
-      `the launch's recorded source sha256 matches the repository: ${await page.$eval("#d-badge", (e) => e.textContent).catch(() => "")}`);
+    if (process.env.VERIFY_ON_MAIN === "0") {
+      // Programs built from a branch (test/local_v3.sh says so): the page must refuse to call them verified.
+      await check(/not on the repository's main branch: not verified/.test(verdict), "built from a commit not on main: the page says it isn't verified");
+      await check(!(await page.$("#d-badge .verified")), "and shows no verified badge");
+    } else {
+      if (!verdict.startsWith("✓")) throw new Error("verification failed");
+      await check(!!(await page.waitForSelector("#d-badge .verified", { timeout: 30_000 }).catch(() => null)), "the verified badge shows");
+      await check(!!(await page.waitForSelector("#d-badge .sha.ok", { timeout: 60_000 }).catch(() => null)),
+        `the launch's recorded source sha256 matches the repository: ${await page.$eval("#d-badge", (e) => e.textContent).catch(() => "")}`);
+    }
 
     step("pool page");
     await page.waitForSelector("#pool-box:not([hidden])");
@@ -449,10 +467,10 @@ try {
     await page.waitForFunction(() => document.getElementById("detail").open && !document.getElementById("stake-box").hidden);
     await check(/20%/.test(await text("s-terms")), `the token page offers staking: ${(await text("s-terms")).slice(0, 80)}…`);
     const hcurve = new PublicKey((await text("d-key")).split(" ")[1]);
-    const hkeys = v3.launchKeys(hcurve);
+    const hkeys = v3.launchKeys(hcurve, v3.decodeConfig((await conn.getAccountInfo(new PublicKey(hc))).data, new PublicKey(hc)).token2022);
 
     // Stake half the tokens bought.
-    const held = await v3.fetchBalance(conn, keypair.publicKey, hkeys.mint);
+    const held = await v3.fetchBalance(conn, keypair.publicKey, hkeys.mint, hkeys.baseProgram);
     const half = held / 2n;
     await type("s-amount", (Number(half) / 1e6).toFixed(6));
     await page.click("#s-stake");
@@ -543,7 +561,7 @@ try {
     const spent = (solBefore - (await conn.getBalance(keypair.publicKey))) / 1e9;
     await check(spent > 0.15 && spent < 0.2, `graduation cost ${spent.toFixed(4)} SOL (CPMM's fee, rents, the leftover account and the transaction fee)`);
     ccurve = v3.decodeCurve((await conn.getAccountInfo(ccurveKey)).data, ccurveKey);
-    const ck = v3.cpmmKeys(v3.launchKeys(ccurveKey), ccfg.quoteMint, 0n);
+    const ck = v3.cpmmKeys(v3.launchKeys(ccurveKey, ccfg.token2022), ccfg.quoteMint, 0n);
     await check(ccurve.state === 2 && ccurve.pool.equals(ck.pool), `graduated into CPMM pool ${ck.pool.toBase58()}`);
     await check((await v3.fetchBalance(conn, v3.launchKeys(ccurveKey).authority, ck.lpMint)) > 0n, "the LP is locked with the launch's authority");
     await page.waitForSelector("#cpmm-box:not([hidden])");
@@ -558,7 +576,7 @@ try {
     // The rest needs SOL to spare and a day of slots: PRIORITY/FALLBACK=1
     // (test/local_v3.sh sets them; a local validator has both).
     const me = keypair.publicKey;
-    const ck2 = v3.launchKeys(ccurveKey);
+    const ck2 = v3.launchKeys(ccurveKey, ccfg.token2022);
     const rewards = async (key) => {
       const c = v3.decodeCurve((await conn.getAccountInfo(key)).data, key);
       return c.creatorFees + c.platformFees + c.creatorBaseFees + c.platformBaseFees;
@@ -567,6 +585,8 @@ try {
     if (process.env.FALLBACK === "1") {
       step("CPMM creator fee: a swap on the pool, then collected into the launch's rewards from the pool box");
       // The page links to Raydium for swaps on the pool: this one is sent from here.
+      // Each side's token program: Token-2022 for a Token-2022 launch's mint.
+      const prog = (m) => (m.equals(ck2.mint) ? ck2.baseProgram : v3.TOKEN_PROGRAM_ID);
       const swapIn = (mintIn, amount) => {
         const [vin, vout, mintOut] = mintIn.equals(ck.mint0) ? [ck.vault0, ck.vault1, ck.mint1] : [ck.vault1, ck.vault0, ck.mint0];
         const data = Buffer.alloc(24);
@@ -574,8 +594,8 @@ try {
         data.writeBigUInt64LE(amount, 8); // minimum out: 0
         return new TransactionInstruction({ programId: v3.CPMM_PROGRAM_ID, data, keys: [
           meta(me, true, false), meta(ck.authority, false, false), meta(ck.ammConfig, false, false), meta(ck.pool, false, true),
-          meta(v3.ata(me, mintIn), false, true), meta(v3.ata(me, mintOut), false, true), meta(vin, false, true), meta(vout, false, true),
-          meta(v3.TOKEN_PROGRAM_ID, false, false), meta(v3.TOKEN_PROGRAM_ID, false, false), meta(mintIn, false, false), meta(mintOut, false, false),
+          meta(v3.ata(me, mintIn, prog(mintIn)), false, true), meta(v3.ata(me, mintOut, prog(mintOut)), false, true), meta(vin, false, true), meta(vout, false, true),
+          meta(prog(mintIn), false, false), meta(prog(mintOut), false, false), meta(mintIn, false, false), meta(mintOut, false, false),
           meta(ck.observation, false, true),
         ] });
       };
@@ -650,7 +670,8 @@ try {
       const budget = landed.transaction.message.compiledInstructions.filter((i) => keys[i.programIdIndex].equals(ComputeBudgetProgram.programId));
       const price = budget.map((i) => Buffer.from(i.data)).find((d) => d[0] === 3)?.readBigUInt64LE(1);
       const limit = budget.map((i) => Buffer.from(i.data)).find((d) => d[0] === 2)?.readUInt32LE(1);
-      await check(price === 50_000n && limit > 0 && limit < 1_400_000 && landed.meta.computeUnitsConsumed <= limit,
+      // At least the fee just paid on the wallet's account (the page's own earlier transactions are samples too).
+      await check(price >= 50_000n && limit > 0 && limit < 1_400_000 && landed.meta.computeUnitsConsumed <= limit,
         `the trade paid ${price} micro-lamports a unit, with a limit of ${limit} units from a simulation (it used ${landed.meta.computeUnitsConsumed})`);
       await page.waitForSelector("#graduate:not([hidden])");
       await check(await page.$eval("#graduate-fallback", (b) => b.hidden), "sold out just now: no fallback offered yet");

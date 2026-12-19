@@ -47,7 +47,13 @@ export async function checkLayout(browser, url, shots = process.env.SHOTS ?? tmp
       const problems = await page.evaluate(() => {
         const out = [];
         const doc = document.documentElement;
-        if (doc.scrollWidth > window.innerWidth + 1) out.push(`the page scrolls sideways: ${doc.scrollWidth} > ${window.innerWidth}`);
+        if (doc.scrollWidth > window.innerWidth + 1) {
+          // Name the innermost elements past the window's edge: what to fix.
+          const past = (e) => e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().right > window.innerWidth + 1;
+          const culprits = [...document.querySelectorAll("body *")].filter((e) => past(e) && ![...e.children].some(past)).slice(0, 6)
+            .map((e) => `${e.tagName.toLowerCase()}${e.id ? `#${e.id}` : ""}${typeof e.className === "string" && e.className.trim() ? `.${e.className.trim().split(/\s+/).join(".")}` : ""} to ${Math.round(e.getBoundingClientRect().right)}px`);
+          out.push(`the page scrolls sideways: ${doc.scrollWidth} > ${window.innerWidth}; past the edge: ${culprits.join(", ") || "?"}`);
+        }
         for (const card of document.querySelectorAll(".token")) {
           const box = card.getBoundingClientRect();
           const name = card.querySelector("h3")?.textContent ?? "?";
@@ -98,7 +104,13 @@ export async function checkPlatformLayout(browser, base, shots = process.env.SHO
       const problems = await page.evaluate(() => {
         const out = [];
         const doc = document.documentElement;
-        if (doc.scrollWidth > window.innerWidth + 1) out.push(`the page scrolls sideways: ${doc.scrollWidth} > ${window.innerWidth}`);
+        if (doc.scrollWidth > window.innerWidth + 1) {
+          // Name the innermost elements past the window's edge: what to fix.
+          const past = (e) => e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().right > window.innerWidth + 1;
+          const culprits = [...document.querySelectorAll("body *")].filter((e) => past(e) && ![...e.children].some(past)).slice(0, 6)
+            .map((e) => `${e.tagName.toLowerCase()}${e.id ? `#${e.id}` : ""}${typeof e.className === "string" && e.className.trim() ? `.${e.className.trim().split(/\s+/).join(".")}` : ""} to ${Math.round(e.getBoundingClientRect().right)}px`);
+          out.push(`the page scrolls sideways: ${doc.scrollWidth} > ${window.innerWidth}; past the edge: ${culprits.join(", ") || "?"}`);
+        }
         for (const card of document.querySelectorAll("#view-platform .card, #view-platform .tile")) {
           const box = card.getBoundingClientRect();
           const what = card.dataset.config ? `config ${card.dataset.config.slice(0, 4)}` : card.className;
@@ -141,7 +153,13 @@ export async function checkTokenPageLayout(browser, base, shots = process.env.SH
       const problems = await page.evaluate(() => {
         const out = [];
         const doc = document.documentElement;
-        if (doc.scrollWidth > window.innerWidth + 1) out.push(`the page scrolls sideways: ${doc.scrollWidth} > ${window.innerWidth}`);
+        if (doc.scrollWidth > window.innerWidth + 1) {
+          // Name the innermost elements past the window's edge: what to fix.
+          const past = (e) => e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().right > window.innerWidth + 1;
+          const culprits = [...document.querySelectorAll("body *")].filter((e) => past(e) && ![...e.children].some(past)).slice(0, 6)
+            .map((e) => `${e.tagName.toLowerCase()}${e.id ? `#${e.id}` : ""}${typeof e.className === "string" && e.className.trim() ? `.${e.className.trim().split(/\s+/).join(".")}` : ""} to ${Math.round(e.getBoundingClientRect().right)}px`);
+          out.push(`the page scrolls sideways: ${doc.scrollWidth} > ${window.innerWidth}; past the edge: ${culprits.join(", ") || "?"}`);
+        }
         const dialog = document.querySelector("#detail .detail");
         const box = dialog.getBoundingClientRect();
         if (dialog.scrollWidth > dialog.clientWidth + 1) out.push(`the token page overflows: ${dialog.scrollWidth} > ${dialog.clientWidth}`);

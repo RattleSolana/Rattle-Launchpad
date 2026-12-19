@@ -19,12 +19,18 @@
 #   4. stops the validator, restarts it a day of slots later (--warp-slot)
 #      and runs the one-day CPMM fallback through the page;
 #   5. stops the validator and deletes its ledger, the wallet, the state
-#      file and the worktree, however the run ends.
+#      files and the worktree, however the run ends.
+#
+# Steps 3 and 4 run twice: with SPL Token launch tokens, then with
+# Token-2022 ones (T22=1: the setup's config, and every config the browser
+# run makes from it as a template, launch Token-2022 mints). On this
+# branch the programs default to its HEAD, as main's refuse Token-2022
+# configs; Verify then has to say the commit isn't on main.
 #
 # It needs a validator that loads sBPF v3 programs (Agave 4.x: tested with
 # 4.5.0-rc.1), the solana CLI beside it, cargo, node and Chrome:
 #   SOLANA_TEST_VALIDATOR=<path>  the validator (default: on PATH)
-#   COMMIT=<sha>                  the programs' commit (must be on main for Verify)
+#   COMMIT=<sha>                  the programs' commit (default HEAD; Verify passes only for one on main)
 #   PORT=18899                    the RPC port (it also uses the next 40 or so)
 #   CHROME=<path>                 Chrome, as for test/e2e_v3.mjs
 #   KEEP=1                        leave the validator running at the end
@@ -39,10 +45,10 @@ version="$("$validator" --version | awk '{print $2}')"
 case "$version" in
   [0-3].*) echo "solana-test-validator $version can't load sBPF v3 programs: it needs Agave 4.x (tested with 4.5.0-rc.1)" >&2; exit 1 ;;
 esac
-commit="${COMMIT:-$(sed -n 's/^const FREEZE_CANDIDATE = "\([0-9a-f]\{40\}\)";$/\1/p' "$app/scripts/devnet_v3_upgrade.mjs")}"
+commit="$(git -C "$repo" rev-parse "${COMMIT:-HEAD}")"
 port="${PORT:-18899}"
 rpc="http://127.0.0.1:$port"
-state="local_v3.json"
+states="local_v3.json local_v3_t22.json"
 fixtures="$repo/tests/fixtures"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/rattle-local-v3.XXXXXX")"
@@ -50,12 +56,14 @@ pid=""
 cleanup() {
   if [ -n "$pid" ] && [ -z "${KEEP:-}" ]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
   git -C "$repo" worktree remove --force "$work/src" 2>/dev/null || true
-  if [ -z "${KEEP:-}" ]; then rm -rf "$work"; rm -f "$app/$state"; else echo "kept: validator $rpc (pid $pid), ledger $work/ledger, wallet $work/wallet.json"; fi
+  if [ -z "${KEEP:-}" ]; then rm -rf "$work"; for s in $states; do rm -f "$app/$s"; done; else echo "kept: validator $rpc (pid $pid), ledger $work/ledger, wallet $work/wallet.json"; fi
 }
 trap cleanup EXIT
 
 echo "— programs at $commit"
 git -C "$repo" fetch -q origin main 2>/dev/null || true
+# The page's Verify passes only for programs built at a commit on main.
+if git -C "$repo" merge-base --is-ancestor "$commit" origin/main 2>/dev/null; then export VERIFY_ON_MAIN=1; else export VERIFY_ON_MAIN=0; fi
 git -C "$repo" worktree add -q --detach "$work/src" "$commit"
 (cd "$work/src/tests" && cargo run -q --release --locked --example build >/dev/null)
 so_launchpad="$work/src/target/deploy/launchpad-v3.so"
@@ -94,13 +102,17 @@ start --reset \
 "$bin/solana" -u "$rpc" airdrop 500 "$wallet" >/dev/null
 echo "  wallet $wallet: $("$bin/solana" -u "$rpc" balance "$wallet")"
 
-export RPC="$rpc" STATE="$state" KEYPAIR="$work/wallet.json"
+export RPC="$rpc" KEYPAIR="$work/wallet.json"
 cd "$app"
-rm -f "$state"
-echo; echo "— test/devnet_v3.mjs: the quote token, a config, a launch through the pool"
-node test/devnet_v3.mjs
-echo; echo "— test/e2e_v3.mjs: the page, every part"
-HOLDERS=1 CPMM=1 FALLBACK=1 PRIORITY=1 node test/e2e_v3.mjs
+for s in $states; do
+  t22=0; case "$s" in *t22*) t22=1 ;; esac
+  kind="SPL Token"; [ "$t22" = 1 ] && kind="Token-2022"
+  rm -f "$s"
+  echo; echo "— $kind launches — test/devnet_v3.mjs: the quote token, a config, a launch through the pool"
+  STATE="$s" T22="$t22" node test/devnet_v3.mjs
+  echo; echo "— $kind launches — test/e2e_v3.mjs: the page, every part"
+  STATE="$s" HOLDERS=1 CPMM=1 FALLBACK=1 PRIORITY=1 node test/e2e_v3.mjs
+done
 
 echo; echo "— a day later: the CPMM fallback"
 at="$(slot)"
@@ -114,6 +126,9 @@ echo "  snapshot at slot $(snapshot)"
 stop
 start --warp-slot $((at + 216000 + 100))
 echo "  warped from slot $at to $(slot)"
-ONLY=fallback node test/e2e_v3.mjs
+for s in $states; do
+  echo; echo "— the fallback, $s"
+  STATE="$s" ONLY=fallback node test/e2e_v3.mjs
+done
 
-echo; echo "ok: the whole v3 run on a local validator ($version), programs at $commit"
+echo; echo "ok: the whole v3 run, SPL Token and Token-2022 launches, on a local validator ($version), programs at $commit"

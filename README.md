@@ -138,14 +138,17 @@ funds a throwaway wallet from the validator's faucet and runs the setup
 (`devnet_v3.mjs`). Then it runs the browser test with every part on: the
 wizard, the token page, Verify, the pool page, LP tokens, the dashboard,
 the console and referrers, holder rewards and CPMM graduation. It also
-collects and sweeps CPMM's creator fee and pays a priority fee. Last, it
+collects and sweeps CPMM's creator fee and pays a priority fee. On the
+token-2022 branch all of that runs twice, with SPL Token launch tokens and
+then with Token-2022 ones (metadata in the mint), and Verify must say the
+branch's commit isn't on main. Last, it
 restarts the validator a day of slots later and graduates a sold-out CPMM
 launch into this launchpad's pool through the page. When the run ends,
 it deletes the ledger, the wallet and the worktree. It needs a validator
 that loads sBPF v3 programs (Agave 4.x, tested with 4.5.0-rc.1; set
 `SOLANA_TEST_VALIDATOR` if it isn't on your PATH), plus the solana CLI,
 cargo, node and Chrome. `COMMIT=<sha>` picks the programs' commit; the
-default is the freeze candidate. The page itself takes `?rpc=<url>&state=<file>.json`
+default is HEAD. The page itself takes `?rpc=<url>&state=<file>.json`
 for a local cluster. GitHub Actions runs it on every push to main, and by
 hand ([`e2e-local.yml`](.github/workflows/e2e-local.yml)), with Agave's
 release tarball pinned by its sha256 and no secrets.

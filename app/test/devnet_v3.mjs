@@ -9,6 +9,8 @@
 //   KEYPAIR=devnet-payer.json node test/devnet_v3.mjs
 //
 // Writes the token and config it made to devnet_v3.json, for the page.
+// T22=1 makes the config launch Token-2022 tokens (the token-2022 branch's
+// programs; test/local_v3.sh runs it both ways).
 
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -76,8 +78,11 @@ export const DEMO = {
   feeMode: 1n, feeStartBps: 1_000n, feeEndBps: 100n, feePeriod: 150n, feeReductionBps: 0n,
   dynMaxBps: 200n, dynFactor: 5_000n, dynHalfLife: 50n, creatorShareBps: 3_000n, referralShareBps: 2_000n,
   segments: [[500_000_000_000_000n, 1_000_000_000n, 1_000_000_000_000_000n], [800_000_000_000_000n, 4_000_000_000n, 1_200_000_000_000_000n]],
+  token2022: process.env.T22 === "1",
 };
-const id = BigInt(state.configId ?? 1);
+// The state's config, or the wallet's first unused id (another run may have used some).
+let id = state.configId === undefined ? 1n : BigInt(state.configId);
+if (state.configId === undefined) while (await conn.getAccountInfo(v3.configAddress(me, id))) id++;
 const configKey = v3.configAddress(me, id);
 if (!(await conn.getAccountInfo(configKey))) {
   await send("create the USDC config", new Transaction().add(v3.createConfigIx(me, id, usdc, me, me, DEMO)));
@@ -88,13 +93,14 @@ writeFileSync(statePath, JSON.stringify(state, null, 2) + "\n");
 const config = v3.decodeConfig((await conn.getAccountInfo(configKey)).data, configKey);
 const preview = v3.previewConfig(DEMO);
 if (config.threshold !== preview.threshold || config.poolTokens !== preview.poolTokens) throw new Error("the config differs from the preview");
+if (config.token2022 !== DEMO.token2022) throw new Error(`the config's Token-2022 option is ${config.token2022}, not ${DEMO.token2022}`);
 console.log(`  config ${configKey.toBase58()}: raises ${Number(config.threshold) / 1e6} USDC`);
 
 // --------------------------------------------------------- launch + trade
 
 const balances = async (l, referrer) => ({
   quote: await v3.fetchBalance(conn, me, usdc),
-  base: await v3.fetchBalance(conn, me, l.mint),
+  base: await v3.fetchBalance(conn, me, l.mint, l.baseProgram),
   ref: referrer ? v3.tokenAmount((await conn.getAccountInfo(referrer))?.data) : 0n,
 });
 const readCurve = async (l) => v3.decodeCurve((await conn.getAccountInfo(l.curve)).data, l.curve);
@@ -126,13 +132,24 @@ state.lastCurve = l.curve.toBase58();
 writeFileSync(statePath, JSON.stringify(state, null, 2) + "\n");
 let curve = await readCurve(l);
 console.log(`  curve ${l.curve.toBase58()}, mint ${l.mint.toBase58()}, source commit ${v3.sourceCommit(curve)}`);
+if (config.token2022) {
+  // The mint is Token-2022's, its size the spec's, with the launch's metadata in it.
+  const m = await conn.getAccountInfo(l.mint);
+  const md = v3.decodeMintMetadata(m.data);
+  const size = v3.token2022MintSize(meta.name, meta.symbol, meta.uri);
+  if (!m.owner.equals(v3.TOKEN_2022_PROGRAM_ID) || m.data.length !== size || md?.name !== meta.name || md?.symbol !== meta.symbol || md?.uri !== meta.uri
+    || !md.updateAuthority?.equals(me)) {
+    throw new Error(`the Token-2022 mint isn't as specified: owner ${m.owner.toBase58()}, ${m.data.length} bytes (want ${size}), metadata ${JSON.stringify(md)}`);
+  }
+  console.log(`  a Token-2022 mint of ${size} bytes, its metadata in it: ${md.name} / ${md.symbol}, update authority the creator (policy 1)`);
+}
 
 const referrerOwner = Keypair.generate().publicKey;
 const referrer = v3.ata(referrerOwner, usdc);
 await send("create the referrer's USDC account", new Transaction().add(v3.createAtaIx(me, referrerOwner, usdc)));
 await trade("buy exact in: 100 USDC, with a referrer", l, v3.KIND.buyExactIn, 100_000_000n, 0n, referrer);
 await trade("buy exact out: 10,000,000 tokens", l, v3.KIND.buyExactOut, 10_000_000_000_000n, 10_000_000_000n, referrer);
-const held = await v3.fetchBalance(conn, me, l.mint);
+const held = await v3.fetchBalance(conn, me, l.mint, l.baseProgram);
 await trade("sell exact in: a third of the tokens", l, v3.KIND.sellExactIn, held / 3n, 0n, referrer);
 await trade("sell exact out: 5 USDC", l, v3.KIND.sellExactOut, 5_000_000n, held, null);
 
@@ -159,17 +176,18 @@ console.log(`  pool ${pk.pool.toBase58()}: ${pool.quote} quote, ${pool.base} tok
 async function swap(what, side, amount) {
   pool = v3.decodePool((await conn.getAccountInfo(pk.pool)).data, pk.pool);
   const want = v3.quoteSwap(pool, side, amount);
-  const before = await v3.fetchBalance(conn, me, side === 0 ? l.mint : usdc);
-  await send(what, v3.swapTx(l.mint, usdc, me, side, amount, want.out));
-  const got = (await v3.fetchBalance(conn, me, side === 0 ? l.mint : usdc)) - before;
+  const [outMint, outProgram] = side === 0 ? [l.mint, l.baseProgram] : [usdc, v3.TOKEN_PROGRAM_ID];
+  const before = await v3.fetchBalance(conn, me, outMint, outProgram);
+  await send(what, v3.swapTx(l.mint, usdc, me, side, amount, want.out, false, l.baseProgram));
+  const got = (await v3.fetchBalance(conn, me, outMint, outProgram)) - before;
   if (got !== want.out) throw new Error(`${what}: got ${got}, model ${want.out}`);
   console.log(`  got ${got}: matches the model`);
 }
 await swap("pool: buy with 50 USDC", 0, 50_000_000n);
 await swap("pool: sell 1,000,000 tokens", 1, 1_000_000_000_000n);
-await send("pool: add liquidity", v3.addLiquidityTx(l.mint, usdc, me, 20_000_000n, 1n << 60n, 1n));
+await send("pool: add liquidity", v3.addLiquidityTx(l.mint, usdc, me, 20_000_000n, 1n << 60n, 1n, l.baseProgram));
 const mine = v3.decodePosition((await conn.getAccountInfo(v3.positionAddress(pk.pool, me))).data);
-await send("pool: remove half of it", v3.removeLiquidityTx(l.mint, usdc, me, mine.shares / 2n, 0n, 0n));
+await send("pool: remove half of it", v3.removeLiquidityTx(l.mint, usdc, me, mine.shares / 2n, 0n, 0n, l.baseProgram));
 await send("pool: the creator's locked liquidity claims its fees", v3.poolClaimTx(l.mint, usdc, pk.creatorPosition, me));
 await send("pool: the platform's locked liquidity claims its fees", v3.poolClaimTx(l.mint, usdc, pk.platformPosition, me));
 
@@ -181,9 +199,9 @@ for (;;) {
   if (v3.vested(config, curve, now) > 0n) break;
   await new Promise((r) => setTimeout(r, 2_000));
 }
-const vestBefore = await v3.fetchBalance(conn, me, l.mint);
+const vestBefore = await v3.fetchBalance(conn, me, l.mint, l.baseProgram);
 await send("claim vested tokens", v3.vestTx(l, me));
-console.log(`  vested ${(await v3.fetchBalance(conn, me, l.mint)) - vestBefore} tokens so far of ${config.vestAmount}`);
+console.log(`  vested ${(await v3.fetchBalance(conn, me, l.mint, l.baseProgram)) - vestBefore} tokens so far of ${config.vestAmount}`);
 
 const end = await conn.getBalance(me);
 console.log(`\nok: every step matched the model. Spent ${(start - end) / 1e9} SOL; ${end / 1e9} SOL left.`);
