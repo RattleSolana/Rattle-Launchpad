@@ -94,7 +94,7 @@ All little-endian. `[32]` is a public key.
 | 232 | lp_creator_bps | creator's share of the locked liquidity, ≤ 10,000 |
 | 240 | pool_fee_bps | 1..=1,000 |
 | 248 | metadata_policy | 0 immutable, 1 creator may update, 2 partner may update |
-| 256 | fee_mode | bits 0–3: the schedule, 0 fixed, 1 linear decay, 2 exponential decay; bit 4 (16): BASE_FEES, buys pay their fee in the tokens bought (see Fees); any other bit is BAD_PARAMS |
+| 256 | fee_mode | bits 0–3: the schedule, 0 fixed, 1 linear decay, 2 exponential decay; bit 4 (16): BASE_FEES, buys pay their fee in the tokens bought (see Fees); bit 5 (32): REFERRER_ALLOWLIST, only referrers the partner allowed are paid (see Referrer allow-list); any other bit is BAD_PARAMS |
 | 264 | fee_start_bps | ≤ 5,000; the rate at launch |
 | 272 | fee_end_bps | ≤ fee_start_bps; the rate after the schedule |
 | 280 | fee_period | linear: slots to go from start to end; exponential: slots per step; > 0 unless fixed |
@@ -306,6 +306,24 @@ it when `duration = 0`).
 | 9 | claim_vesting() | curve w, config, creator s, creator base w, base vault w, authority, token |
 | 10 | claim_creator_base_fees() | curve w, config, creator s, creator base w, base vault w, authority, token |
 | 11 | claim_platform_base_fees() | curve w, config, fee recipient s, recipient base w, base vault w, authority, token |
+| 12 | allow_referrer(owner[32]) | config, partner w s, entry w, system |
+| 13 | revoke_referrer() | config, partner w s, entry w |
+
+## Referrer allow-list
+
+Without REFERRER_ALLOWLIST any token account of the right mint may be
+named as a referrer, the trader's own included (a discount of at most the
+referral share). With it, a trade that names a referrer must add, as its
+11th account, the config's entry for the referrer account's owner:
+`("referrer", config, owner)`, 80 bytes, magic `"RTREFV3\0"` (0), config
+[32] (8), owner [32] (40), bump (72); otherwise REFERRER_NOT_ALLOWED (33).
+Trades without a referrer are unaffected; an entry without a referrer, or
+on a config without the allow-list, is WRONG_ACCOUNT_COUNT. Only the
+config's partner creates entries (`allow_referrer`, paying their rent;
+BAD_PARAMS on a config without the allow-list) and closes them
+(`revoke_referrer`, the rent back to the partner). The entry names an
+owner, not an account: any of the owner's accounts of the right mint
+qualifies.
 
 ## Invariants (checked by the tests; the accounting ones also on chain)
 

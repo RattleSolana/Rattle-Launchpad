@@ -606,6 +606,7 @@ fn simple_params() -> ConfigParams {
         metadata_policy: 0,
         fee_mode: FeeMode::Linear,
         base_fees: false,
+        referrer_allowlist: false,
         fee_start_bps: 2_000,
         fee_end_bps: 100,
         fee_period: 50,
@@ -1639,12 +1640,12 @@ fn the_fee_mode_takes_only_its_known_bits() {
     let partner = env.partner.insecure_clone();
     let p = simple_params();
     // fee_mode is the 11th number, after the tag, id and two addresses.
-    for (id, raw) in [(40u64, 32u64), (41, 3), (42, 19), (43, 1 << 63), (44, 17)] {
+    for (id, raw) in [(40u64, 64u64), (41, 3), (42, 19), (43, 1 << 63), (44, 17), (45, 49), (46, 80)] {
         let mut ix = env.config_ix(&partner.pubkey(), id, &p, &env.quote_mint.clone());
         ix.data[160..168].copy_from_slice(&raw.to_le_bytes());
         let r = env.send(&[ix], &[&partner]);
-        if raw == 17 {
-            r.unwrap_or_else(|e| panic!("linear with base fees: {e}"));
+        if raw == 17 || raw == 49 {
+            r.unwrap_or_else(|e| panic!("fee mode {raw}: {e}"));
         } else {
             expect_code(r, BAD_PARAMS, &format!("fee mode {raw}"));
         }
@@ -2160,4 +2161,118 @@ console.log(await sourceSha256(files));
     let build: String = rattle_launchpad_tests::source_sha256().iter().map(|b| format!("{b:02x}")).collect();
     assert_eq!(page, build);
     assert_eq!(rattle_launchpad_tests::V3_FILES, ["cpi.rt", "curve.rt", "ids.rt", "launchpad.rt", "pool.rt", "state.rt"]);
+}
+
+// ---------------------------------------------------- referrer allow-list
+
+const REFERRER_NOT_ALLOWED: u32 = 33;
+
+fn referrer_entry(config: &Address, owner: &Address) -> Address {
+    pda(&[b"referrer", config.as_ref(), owner.as_ref()], &launchpad_id())
+}
+
+fn allow_ix(config: &Address, partner: &Address, owner: &Address) -> Instruction {
+    let mut data = 12u64.to_le_bytes().to_vec();
+    data.extend_from_slice(owner.as_ref());
+    ix(launchpad_id(), data, vec![
+        AccountMeta::new_readonly(*config, false),
+        AccountMeta::new(*partner, true),
+        AccountMeta::new(referrer_entry(config, owner), false),
+        AccountMeta::new_readonly(system_program(), false),
+    ])
+}
+
+fn revoke_ix(config: &Address, partner: &Address, owner: &Address) -> Instruction {
+    ix(launchpad_id(), words(13, &[]), vec![
+        AccountMeta::new_readonly(*config, false),
+        AccountMeta::new(*partner, true),
+        AccountMeta::new(referrer_entry(config, owner), false),
+    ])
+}
+
+/// A trade naming `referrer` with the allow-list entry `entry`.
+fn with_entry(mut ix: Instruction, entry: &Address) -> Instruction {
+    ix.accounts.push(AccountMeta::new_readonly(*entry, false));
+    ix
+}
+
+#[test]
+fn only_allowed_referrers_are_paid() {
+    let mut env = Env::new();
+    let partner = env.partner.insecure_clone();
+    let p = ConfigParams { referrer_allowlist: true, ..simple_params() };
+    let config = env.config(&p);
+    let open_config = env.config(&simple_params());
+    let creator = env.user();
+    let l = env.launch(&config, &creator, 0);
+    let t = env.trader(&l, 1 << 50);
+    let q = env.quote_mint;
+    let friend = env.user();
+    let friend_quote = env.token_account(&q, &friend.pubkey(), 0);
+    let stranger = env.user();
+    let stranger_quote = env.token_account(&q, &stranger.pubkey(), 0);
+    let entry = referrer_entry(&config, &friend.pubkey());
+    // Before the partner allows anyone: a named referrer is refused, with or without an entry.
+    let buy = |env: &Env, r: Option<Address>| env.trade_ix(&l, Kind::BuyExactIn, &t, 1_000_000_000, 0, r);
+    expect_code(env.send(&[buy(&env, Some(friend_quote))], &[&t.kp]), REFERRER_NOT_ALLOWED, "a referrer without an entry");
+    expect_code(env.send(&[with_entry(buy(&env, Some(friend_quote)), &entry)], &[&t.kp]), REFERRER_NOT_ALLOWED, "an entry that doesn't exist");
+    // Only the partner allows.
+    expect_code(env.send(&[allow_ix(&config, &stranger.pubkey(), &stranger.pubkey())], &[&stranger]), WRONG_OWNER, "allowing by someone else");
+    let mut fake = allow_ix(&config, &stranger.pubkey(), &friend.pubkey());
+    fake.accounts[2].pubkey = referrer_entry(&config, &stranger.pubkey());
+    assert!(env.send(&[fake], &[&stranger]).is_err());
+    expect_code(env.send(&[allow_ix(&open_config, &partner.pubkey(), &friend.pubkey())], &[&partner]), BAD_PARAMS, "an allow-list on a config without one");
+    // The allow instruction against substitutions, then for real.
+    let alt_config = env.config(&p);
+    let ix = allow_ix(&config, &partner.pubkey(), &friend.pubkey());
+    let alt = allow_ix(&alt_config, &partner.pubkey(), &friend.pubkey());
+    matrix(&mut env, &ix, &alt, &[&partner], &[], "allow_referrer");
+    expect_code(env.send(&[ix], &[&partner]), ALREADY_INITIALIZED, "allowing twice");
+    // Allowed: paid, on buys and sells, from any of the referrer's quote accounts.
+    let before = env.amount(&friend_quote);
+    env.send(&[with_entry(buy(&env, Some(friend_quote)), &entry)], &[&t.kp]).unwrap();
+    assert!(env.amount(&friend_quote) > before, "the allowed referrer is paid");
+    let sell = with_entry(env.trade_ix(&l, Kind::SellExactIn, &t, 1_000_000, 0, Some(friend_quote)), &entry);
+    env.send(&[sell], &[&t.kp]).unwrap();
+    let second = Address::new_unique();
+    env.set_token(&second, &q, &friend.pubkey(), 0);
+    env.send(&[with_entry(buy(&env, Some(second)), &entry)], &[&t.kp]).unwrap();
+    assert!(env.amount(&second) > 0);
+    // Someone else's account with the friend's entry; the entry missing; another config's entry.
+    expect_code(env.send(&[with_entry(buy(&env, Some(stranger_quote)), &entry)], &[&t.kp]), REFERRER_NOT_ALLOWED, "a stranger with the friend's entry");
+    expect_code(env.send(&[buy(&env, Some(friend_quote))], &[&t.kp]), REFERRER_NOT_ALLOWED, "the entry left out");
+    env.send(&[allow_ix(&alt_config, &partner.pubkey(), &stranger.pubkey())], &[&partner]).unwrap();
+    expect_code(env.send(&[with_entry(buy(&env, Some(stranger_quote)), &referrer_entry(&alt_config, &stranger.pubkey()))], &[&t.kp]),
+        REFERRER_NOT_ALLOWED, "another config's entry");
+    // A copy of the entry at another address.
+    let copy = Address::new_unique();
+    let acct = env.svm.get_account(&entry).unwrap();
+    env.svm.set_account(copy, acct).unwrap();
+    expect_code(env.send(&[with_entry(buy(&env, Some(friend_quote)), &copy)], &[&t.kp]), REFERRER_NOT_ALLOWED, "a copy of the entry");
+    // No referrer: trading needs no entry; an entry without a referrer is refused.
+    env.send(&[buy(&env, None)], &[&t.kp]).unwrap();
+    let mut extra = buy(&env, None);
+    extra.accounts.push(AccountMeta::new(friend_quote, false));
+    extra.accounts.push(AccountMeta::new_readonly(entry, false));
+    // (that is a referrer and its entry: fine) — but an entry on a config without the list is not.
+    env.send(&[extra], &[&t.kp]).unwrap();
+    let l2 = env.launch(&open_config, &creator, 0);
+    let t2 = env.trader(&l2, 1 << 50);
+    let r = with_entry(env.trade_ix(&l2, Kind::BuyExactIn, &t2, 1_000_000_000, 0, Some(friend_quote)), &entry);
+    expect_code(env.send(&[r], &[&t2.kp]), 2, "an entry on a config without an allow-list");
+    // Revoking: by the partner only; the rent goes back; the referrer is refused again.
+    expect_code(env.send(&[revoke_ix(&config, &stranger.pubkey(), &friend.pubkey())], &[&stranger]), WRONG_OWNER, "revoking by someone else");
+    let mut cross = revoke_ix(&alt_config, &partner.pubkey(), &friend.pubkey());
+    cross.accounts[2].pubkey = entry;
+    expect_code(env.send(&[cross], &[&partner]), 19, "revoking another config's entry");
+    let rent = env.svm.get_account(&entry).unwrap().lamports;
+    let had = env.svm.get_account(&partner.pubkey()).unwrap().lamports;
+    env.send(&[revoke_ix(&config, &partner.pubkey(), &friend.pubkey())], &[&partner]).unwrap();
+    assert!(env.svm.get_account(&entry).map_or(true, |a| a.lamports == 0), "the entry is closed");
+    assert!(env.svm.get_account(&partner.pubkey()).unwrap().lamports >= had + rent - 10_000, "its rent goes back to the partner");
+    env.svm.expire_blockhash();
+    expect_code(env.send(&[with_entry(buy(&env, Some(friend_quote)), &entry)], &[&t.kp]), REFERRER_NOT_ALLOWED, "a revoked referrer");
+    // And allowed again.
+    env.send(&[allow_ix(&config, &partner.pubkey(), &friend.pubkey())], &[&partner]).unwrap();
+    env.send(&[with_entry(buy(&env, Some(friend_quote)), &entry)], &[&t.kp]).unwrap();
 }

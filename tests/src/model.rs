@@ -48,6 +48,7 @@ pub struct Segment {
 
 /// `fee_mode`'s bit for base fees.
 pub const BASE_FEES: u64 = 16;
+pub const REFERRER_ALLOWLIST: u64 = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeeMode {
@@ -73,6 +74,8 @@ pub struct ConfigParams {
     /// Buys pay their fee in the tokens bought, so fees accrue in both
     /// tokens (sells pay in the quote either way). Bit 4 of `fee_mode`.
     pub base_fees: bool,
+    /// Only allowed referrers (pay no one else).
+    pub referrer_allowlist: bool,
     pub fee_start_bps: u64,
     pub fee_end_bps: u64,
     pub fee_period: u64,
@@ -100,7 +103,7 @@ impl ConfigParams {
             self.lp_creator_bps,
             self.pool_fee_bps,
             self.metadata_policy,
-            self.fee_mode as u64 | if self.base_fees { BASE_FEES } else { 0 },
+            self.fee_mode as u64 | if self.base_fees { BASE_FEES } else { 0 } | if self.referrer_allowlist { REFERRER_ALLOWLIST } else { 0 },
             self.fee_start_bps,
             self.fee_end_bps,
             self.fee_period,

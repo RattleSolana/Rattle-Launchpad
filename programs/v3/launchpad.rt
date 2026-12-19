@@ -19,7 +19,8 @@
 //!   2 buy_exact_in(max_in, min_out)       \
 //!   3 buy_exact_out(amount, max_in)        | [curve w, config, trader s, trader quote w,
 //!   4 sell_exact_in(amount, min_out)       |  trader base w, base vault w, quote vault w,
-//!   5 sell_exact_out(want, max_tokens)    /   authority, token, (referrer quote w)]
+//!   5 sell_exact_out(want, max_tokens)    /   authority, token, (referrer quote w,
+//!                                              (its allow-list entry, with REFERRER_ALLOWLIST))]
 //!   6 claim_creator_fees()   [curve w, config, creator s, creator quote w, quote vault w, authority, token]
 //!   7 claim_platform_fees()  [curve w, config, fee recipient s, recipient quote w, quote vault w, authority, token]
 //!   8 graduate()
@@ -30,6 +31,11 @@
 //!   9 claim_vesting()        [curve w, config, creator s, creator base w, base vault w, authority, token]
 //!  10 claim_creator_base_fees()   [curve w, config, creator s, creator base w, base vault w, authority, token]
 //!  11 claim_platform_base_fees()  [curve w, config, fee recipient s, recipient base w, base vault w, authority, token]
+//!  12 allow_referrer(owner[32])   [config, partner w s, entry w, system]
+//!  13 revoke_referrer()           [config, partner w s, entry w]
+//!     The partner's allow-list, for configs with REFERRER_ALLOWLIST: an
+//!     entry at ("referrer", config, owner) lets token accounts owned by
+//!     `owner` be named as referrers.
 //!
 //! With BASE_FEES in the config's fee mode, buys pay their fee in the
 //! tokens bought, and a buy's referrer account is one of the base mint.
@@ -284,7 +290,7 @@ fn validate_config(c: u64, segs: u64, n: u64) -> u64 {
         return BAD_PARAMS;
     }
     let schedule = cfg.fee_mode & FEE_SCHEDULE;
-    if cfg.fee_start_bps > 5_000 || cfg.fee_end_bps > cfg.fee_start_bps || schedule > 2 || cfg.fee_mode > (FEE_SCHEDULE | BASE_FEES) {
+    if cfg.fee_start_bps > 5_000 || cfg.fee_end_bps > cfg.fee_start_bps || schedule > 2 || cfg.fee_mode > (FEE_SCHEDULE | BASE_FEES | REFERRER_ALLOWLIST) {
         return BAD_PARAMS;
     }
     if schedule == 0 && cfg.fee_end_bps != cfg.fee_start_bps {
@@ -598,7 +604,7 @@ fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
 
 fn trade(input: u64, data: u64, data_len: u64, program_id: u64, kind: u64) -> u64 {
     let count = load_u64(input);
-    if count != 9 && count != 10 {
+    if count != 9 && count != 10 && count != 11 {
         return WRONG_ACCOUNT_COUNT;
     }
     if data_len != 24 {
@@ -614,7 +620,7 @@ fn trade(input: u64, data: u64, data_len: u64, program_id: u64, kind: u64) -> u6
     let authority = account(input, 7);
     let token = account(input, 8);
     let mut referrer: u64 = 0;
-    if count == 10 {
+    if count >= 10 {
         referrer = account(input, 9);
     }
     let e = check_curve_and_config(curve, config, program_id);
@@ -627,6 +633,19 @@ fn trade(input: u64, data: u64, data_len: u64, program_id: u64, kind: u64) -> u6
     let e = check_curve_accounts(curve, authority, base_vault, quote_vault, token, program_id);
     if e != 0 {
         return e;
+    }
+    // With the allow-list, a referrer comes with its entry; without, no entry.
+    let allowlist = Config::at(config + ACC_DATA).fee_mode & REFERRER_ALLOWLIST != 0;
+    if referrer != 0 && allowlist {
+        if count != 11 {
+            return REFERRER_NOT_ALLOWED;
+        }
+        let e = check_referrer_entry(config, account(input, 10), referrer, program_id);
+        if e != 0 {
+            return e;
+        }
+    } else if count == 11 {
+        return WRONG_ACCOUNT_COUNT;
     }
     trade_core(kind, load_u64(data + 8), load_u64(data + 16), curve, config, trader, trader_quote, trader_base, base_vault, quote_vault, authority, token, referrer)
 }
@@ -1199,6 +1218,137 @@ fn graduate(input: u64, data_len: u64, program_id: u64) -> u64 {
 
 // ------------------------------------------------------------ entrypoint
 
+// ------------------------------------------------------- referrer allow-list
+
+const REFERRER_MAGIC: u64 = 0x0033_5646_4552_5452; // "RTREFV3\0"
+const REFERRER_SIZE: u64 = 80;
+const REFERRER_NOT_ALLOWED: u64 = 33;
+
+#[repr(C)]
+struct ReferrerEntry {
+    magic: u64,
+    config: [u8; 32],
+    owner: [u8; 32],
+    bump: u64,
+}
+
+/// Checks that `entry` is the config's allow-list entry for the owner of
+/// the referrer token account `referrer` (whose mint the trade checks).
+fn check_referrer_entry(config: u64, entry: u64, referrer: u64, program_id: u64) -> u64 {
+    if !key_eq(entry + ACC_OWNER, program_id) || load_u64(entry + ACC_DATA_LEN) < REFERRER_SIZE || load_u64(entry + ACC_DATA) != REFERRER_MAGIC {
+        return REFERRER_NOT_ALLOWED;
+    }
+    let e = ReferrerEntry::at(entry + ACC_DATA);
+    if !key_eq(e.config.as_ptr(), config + ACC_KEY) || !key_eq(e.owner.as_ptr(), referrer + ACC_DATA + TA_OWNER) {
+        return REFERRER_NOT_ALLOWED;
+    }
+    cpi_seed(0, "referrer".as_ptr(), 8);
+    cpi_seed(1, config + ACC_KEY, 32);
+    cpi_seed(2, e.owner.as_ptr(), 32);
+    cpi_seed(3, entry + ACC_DATA + 72, 1);
+    if create_program_address(CPI_SEEDS, 4, program_id, CPI_ADDRESS) != 0 || !key_eq(CPI_ADDRESS, entry + ACC_KEY) {
+        return REFERRER_NOT_ALLOWED;
+    }
+    0
+}
+
+/// The config (owned by this program) and its partner, signing.
+fn check_partner(config: u64, partner: u64, program_id: u64) -> u64 {
+    if !key_eq(config + ACC_OWNER, program_id) {
+        return NOT_OWNED;
+    }
+    if load_u64(config + ACC_DATA_LEN) < CONFIG_SIZE || load_u64(config + ACC_DATA) != CONFIG_MAGIC {
+        return WRONG_ACCOUNT_TYPE;
+    }
+    if !signer(partner) {
+        return NOT_SIGNER;
+    }
+    if !writable(partner) {
+        return NOT_WRITABLE;
+    }
+    if !key_eq(Config::at(config + ACC_DATA).partner.as_ptr(), partner + ACC_KEY) {
+        return WRONG_OWNER;
+    }
+    0
+}
+
+fn allow_referrer(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
+    if load_u64(input) != 4 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    if data_len != 40 {
+        return BAD_DATA;
+    }
+    let config = account(input, 0);
+    let partner = account(input, 1);
+    let entry = account(input, 2);
+    let system = account(input, 3);
+    let e = check_partner(config, partner, program_id);
+    if e != 0 {
+        return e;
+    }
+    if Config::at(config + ACC_DATA).fee_mode & REFERRER_ALLOWLIST == 0 {
+        return BAD_PARAMS;
+    }
+    if !writable(entry) {
+        return NOT_WRITABLE;
+    }
+    if !key_eq(system + ACC_KEY, system_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    let owner = data + 8;
+    cpi_seed(0, "referrer".as_ptr(), 8);
+    cpi_seed(1, config + ACC_KEY, 32);
+    cpi_seed(2, owner, 32);
+    cpi_find_address(3, program_id);
+    if !key_eq(CPI_ADDRESS, entry + ACC_KEY) {
+        return WRONG_ADDRESS;
+    }
+    let bump = load_u8(CPI_BUMP) as u64;
+    let e = create_at_address(partner, entry, system, program_id, REFERRER_SIZE, 4);
+    if e != 0 {
+        return e;
+    }
+    let r = ReferrerEntry::at(entry + ACC_DATA);
+    copy32(r.config.as_ptr(), config + ACC_KEY);
+    copy32(r.owner.as_ptr(), owner);
+    r.bump = bump;
+    r.magic = REFERRER_MAGIC;
+    0
+}
+
+/// Closes an entry: its rent goes back to the partner.
+fn revoke_referrer(input: u64, data_len: u64, program_id: u64) -> u64 {
+    if load_u64(input) != 3 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    if data_len != 8 {
+        return BAD_DATA;
+    }
+    let config = account(input, 0);
+    let partner = account(input, 1);
+    let entry = account(input, 2);
+    let e = check_partner(config, partner, program_id);
+    if e != 0 {
+        return e;
+    }
+    if !writable(entry) {
+        return NOT_WRITABLE;
+    }
+    if !key_eq(entry + ACC_OWNER, program_id) || load_u64(entry + ACC_DATA_LEN) < REFERRER_SIZE || load_u64(entry + ACC_DATA) != REFERRER_MAGIC {
+        return WRONG_ACCOUNT_TYPE;
+    }
+    let r = ReferrerEntry::at(entry + ACC_DATA);
+    if !key_eq(r.config.as_ptr(), config + ACC_KEY) {
+        return WRONG_CONFIG;
+    }
+    r.magic = 0;
+    let lamports = load_u64(entry + ACC_LAMPORTS);
+    store_u64(partner + ACC_LAMPORTS, load_u64(partner + ACC_LAMPORTS) + lamports);
+    store_u64(entry + ACC_LAMPORTS, 0);
+    0
+}
+
 #[entrypoint]
 fn entrypoint(input: u64) -> u64 {
     let n = load_u64(input);
@@ -1243,6 +1393,12 @@ fn entrypoint(input: u64) -> u64 {
     }
     if tag == 11 {
         return claim_base_fees(input, data_len, program_id, false);
+    }
+    if tag == 12 {
+        return allow_referrer(input, data, data_len, program_id);
+    }
+    if tag == 13 {
+        return revoke_referrer(input, data_len, program_id);
     }
     UNKNOWN_INSTRUCTION
 }

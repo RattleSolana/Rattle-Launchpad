@@ -155,7 +155,7 @@ function showConfig() {
     `Quote: ${c.quote.symbol} · supply ${tokenText(c, c.totalSupply)} (${c.tokenDecimals} decimals), ${tokenText(c, c.saleAmount)} for sale in ${c.segments.length} segment${c.segments.length > 1 ? "s" : ""}`,
     `Fee: ${c.feeMode === 0n ? pct(c.feeStartBps) : `${pct(c.feeStartBps)} falling ${v3.FEE_MODES[Number(c.feeMode)]}ly to ${pct(c.feeEndBps)} over ${c.feePeriod}${c.feeMode === 2n ? "-slot steps" : " slots"}`}${c.dynMaxBps > 0n ? `, plus up to ${pct(c.dynMaxBps)} when volatile` : ""}`,
     ...(c.baseFees ? ["Buys pay their fee in the tokens bought, sells in the quote: fees accrue in both"] : []),
-    `Of each fee: creator ${pct(c.creatorShareBps)}, ${c.referralShareBps > 0n ? `referrer ${pct(c.referralShareBps)} of the rest` : "no referrals"}, platform the remainder`,
+    `Of each fee: creator ${pct(c.creatorShareBps)}, ${c.referralShareBps > 0n ? `referrer ${pct(c.referralShareBps)} of the rest${c.referrerAllowlist ? " (allowed referrers only)" : ""}` : "no referrals"}, platform the remainder`,
     `Graduates at ${quoteText(c, c.threshold)}; migration fee ${pct(c.migrationFeeBps)}; locked liquidity ${pct(c.lpCreatorBps)} creator / ${pct(10_000n - c.lpCreatorBps)} platform; pool fee ${pct(c.poolFeeBps)}`,
     c.vestAmount > 0n ? `Creator vesting: ${tokenText(c, c.vestAmount)} tokens over ${c.vestDuration} slots after a ${c.vestCliff}-slot cliff, from graduation` : "No creator vesting",
     `Metadata: ${v3.POLICIES[Number(c.metadataPolicy)]}`,
@@ -811,7 +811,13 @@ $("trade").onclick = async () => {
     // The referral share is paid in the fee's token: the referrer needs an account for it.
     const refMint = p.feeInBase ? keys.mint : c.quoteMint;
     if (p.ref && (await conn.getAccountInfo(v3.ata(REF, refMint)))) referrer = v3.ata(REF, refMint);
-    tx = v3.tradeTx(keys, c.quoteMint, me, p.kind, p.a, p.b, referrer);
+    // On an allow-list config, a referrer the partner hasn't allowed would be refused: leave them out.
+    let entry = null;
+    if (referrer && c.referrerAllowlist) {
+      entry = v3.referrerEntry(c.address, REF);
+      if (!(await conn.getAccountInfo(entry))) referrer = entry = null;
+    }
+    tx = v3.tradeTx(keys, c.quoteMint, me, p.kind, p.a, p.b, referrer, entry);
   }
   if (await send(tx, `${side === "buy" ? "Buy" : "Sell"} ${o.name}`)) await reshow(o);
 };

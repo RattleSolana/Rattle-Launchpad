@@ -54,6 +54,7 @@ pub fn random_config(rng: &mut Rng) -> Config {
             metadata_policy: rng.range(0, 2),
             fee_mode,
             base_fees: rng.below(2) == 0,
+            referrer_allowlist: false,
             fee_start_bps,
             fee_end_bps,
             fee_period: rng.range(1, 2_000),

@@ -310,6 +310,16 @@ should start.
 * Tests: `lp_tokens_keep_the_books` (model), `lp_tokens_match_the_model`,
   `lp_rules_hold`, `lp_instructions_refuse_every_substitution` (VM).
 
+**Referrer allow-list** (config option, `fee_mode` bit 5; launchpad
+instructions 12, 13): answers self-referral (S-3) for partners who want
+it. A trade naming a referrer on such a config must carry the partner's
+entry for the referrer's owner, checked from its seeds, owner program,
+magic, config and owner; the partner alone creates and closes entries.
+Surface to check: the 11-account trade form, closing an entry by moving
+its lamports, and an entry reused after revoke and re-allow. Tests:
+`only_allowed_referrers_are_paid` (with the allow instruction's
+substitution matrix), `the_fee_mode_takes_only_its_known_bits`.
+
 **Source sha256** (launchpad: one more 32-byte copy at launch):
 
 * Each launch records the sha256 of the v3 sources (curve offset 296),
@@ -328,10 +338,11 @@ should start.
 * **The quote mint's issuer.** A quote token with a freeze authority (USDC
   has one) can be frozen by its issuer, curve vaults included, which would
   stop that launch. SOL launches use wrapped SOL, which has none.
-* **Self-referral.** The referrer is any quote account the trader names, so
-  a trader can refer themself and keep the referral share: a discount of at
-  most `referral_share` of the non-creator fee, by the partner's choice. A
-  platform that doesn't want referrals sets `referral_share_bps = 0`.
+* **Self-referral.** Without the allow-list the referrer is any account the
+  trader names, so a trader can refer themself and keep the referral share:
+  a discount of at most `referral_share` of the non-creator fee, by the
+  partner's choice. A platform that doesn't want that sets
+  `referral_share_bps = 0`, or turns on the referrer allow-list.
 * **Donations and dust stay put.** Tokens or SOL sent straight to a curve's
   or a pool's vaults sit outside the books for good: no instruction pays
   them out.

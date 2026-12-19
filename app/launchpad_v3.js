@@ -30,6 +30,8 @@ const BPS = 10_000n;
 
 /** fee_mode's bit: buys pay their fee in the tokens bought. */
 export const BASE_FEES = 16n;
+/** fee_mode bit 5: only referrers on the partner's allow-list are paid. */
+export const REFERRER_ALLOWLIST = 32n;
 export const KIND = { buyExactIn: 2, buyExactOut: 3, sellExactIn: 4, sellExactOut: 5 };
 export const FEE_MODES = ["fixed", "linear", "exponential"];
 export const POLICIES = ["immutable", "creator can update", "platform can update"];
@@ -136,6 +138,7 @@ export function decodeConfig(data, address) {
   PARAM_NAMES.forEach((n, i) => (c[n] = u64(data, PARAM_OFFSETS[i])));
   // fee_mode: the schedule in the low four bits, BASE_FEES above them.
   c.baseFees = (c.feeMode & BASE_FEES) !== 0n;
+  c.referrerAllowlist = (c.feeMode & REFERRER_ALLOWLIST) !== 0n;
   c.feeMode &= 15n;
   const n = Number(u64(data, 336));
   for (let i = 0; i < n; i++) {
@@ -420,7 +423,7 @@ export function previewConfig(p) {
 
 /** create_config: `p` has the 20 numbers by name, `segments` as [end, vq, vt]. */
 export function createConfigIx(partner, id, quoteMint, feeRecipient, leftoverReceiver, p) {
-  const nums = PARAM_NAMES.map((n) => (n === "feeMode" && p.baseFees ? p.feeMode | BASE_FEES : p[n]));
+  const nums = PARAM_NAMES.map((n) => (n === "feeMode" ? p.feeMode | (p.baseFees ? BASE_FEES : 0n) | (p.referrerAllowlist ? REFERRER_ALLOWLIST : 0n) : p[n]));
   const segs = p.segments.flatMap(([e, vq, vt]) => [e, vq, vt]);
   return ix(PROGRAM_ID, [w(configAddress(partner, id)), ws(partner), r(quoteMint), r(SystemProgram.programId)],
     bytes(0, id, feeRecipient, leftoverReceiver, ...nums, p.segments.length, ...segs));
@@ -464,10 +467,23 @@ export async function launchTx(conn, creator, config, meta, firstBuy) {
   return { tx, curve, keys: k };
 }
 
-export function tradeIx(l, trader, kind, a, b, traderQuote, traderBase, referrer) {
+/** A config's allow-list entry for referrer accounts owned by `owner`. */
+export const referrerEntry = (config, owner) => pda([enc("referrer"), config.toBytes(), owner.toBytes()], PROGRAM_ID);
+
+/** The partner allows token accounts owned by `owner` as referrers (configs with REFERRER_ALLOWLIST). */
+export const allowReferrerTx = (config, partner, owner) => new Transaction().add(new TransactionInstruction({ programId: PROGRAM_ID,
+  keys: [r(config), ws(partner), w(referrerEntry(config, owner)), r(SystemProgram.programId)],
+  data: Buffer.concat([Buffer.from(bytes(12)), owner.toBuffer()]) }));
+
+/** The partner removes an allowed referrer; the entry's rent comes back. */
+export const revokeReferrerTx = (config, partner, owner) => new Transaction().add(ix(PROGRAM_ID,
+  [r(config), ws(partner), w(referrerEntry(config, owner))], bytes(13)));
+
+export function tradeIx(l, trader, kind, a, b, traderQuote, traderBase, referrer, entry) {
   const keys = [w(l.curve), r(l.config), rs(trader), w(traderQuote), w(traderBase), w(l.baseVault), w(l.quoteVault),
     r(l.authority), r(TOKEN_PROGRAM_ID)];
   if (referrer) keys.push(w(referrer));
+  if (referrer && entry) keys.push(r(entry));
   return ix(PROGRAM_ID, keys, bytes(kind, a, b));
 }
 
@@ -475,12 +491,12 @@ export function tradeIx(l, trader, kind, a, b, traderQuote, traderBase, referrer
  * A trade from the wallet's associated token accounts, creating them when
  * missing and wrapping SOL first (unwrapping after) when the quote is SOL.
  */
-export function tradeTx(l, quoteMint, trader, kind, a, b, referrer) {
+export function tradeTx(l, quoteMint, trader, kind, a, b, referrer, entry) {
   const tx = new Transaction();
   const buy = kind === KIND.buyExactIn || kind === KIND.buyExactOut;
   tx.add(createAtaIx(trader, trader, quoteMint), createAtaIx(trader, trader, l.mint));
   if (buy) addAll(tx, wrapIfNative(trader, quoteMint, kind === KIND.buyExactIn ? a : b));
-  tx.add(tradeIx(l, trader, kind, a, b, ata(trader, quoteMint), ata(trader, l.mint), referrer));
+  tx.add(tradeIx(l, trader, kind, a, b, ata(trader, quoteMint), ata(trader, l.mint), referrer, entry));
   if (quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(ata(trader, quoteMint), trader));
   return tx;
 }

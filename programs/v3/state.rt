@@ -94,6 +94,9 @@ pub const CURVE_SIZE: u64 = 384;
 /// bought, so fees accrue in both tokens (sells always pay in the quote).
 pub const FEE_SCHEDULE: u64 = 15;
 pub const BASE_FEES: u64 = 16;
+/// Set: only referrers the partner allowed (an entry at ("referrer",
+/// config, owner)) are paid; a trade naming anyone else is refused.
+pub const REFERRER_ALLOWLIST: u64 = 32;
 
 pub const TRADING: u64 = 0;
 pub const SOLD: u64 = 1;
