@@ -59,6 +59,12 @@ fn token_program() -> Address {
     Address::from_str("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA").unwrap()
 }
 
+/// Wrapped SOL's mint: SPL Token treats its accounts as native (their
+/// balance is their lamports above the rent reserve).
+fn native_mint() -> Address {
+    Address::from_str("So11111111111111111111111111111111111111112").unwrap()
+}
+
 fn token_2022() -> Address {
     Address::from_str("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb").unwrap()
 }
@@ -245,6 +251,15 @@ struct Env {
 
 impl Env {
     fn new() -> Env {
+        Env::with_quote(Address::new_unique(), 6)
+    }
+
+    /// Quoted in wrapped SOL.
+    fn native() -> Env {
+        Env::with_quote(native_mint(), 9)
+    }
+
+    fn with_quote(quote_mint: Address, decimals: u8) -> Env {
         let mut svm = LiteSVM::new().with_mainnet_features();
         let (launchpad, pool) = programs();
         svm.add_program(launchpad_id(), launchpad).unwrap();
@@ -258,9 +273,8 @@ impl Env {
         for k in [&partner, &recipient, &leftover] {
             svm.airdrop(&k.pubkey(), 100 * SOL).unwrap();
         }
-        let mut env = Env { svm, partner, recipient, leftover, quote_mint: Address::new_unique(), next_id: 0 };
-        let q = env.quote_mint;
-        env.set_mint(&q, 6, token_program());
+        let mut env = Env { svm, partner, recipient, leftover, quote_mint, next_id: 0 };
+        env.set_mint(&quote_mint, decimals, token_program());
         env
     }
 
@@ -286,8 +300,28 @@ impl Env {
         d[32..64].copy_from_slice(owner.as_ref());
         d[64..72].copy_from_slice(&amount.to_le_bytes());
         d[108] = 1;
-        let lamports = self.svm.minimum_balance_for_rent_exemption(165);
+        let mut lamports = self.svm.minimum_balance_for_rent_exemption(165);
+        if *mint == native_mint() {
+            // A native account: is_native = Some(rent reserve), and the
+            // balance is held as lamports on top of the reserve.
+            d[109..113].copy_from_slice(&1u32.to_le_bytes());
+            d[113..121].copy_from_slice(&lamports.to_le_bytes());
+            lamports += amount;
+        }
         self.svm.set_account(*key, Account { lamports, data: d, owner: token_program(), executable: false, rent_epoch: 0 }).unwrap();
+    }
+
+    /// The balance a new quote vault starts with. The programs fund new
+    /// accounts at a fixed rent of 6,960 lamports a byte (the compiler can't
+    /// read the rent sysvar yet), above the runtime's minimum; a wrapped-SOL
+    /// account's balance is its lamports above that minimum, so the excess
+    /// shows up as a balance, outside the books. Zero for any other quote.
+    fn vault_start(&self) -> u64 {
+        if self.quote_mint == native_mint() {
+            (165 + 128) * 6_960 - self.svm.minimum_balance_for_rent_exemption(165)
+        } else {
+            0
+        }
     }
 
     fn amount(&self, key: &Address) -> u64 {
@@ -755,9 +789,20 @@ fn launch_is_guarded() {
 /// and the pool, all checked step by step.
 #[test]
 fn random_launches_match_the_model() {
-    let mut rng = Rng(0x7633_0002);
+    random_launches(false, 0x7633_0002);
+}
+
+/// The same, quoted in wrapped SOL: SPL Token's native accounts move
+/// lamports with every transfer.
+#[test]
+fn random_wrapped_sol_launches_match_the_model() {
+    random_launches(true, 0x7633_5017);
+}
+
+fn random_launches(native: bool, seed: u64) {
+    let mut rng = Rng(seed);
     for case in 0..cases() {
-        let mut env = Env::new();
+        let mut env = if native { Env::native() } else { Env::new() };
         let c = loop {
             let c = random_config(&mut rng);
             // Keep amounts a trader can hold.
@@ -834,7 +879,7 @@ fn random_launches_match_the_model() {
                 }
             }
             assert_eq!(env.curve(&l), m, "case {case} step {step}");
-            assert_eq!(env.amount(&l.quote_vault), m.reserve + m.creator_fees + m.platform_fees);
+            assert_eq!(env.amount(&l.quote_vault), env.vault_start() + m.reserve + m.creator_fees + m.platform_fees);
             assert_eq!(env.amount(&l.base_vault), c.p.total_supply - m.sold);
         }
         assert_eq!(env.amount(&referrer), referral_paid);
@@ -887,11 +932,11 @@ fn random_launches_match_the_model() {
         expect_code(env.send(&[env.graduate_ix(&l, &payer.pubkey(), &leftover_account)], &[&payer]), ALREADY_GRADUATED, "graduating twice");
         assert_eq!(env.amount(&leftover_account), g.leftover);
         assert_eq!(env.amount(&l.base_vault), c.p.vest_amount);
-        assert_eq!(env.amount(&l.quote_vault), m.creator_fees + m.platform_fees);
+        assert_eq!(env.amount(&l.quote_vault), env.vault_start() + m.creator_fees + m.platform_fees);
         let keys = l.pool();
         let (mut pool, creator_shares, platform_shares) = model::Pool::open(g.pool_quote, g.pool_tokens, c.p.pool_fee_bps, c.p.lp_creator_bps);
         assert_eq!(read_pool(&env.data(&keys.pool)), pool);
-        assert_eq!(env.amount(&keys.quote_vault), g.pool_quote);
+        assert_eq!(env.amount(&keys.quote_vault), env.vault_start() + g.pool_quote);
         assert_eq!(env.amount(&keys.base_vault), g.pool_tokens);
         let mut creator_pos = read_position(&env.data(&keys.creator_position));
         let mut platform_pos = read_position(&env.data(&keys.platform_position));
@@ -1022,7 +1067,7 @@ fn random_launches_match_the_model() {
             }
             pool_ops += 1;
             assert_eq!(read_pool(&env.data(&keys.pool)), pool, "case {case}");
-            assert_eq!(env.amount(&keys.quote_vault), pool.quote + pool.fees_owed);
+            assert_eq!(env.amount(&keys.quote_vault), env.vault_start() + pool.quote + pool.fees_owed);
             assert_eq!(env.amount(&keys.base_vault), pool.base);
         }
         eprintln!("case {case}: {} segments, {accepted} trades, {refused} refused, {pool_ops} pool steps, {} quote in pool fees owed", c.seg.len(), pool.fees_owed);
@@ -1216,6 +1261,37 @@ fn the_leftover_goes_only_to_the_receiver() {
     let mine = env.token_account(&l.mint, &payer.pubkey(), 0);
     let ix = env.graduate_ix(&l, &payer.pubkey(), &mine);
     expect_code(env.send(&[ix], &[&payer]), WRONG_OWNER, "the leftover to someone else");
+}
+
+/// Wrapped SOL: SOL sent to the pool's quote-vault address before
+/// graduation becomes part of the vault's balance when it's initialized (a
+/// native account's balance is its lamports above the rent reserve). That
+/// donation must not stop the pool from opening, and the pool's books count
+/// only what the curve moved in.
+#[test]
+fn wrapped_sol_donated_to_the_pool_vault_does_not_block_graduation() {
+    let mut env = Env::native();
+    let config = env.config(&simple_params());
+    let creator = env.user();
+    let l = env.launch(&config, &creator, 0);
+    let t = env.trader(&l, 1 << 62);
+    sell_out(&mut env, &l, &t);
+    let c = Config::new(simple_params()).unwrap();
+    let g = env.curve(&l).graduate(&c, env.slot()).unwrap();
+    let p = l.pool();
+    let payer = env.user();
+    let donation = 5 * SOL;
+    env.send(&[transfer(&payer.pubkey(), &p.quote_vault, donation)], &[&payer]).unwrap();
+    let left = env.token_account(&l.mint, &env.leftover.pubkey(), 0);
+    let ix = env.graduate_ix(&l, &payer.pubkey(), &left);
+    env.send(&[ix], &[&payer]).unwrap();
+    let pool = read_pool(&env.data(&p.pool));
+    assert_eq!(pool.quote, g.pool_quote, "the pool's books hold what the curve moved in");
+    let rent = env.svm.minimum_balance_for_rent_exemption(165);
+    assert_eq!(env.amount(&p.quote_vault), g.pool_quote + donation - rent, "the donation sits in the vault, outside the books");
+    // And the pool trades normally.
+    let ix = env.swap_ix(&l, &t, 0, SOL, 1);
+    env.send(&[ix], &[&t.kp]).unwrap();
 }
 
 #[test]

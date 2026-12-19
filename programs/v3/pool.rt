@@ -389,6 +389,13 @@ fn open(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     if e != 0 {
         return e;
     }
+    // What the vaults hold before the liquidity arrives. With wrapped SOL as
+    // the quote, a new vault's balance is its lamports above the rent
+    // reserve: SOL sent to its address beforehand, or rent paid above the
+    // runtime's minimum, shows up as a balance. That sits outside the
+    // pool's books; only what the curve moves in is counted.
+    let quote_before = token_amount(quote_vault);
+    let base_before = token_amount(base_vault);
     // The locked positions: ("locked-creator", pool) and ("locked-platform", pool).
     cpi_seed(0, "locked-creator".as_ptr(), 14);
     cpi_seed(1, pool + ACC_KEY, 32);
@@ -431,7 +438,7 @@ fn open(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     p.shares = l;
     p.fee_bps = cfg.pool_fee_bps;
     p.magic = POOL_MAGIC;
-    if token_amount(quote_vault) != quote || token_amount(base_vault) != base {
+    if token_amount(quote_vault) != quote_before + quote || token_amount(base_vault) != base_before + base {
         return ACCOUNTING;
     }
     log("pool opened");
