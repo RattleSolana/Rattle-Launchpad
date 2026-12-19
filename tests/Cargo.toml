@@ -1,0 +1,18 @@
+[package]
+name = "rattle-launchpad-tests"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Runs the launchpad program in Solana's VM against a reference model"
+
+[dependencies]
+rattle-svm = { git = "https://github.com/RattleSolana/Rattle-Svm" }
+litesvm = "0.18.4"
+solana-account = "4"
+solana-address = "2"
+solana-clock = "3"
+solana-instruction = "3"
+solana-keypair = "3"
+solana-message = "4"
+solana-signer = "3"
+solana-transaction = "4"
