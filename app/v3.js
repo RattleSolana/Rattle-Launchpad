@@ -17,8 +17,9 @@ const REF = (() => { try { return params.get("ref") ? new PublicKey(params.get("
 async function retryingFetch(url, init) {
   for (let i = 0; ; i++) {
     const res = await fetch(url, init);
-    if (res.status !== 429 || i >= 6) return res;
-    await new Promise((r) => setTimeout(r, 500 * 2 ** i));
+    // The public RPC limits bursts per connection: back off (with jitter) for up to about two minutes.
+    if (res.status !== 429 || i >= 8) return res;
+    await new Promise((r) => setTimeout(r, Math.min(500 * 2 ** i, 20_000) * (0.75 + Math.random() / 2)));
   }
 }
 const conn = new Connection(RPC, { commitment: "confirmed", fetch: retryingFetch, disableRetryOnRateLimit: true });
@@ -634,7 +635,17 @@ $("share").onclick = async () => {
   }
 };
 
+/** Re-reads balances and the pool box; if the RPC stays rate-limited, says so rather than failing. */
 async function refreshWallet() {
+  try {
+    await refreshWalletNow();
+  } catch (e) {
+    if (!/429|rate limit|Too many requests/i.test(String(e?.message ?? e))) throw e;
+    toast("The RPC is busy (rate-limited): the numbers here may be a moment old. Reopen the launch to refresh.", null, true);
+  }
+}
+
+async function refreshWalletNow() {
   // The dialog can close (or show another launch) while this loads: write
   // only to the launch it started for, and stop if it's no longer shown.
   const o = open;
@@ -895,8 +906,16 @@ $("claim-vest").onclick = async () => {
 $("claim-lp").onclick = async () => {
   const o = open;
   if (!o) return;
-  for (const pos of o.lpClaims ?? []) {
-    await send(v3.poolClaimTx(o.keys.mint, o.config.quoteMint, pos, wallet.publicKey), "Claim liquidity fees");
+  // Read what is claimable now, rather than trusting a render a refresh may be replacing.
+  const me = wallet.publicKey;
+  const pk = v3.poolKeys(o.keys.mint);
+  const keys = [pk.pool, pk.creatorPosition, pk.platformPosition, v3.positionAddress(pk.pool, me)];
+  const [pi, ...ps] = await conn.getMultipleAccountsInfo(keys);
+  const p = v3.decodePool(pi?.data, pk.pool);
+  const claims = p ? ps.map((a, i) => v3.decodePosition(a?.data, keys[i + 1])).filter((x) => x && x.owner.equals(me) && v3.claimable(p, x) > 0n) : [];
+  if (!claims.length) return toast("No liquidity fees to claim yet.");
+  for (const pos of claims) {
+    await send(v3.poolClaimTx(o.keys.mint, o.config.quoteMint, pos.address, me), "Claim liquidity fees");
   }
   await reshow(o);
 };
