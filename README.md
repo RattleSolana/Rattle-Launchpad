@@ -57,6 +57,32 @@ below stays deployed and unchanged.
   pool, with its price, liquidity and every locked position's share and
   claimable fees; and a creator dashboard of your launches, with rewards,
   locked liquidity fees and the vesting timeline, each claimable in a click.
+* **Platform console.** The page's Platform tab, for a platform's wallet:
+  its configs and their terms; each config's launches with what they
+  raised, their trade volume (counted from the trades on request) and the
+  platform fees owed, claimable from there; the referrer allow-list, listed,
+  added to and revoked; and a form for a new config that checks every rule
+  the program checks and draws the price curve and fee schedule as it is
+  filled in. `?partner=<wallet>` shows any platform's console, read only.
+* **Holder rewards (in development: awaiting an independent review, not on
+  devnet).** A config can give holders a share of every curve trading fee,
+  up to 50%. Holders opt in by staking the launched token. The curve keeps
+  one running total, the rewards earned per staked token, so no
+  instruction ever loops over holders, and each staker claims their share
+  in the quote at any time.
+  * No share is taken while less than about one token is staked, so no pot
+    waits for whoever stakes first.
+  * A stake is locked for 150 slots (about a minute), so nobody can stake
+    just around one large trade.
+  * Rewards come from curve trades until graduation; after it, pool fees
+    go to liquidity as before.
+  * The token page shows what is staked, your stake and rewards, the lock
+    counting down, and an estimate of the yearly return from recent trades,
+    labelled as an estimate: past volume, not a promise.
+  * Specified in [`docs/SPEC-v3.md`](docs/SPEC-v3.md) (Holder rewards), and
+    tested against the model step for step and against substituted
+    accounts in the VM ([`docs/AUDIT.md`](docs/AUDIT.md) lists what the
+    review should check).
 
 On devnet:
 
@@ -88,12 +114,18 @@ cd app && KEYPAIR=devnet.json npm run devnet:v3           # the end-to-end run o
 cd app && KEYPAIR=devnet.json npm run devnet:v3:sol       # the same, quoted in native SOL
 cd app && KEYPAIR=devnet.json npm run devnet:v3:base      # fees in both tokens
 cd app && KEYPAIR=devnet.json npm run e2e:v3              # each flow of the page, in Chrome
+cd app && ONLY=platform KEYPAIR=devnet.json npm run e2e:v3  # just the platform console
+cd app && node test/layout_v3.mjs                           # layout: cards, console, token page; sends nothing
 ```
+
+The holder-rewards steps of the browser test (`HOLDERS=1`, or
+`ONLY=holders`) are written but wait for the programs to be deployed with
+holder rewards, after the review.
 
 v3 is **not audited**: [`docs/AUDIT.md`](docs/AUDIT.md) has its invariants,
 the attack matrix every instruction is tested against, the findings fixed
-so far (from the author's own review, not an independent one) and its
-limits. Devnet only, and its contracts are not machine-checked yet.
+so far (from the author's own review and from independent reviews; there
+has been no third-party audit) and its limits. Devnet only, and its contracts are not machine-checked yet.
 
 ## Design
 

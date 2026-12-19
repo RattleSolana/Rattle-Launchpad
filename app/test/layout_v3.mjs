@@ -9,7 +9,10 @@
 //
 //   node test/layout_v3.mjs        (SHOTS=<dir> for the screenshots)
 //
-// test/e2e_v3.mjs runs the same check (checkLayout) before it starts.
+// The token page too, with the holder-rewards box filled with worst-case
+// numbers (?layout-test shows it even where the config has no share).
+//
+// test/e2e_v3.mjs runs the same checks before it starts.
 
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -109,6 +112,46 @@ export async function checkPlatformLayout(browser, base, shots = process.env.SHO
   return paths;
 }
 
+/**
+ * The token page (the test launch, ?layout-test) at each width, with the
+ * holder-rewards box filled with worst-case numbers: nothing in the page
+ * runs past it or the window.
+ */
+export async function checkTokenPageLayout(browser, base, shots = process.env.SHOTS ?? tmpdir()) {
+  const state = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "devnet_v3.json"), "utf8"));
+  const paths = [];
+  for (const [width, height, name] of WIDTHS) {
+    const page = await browser.newPage();
+    try {
+      await page.setViewport({ width, height });
+      await page.goto(`${base}/v3.html?layout-test&curve=${state.lastCurve}`, { waitUntil: "networkidle2", timeout: 120_000 });
+      await page.waitForFunction(() => document.getElementById("detail").open && !document.getElementById("stake-box").hidden
+        && /tokens/.test(document.getElementById("s-mine").textContent), { timeout: 120_000 });
+      const problems = await page.evaluate(() => {
+        const out = [];
+        const doc = document.documentElement;
+        if (doc.scrollWidth > window.innerWidth + 1) out.push(`the page scrolls sideways: ${doc.scrollWidth} > ${window.innerWidth}`);
+        const dialog = document.querySelector("#detail .detail");
+        const box = dialog.getBoundingClientRect();
+        if (dialog.scrollWidth > dialog.clientWidth + 1) out.push(`the token page overflows: ${dialog.scrollWidth} > ${dialog.clientWidth}`);
+        for (const el of document.querySelectorAll("#stake-box, #stake-box *")) {
+          const r = el.getBoundingClientRect();
+          if (r.width && (r.right > box.right + 0.5 || r.left < box.left - 0.5)) out.push(`<${el.tagName.toLowerCase()} id="${el.id}"> "${(el.textContent ?? "").slice(0, 30)}" sticks out`);
+        }
+        return out;
+      });
+      const path = join(shots, `v3-token-${name}.png`);
+      await page.screenshot({ path, fullPage: true });
+      paths.push(path);
+      if (problems.length) throw new Error(`token page, ${name} (${width}px):\n  ${problems.slice(0, 12).join("\n  ")}`);
+      console.log(`✓ token page ${name} (${width}px): the holder-rewards box fits; ${path}`);
+    } finally {
+      await page.close();
+    }
+  }
+  return paths;
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const appDir = join(dirname(fileURLToPath(import.meta.url)), "..");
   const port = 8000 + Math.floor(Math.random() * 1000);
@@ -120,7 +163,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   try {
     await checkLayout(browser, `http://localhost:${port}/v3.html?layout-test`);
     await checkPlatformLayout(browser, `http://localhost:${port}`);
-    console.log("ok: no overflow, desktop and mobile, cards and platform console");
+    await checkTokenPageLayout(browser, `http://localhost:${port}`);
+    console.log("ok: no overflow, desktop and mobile: cards, platform console, token page");
   } catch (e) {
     console.error("FAILED:", e.message);
     failed = true;

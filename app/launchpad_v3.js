@@ -19,6 +19,13 @@ export const SOURCE_REPO = "https://github.com/RattleSolana/Rattle-Launchpad";
 export const CONFIG_SIZE = 856;
 export const CURVE_SIZE = 384;
 export const REFERRER_ENTRY_SIZE = 80;
+/** Holder rewards (SPEC-v3): fee_mode bits 16–31, the minimum stake for a share, the unstake lock. */
+export const HOLDER_SHARE_SHIFT = 16n;
+export const MAX_HOLDER_SHARE_BPS = 5_000n;
+export const MIN_STAKED = 1n << 20n;
+export const HOLDER_LOCK_SLOTS = 150n;
+export const HOLDER_SIZE = 120;
+const HOLDER_MAGIC = 0x0033_5644_4c48_5452n;
 const REFERRER_MAGIC = 0x0033_5646_4552_5452n;
 export const POOL_SIZE = 256;
 export const POSITION_SIZE = 128;
@@ -141,6 +148,8 @@ export function decodeConfig(data, address) {
   // fee_mode: the schedule in the low four bits, BASE_FEES above them.
   c.baseFees = (c.feeMode & BASE_FEES) !== 0n;
   c.referrerAllowlist = (c.feeMode & REFERRER_ALLOWLIST) !== 0n;
+  // Bits 16–31: the share of each fee for holders who stake (holder rewards).
+  c.holderShareBps = c.feeMode >> HOLDER_SHARE_SHIFT;
   c.feeMode &= 15n;
   const n = Number(u64(data, 336));
   for (let i = 0; i < n; i++) {
@@ -161,6 +170,7 @@ export function decodeCurve(data, address) {
     graduationSlot: u64(data, 200), vestClaimed: u64(data, 208), pool: key(data, 248),
     creatorBaseFees: u64(data, 280), platformBaseFees: u64(data, 288),
     sourceSha256: data.slice(296, 328),
+    holderAcc: (u64(data, 336) << 64n) | u64(data, 328), holderStaked: u64(data, 344), holderFees: u64(data, 352),
   };
 }
 
@@ -343,11 +353,14 @@ export function quoteTrade(c, curve, kind, a, b, now, withReferral) {
   if (!feeInBase && kind === KIND.buyExactOut && quote + fee > b) return { error: 13 };
   if (kind === KIND.sellExactIn && quote - fee < b) return { error: 13 };
   if (kind === KIND.sellExactOut && (quote - fee < a || tokens > b)) return { error: 13 };
-  const creator = bpsDown(fee, c.creatorShareBps);
-  const referral = withReferral ? bpsDown(fee - creator, c.referralShareBps) : 0n;
+  // Holders who stake take their share first (quote fees, with enough staked).
+  const holder = !feeInBase && (curve.holderStaked ?? 0n) >= MIN_STAKED ? bpsDown(fee, c.holderShareBps ?? 0n) : 0n;
+  const rest = fee - holder;
+  const creator = bpsDown(rest, c.creatorShareBps);
+  const referral = withReferral ? bpsDown(rest - creator, c.referralShareBps) : 0n;
   // `fee` and its shares are in tokens when feeInBase; `receives` is what a buyer gets.
   return {
-    tokens, quote, fee, creator, referral, platform: fee - creator - referral, rate: rt, newSold: s2, feeInBase,
+    tokens, quote, fee, holder, creator, referral, platform: rest - creator - referral, rate: rt, newSold: s2, feeInBase,
     pays: buy ? (feeInBase ? quote : quote + fee) : undefined, gets: buy ? undefined : quote - fee,
     receives: buy ? (feeInBase ? tokens - fee : tokens) : undefined,
   };
@@ -423,6 +436,8 @@ export function checkConfig(p) {
     bad(p.dynMaxBps > 0n && p.dynHalfLife === 0n, "a volatility fee needs a half-life") ??
     bad(p.creatorShareBps > BPS, "the creator's share is at most 100%") ??
     bad(p.referralShareBps > 5_000n, "the referral share is at most 50%") ??
+    bad((p.holderShareBps ?? 0n) > MAX_HOLDER_SHARE_BPS, "the holders' share is at most 50%") ??
+    bad((p.holderShareBps ?? 0n) > 0n && p.baseFees, "a holders' share can't be combined with fees in tokens") ??
     bad(p.vestAmount === 0n && (p.vestCliff !== 0n || p.vestDuration !== 0n), "a cliff or duration needs a vesting amount") ??
     bad(!p.segments.length || p.segments.length > 16, "one to sixteen segments") ??
     null;
@@ -480,7 +495,9 @@ export function previewConfig(p) {
 
 /** create_config: `p` has the 20 numbers by name, `segments` as [end, vq, vt]. */
 export function createConfigIx(partner, id, quoteMint, feeRecipient, leftoverReceiver, p) {
-  const nums = PARAM_NAMES.map((n) => (n === "feeMode" ? p.feeMode | (p.baseFees ? BASE_FEES : 0n) | (p.referrerAllowlist ? REFERRER_ALLOWLIST : 0n) : p[n]));
+  const nums = PARAM_NAMES.map((n) => (n === "feeMode"
+    ? p.feeMode | (p.baseFees ? BASE_FEES : 0n) | (p.referrerAllowlist ? REFERRER_ALLOWLIST : 0n) | ((p.holderShareBps ?? 0n) << HOLDER_SHARE_SHIFT)
+    : p[n]));
   const segs = p.segments.flatMap(([e, vq, vt]) => [e, vq, vt]);
   return ix(PROGRAM_ID, [w(configAddress(partner, id)), ws(partner), r(quoteMint), r(SystemProgram.programId)],
     bytes(0, id, feeRecipient, leftoverReceiver, ...nums, p.segments.length, ...segs));
@@ -535,6 +552,66 @@ export async function fetchReferrerEntries(conn, config) {
     filters: [{ dataSize: REFERRER_ENTRY_SIZE }, { memcmp: { offset: 8, bytes: config.toBase58() } }],
   }));
   return list.map(({ pubkey, account }) => decodeReferrerEntry(account.data, pubkey)).filter(Boolean);
+}
+
+// ---------------------------------------------------------- holder rewards
+
+export const holderPosition = (curve, owner) => pda([enc("holder"), curve.toBytes(), owner.toBytes()], PROGRAM_ID);
+export const holderVault = (curve) => pda([enc("holder-vault"), curve.toBytes()], PROGRAM_ID);
+
+export function decodeHolder(data, address) {
+  if (!data || data.length < HOLDER_SIZE || u64(data, 0) !== HOLDER_MAGIC) return null;
+  return {
+    address, curve: key(data, 8), owner: key(data, 40), staked: u64(data, 72),
+    snapshot: (u64(data, 88) << 64n) | u64(data, 80), pending: u64(data, 96), unlockSlot: u64(data, 104),
+  };
+}
+
+/** What a position can claim now: its pending, plus its share since its snapshot. */
+export const holderClaimable = (curve, pos) => pos.pending + shareOf(curve.holderAcc - pos.snapshot, pos.staked);
+
+/** holder_stake (14): from the owner's account for the mint into the holder vault. */
+export function holderStakeTx(l, owner, amount) {
+  return new Transaction().add(ix(PROGRAM_ID, [
+    w(l.curve), r(l.config), ws(owner), w(holderPosition(l.curve, owner)), w(ata(owner, l.mint)), w(holderVault(l.curve)),
+    r(l.authority), r(l.mint), r(TOKEN_PROGRAM_ID), r(SystemProgram.programId),
+  ], bytes(14, amount)));
+}
+
+/** holder_unstake (15): back to the owner's account for the mint, once the lock has passed. */
+export function holderUnstakeTx(l, owner, amount) {
+  return new Transaction().add(createAtaIx(owner, owner, l.mint), ix(PROGRAM_ID, [
+    w(l.curve), rs(owner), w(holderPosition(l.curve, owner)), w(ata(owner, l.mint)), w(holderVault(l.curve)), r(l.authority), r(TOKEN_PROGRAM_ID),
+  ], bytes(15, amount)));
+}
+
+/** holder_claim (16): the position's rewards, in the quote, to the owner (unwrapped when SOL). */
+export function holderClaimTx(l, quoteMint, owner) {
+  const to = ata(owner, quoteMint);
+  const tx = new Transaction().add(createAtaIx(owner, owner, quoteMint), ix(PROGRAM_ID, [
+    w(l.curve), r(l.config), rs(owner), w(holderPosition(l.curve, owner)), w(to), w(l.quoteVault), r(l.authority), r(TOKEN_PROGRAM_ID),
+  ], bytes(16)));
+  if (quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(to, owner));
+  return tx;
+}
+
+/**
+ * An ESTIMATE of stakers' yearly return from recent trades, not a promise:
+ * the holder share of the fees `trades` paid (those over the minimum stake),
+ * spread over the time they span and scaled to a year, divided by what the
+ * staked tokens are worth at `price` (quote units per token unit). Returns
+ * { rate (a fraction a year), perYear (quote units), spanSeconds, trades } or
+ * null when there is too little to go on.
+ */
+export function holderEstimate(c, curve, trades, price) {
+  if (!(c.holderShareBps > 0n) || curve.holderStaked < MIN_STAKED || trades.length < 2) return null;
+  const span = trades[trades.length - 1].time - trades[0].time;
+  if (!(span > 0)) return null;
+  const fees = trades.reduce((a, t) => a + (t.feeInBase ? 0n : t.fee), 0n);
+  const perSecond = Number(bpsDown(fees, c.holderShareBps)) / span;
+  const perYear = perSecond * 365 * 24 * 3600;
+  const staked = Number(curve.holderStaked) * price;
+  return staked > 0 ? { rate: perYear / staked, perYear, spanSeconds: span, trades: trades.length } : null;
 }
 
 /** A config's allow-list entry for referrer accounts owned by `owner`. */

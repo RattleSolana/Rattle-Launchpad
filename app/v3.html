@@ -187,7 +187,9 @@
             <div class="options three">
               <div><label for="cf-creator">Creator share %</label><input id="cf-creator" inputmode="decimal"></div>
               <div><label for="cf-referral">Referral share %</label><input id="cf-referral" inputmode="decimal"></div>
+              <div><label for="cf-holder">Holders' share %</label><input id="cf-holder" inputmode="decimal"></div>
             </div>
+            <p class="hint">Holders' share: taken first from each curve fee and paid to holders who stake the token (at most 50%; not with fees in tokens). Creator, referral and platform split the rest.</p>
             <label class="toggle"><input type="checkbox" id="cf-allowlist"> Pay only referrers on my allow-list</label>
             <label class="toggle"><input type="checkbox" id="cf-base-fees"> Buys pay their fee in the token bought</label>
           </fieldset>
@@ -285,6 +287,20 @@
       <button id="trade" class="btn primary" disabled>Buy</button>
       <p class="muted" id="holding"></p>
       <button id="graduate" class="btn" hidden>Graduate into its pool</button>
+    </div>
+
+    <div class="pool-box stake-box" id="stake-box" hidden>
+      <h3>Holder rewards</h3>
+      <p class="muted" id="s-terms"></p>
+      <div class="stats three">
+        <div><span>Staked by all</span><strong id="s-total"></strong></div>
+        <div><span>Your stake</span><strong id="s-mine"></strong></div>
+        <div><span>Your rewards</span><strong id="s-claimable"></strong></div>
+      </div>
+      <p class="muted" id="s-lock"></p>
+      <p class="estimate" id="s-estimate"></p>
+      <div class="line"><span>Tokens <input id="s-amount" class="inline" inputmode="decimal" placeholder="amount" autocomplete="off"></span>
+        <span class="lp-actions"><button id="s-stake" class="btn">Stake</button><button id="s-unstake" class="btn">Unstake</button><button id="s-claim" class="btn">Claim</button></span></div>
     </div>
 
     <div class="pool-box" id="pool-box" hidden>

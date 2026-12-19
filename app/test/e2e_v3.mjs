@@ -22,7 +22,10 @@
 //   KEYPAIR=devnet.json CHROME=/path/to/chrome node test/e2e_v3.mjs
 //
 // ONLY=platform runs the layout checks and the platform console only (it
-// spends about 0.007 SOL, the new config's rent).
+// spends about 0.007 SOL, the new config's rent). The holder-rewards steps
+// (a config with a holders' share, a launch, stake, rewards, claim,
+// unstake) need programs with holder rewards on devnet: HOLDERS=1 adds
+// them, ONLY=holders runs just them.
 //
 // CHROME_PROFILE=<dir> gives Chrome a profile directory of its own, where
 // the default temporary one won't do.
@@ -38,7 +41,7 @@ import { dirname, join } from "node:path";
 import puppeteer from "puppeteer-core";
 import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import * as v3 from "../launchpad_v3.js";
-import { checkLayout, checkPlatformLayout } from "./layout_v3.mjs";
+import { checkLayout, checkPlatformLayout, checkTokenPageLayout } from "./layout_v3.mjs";
 
 const appDir = join(dirname(fileURLToPath(import.meta.url)), "..");
 const secret = Uint8Array.from(JSON.parse(readFileSync(process.env.KEYPAIR, "utf8")));
@@ -123,13 +126,15 @@ try {
   step("layout: desktop and mobile, worst-case cards, no overflow");
   await checkLayout(browser, `http://localhost:${port}/v3.html?layout-test`);
   await checkPlatformLayout(browser, `http://localhost:${port}`);
+  await checkTokenPageLayout(browser, `http://localhost:${port}`);
   const count = (sel) => page.$$eval(sel, (els) => els.length);
   async function check(cond, what) {
     if (!cond) throw new Error(`check failed: ${what}`);
     console.log("  ✓", what);
   }
 
-  if (process.env.ONLY !== "platform") {
+  const only = process.env.ONLY;
+  if (!only) {
     step("wizard");
     await page.click('.nav-tab[data-view="launch"]');
     await page.waitForSelector("#view-launch:not([hidden])");
@@ -276,6 +281,7 @@ try {
     await check(true, "the timeline shows the claimed tokens");
   }
 
+  if (!only || only === "platform") {
   step("platform console");
   await page.evaluate(() => document.getElementById("close")?.click());
   await page.click('.nav-tab[data-view="platform"]');
@@ -344,6 +350,84 @@ try {
   await waitFor("Revoke referrer: done");
   await page.waitForFunction((sel) => !document.querySelector(sel), { timeout: 120_000 }, entry);
   await check(!(await conn.getAccountInfo(v3.referrerEntry(new PublicKey(made), new PublicKey(referrer)))), "revoked: the entry is closed and gone from the list");
+
+  }
+
+  // Holder rewards need programs with instructions 14–16 on devnet: off
+  // unless asked for (HOLDERS=1, or ONLY=holders).
+  if (process.env.HOLDERS === "1" || only === "holders") {
+    step("holder rewards: a config with a holders' share, a launch on it, stake, rewards, claim, unstake");
+    await page.evaluate(() => document.getElementById("close")?.click());
+    await page.click('.nav-tab[data-view="platform"]');
+    await page.waitForFunction(() => /\(you\)/.test(document.getElementById("plat-who").textContent));
+    const tplH = await page.$eval("#cf-template", (sel, cfg) => [...sel.options].find((o) => o.textContent.includes(cfg.slice(0, 4)))?.value, state.config);
+    await page.select("#cf-template", tplH);
+    await type("cf-holder", "20");
+    await page.waitForFunction(() => /Holders' part of a fee\s*20%/.test(document.getElementById("cfg-facts").textContent));
+    await type("cf-holder", "60");
+    await page.waitForFunction(() => /holders' share is at most 50%/.test(document.getElementById("cfg-error").textContent));
+    await check(await page.$eval("#cfg-create", (b) => b.disabled), "a holders' share above 50% is refused");
+    await type("cf-holder", "20");
+    await page.waitForFunction(() => document.getElementById("cfg-error").hidden);
+    const beforeH = new Set(await page.$$eval(".plat-config", (cs) => cs.map((c) => c.dataset.config)));
+    await page.click("#cfg-create");
+    await waitFor("Create config #");
+    await page.waitForFunction((n) => document.querySelectorAll(".plat-config").length > n, {}, beforeH.size);
+    const hc = (await page.$$eval(".plat-config", (cs) => cs.map((c) => c.dataset.config))).find((k) => !beforeH.has(k));
+    const hcfg = v3.decodeConfig((await conn.getAccountInfo(new PublicKey(hc))).data, new PublicKey(hc));
+    await check(hcfg.holderShareBps === 2_000n, `config ${hc} gives holders 20% of each fee`);
+    await check(await page.$eval(`.plat-config[data-config="${hc}"]`, (c) => c.textContent.includes("holders 20%")), "its card says so");
+
+    // Launch on it, with a first buy.
+    await page.click('.nav-tab[data-view="launch"]');
+    const hi = await page.$eval("#config", (sel, cfg) => [...sel.options].findIndex((o) => o.textContent.startsWith(cfg.slice(0, 4))), hc);
+    await page.select("#config", String(hi));
+    await check(/Holders who stake: 20%/.test(await text("terms")), "the wizard shows the holders' share");
+    const hname = `E2E v3 ${Date.now() % 100000}`;
+    await page.click("#wiz-next");
+    await type("name", hname);
+    await type("symbol", "E2EH");
+    await page.click("#wiz-next");
+    await type("first-buy", "50");
+    await page.waitForSelector("#launch:not([disabled])");
+    await page.click("#launch");
+    await waitFor(`Launch ${hname}: done`);
+    await page.waitForFunction(() => document.getElementById("detail").open && !document.getElementById("stake-box").hidden);
+    await check(/20%/.test(await text("s-terms")), `the token page offers staking: ${(await text("s-terms")).slice(0, 80)}…`);
+    const hcurve = new PublicKey((await text("d-key")).split(" ")[1]);
+    const hkeys = v3.launchKeys(hcurve);
+
+    // Stake half the tokens bought.
+    const held = await v3.fetchBalance(conn, keypair.publicKey, hkeys.mint);
+    const half = held / 2n;
+    await type("s-amount", (Number(half) / 1e6).toFixed(6));
+    await page.click("#s-stake");
+    await waitFor("Stake: done");
+    const posKey = v3.holderPosition(hcurve, keypair.publicKey);
+    let pos = v3.decodeHolder((await conn.getAccountInfo(posKey)).data, posKey);
+    await check(pos.staked > 0n && pos.staked <= half, `staked ${Number(pos.staked) / 1e6} tokens, locked until slot ${pos.unlockSlot}`);
+    await page.waitForFunction(() => /Locked for about/.test(document.getElementById("s-lock").textContent));
+    await check(true, `the lock counts down: ${await text("s-lock")}`);
+    await check(await page.$eval("#s-unstake", (b) => b.disabled), "unstaking waits for the lock");
+
+    // A buy pays fees; stakers earn the holders' share.
+    await tradeOnce("buy", "in", "20", `Buy ${hname}: done`);
+    await page.waitForFunction(() => /[1-9]/.test(document.getElementById("s-claimable").textContent.replace(/tUSDC/, "")), { timeout: 120_000 });
+    await check(true, `rewards: ${await text("s-claimable")}`);
+    await check(/Estimate/.test(await text("s-estimate")), `labelled as an estimate: ${(await text("s-estimate")).slice(0, 100)}…`);
+    await page.click("#s-claim");
+    await waitFor("Claim holder rewards: done");
+    pos = v3.decodeHolder((await conn.getAccountInfo(posKey)).data, posKey);
+    await check(pos.pending === 0n, "claimed: nothing pending on chain");
+
+    // After the lock, unstake everything.
+    await page.waitForFunction(() => !document.getElementById("s-unstake").disabled, { timeout: 180_000, polling: 2_000 });
+    await type("s-amount", (Number(pos.staked) / 1e6).toFixed(6));
+    await page.click("#s-unstake");
+    await waitFor("Unstake: done");
+    pos = v3.decodeHolder((await conn.getAccountInfo(posKey)).data, posKey);
+    await check(pos.staked === 0n, "unstaked: every token back");
+  }
 
   console.log(process.env.ONLY === "platform"
     ? "\nok: the layout and the platform console, driven and checked through the page"

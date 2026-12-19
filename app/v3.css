@@ -159,3 +159,12 @@ dialog { width: min(760px, 96vw); max-height: 94vh; }
 }
 .plat-new .options .span2 { grid-column: span 2; }
 .tiles > .tile { min-width: 0; } .tile strong, .tile small { overflow-wrap: anywhere; }
+
+/* The pool and holder-rewards boxes: long numbers wrap, rows wrap on narrow screens */
+.pool-box .stats > div { min-width: 0; }
+.pool-box .stats strong { overflow-wrap: anywhere; }
+.pool-box .line { flex-wrap: wrap; gap: 8px; }
+.pool-box .lp-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.pool-box .muted, .pool-box .position { overflow-wrap: anywhere; min-width: 0; }
+.stake-box .estimate { font-size: 13px; color: var(--muted); border-left: 2px solid var(--line); padding-left: 10px; }
+@media (max-width: 480px) { .pool-box .stats.three { grid-template-columns: 1fr; } }

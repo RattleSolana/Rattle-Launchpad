@@ -166,6 +166,7 @@ function configLines(c) {
     `Quote: ${c.quote.symbol} · supply ${tokenText(c, c.totalSupply)} (${c.tokenDecimals} decimals), ${tokenText(c, c.saleAmount)} for sale in ${c.segments.length} segment${c.segments.length > 1 ? "s" : ""}`,
     `Fee: ${c.feeMode === 0n ? pct(c.feeStartBps) : `${pct(c.feeStartBps)} falling ${v3.FEE_MODES[Number(c.feeMode)]}ly to ${pct(c.feeEndBps)} over ${c.feePeriod}${c.feeMode === 2n ? "-slot steps" : " slots"}`}${c.dynMaxBps > 0n ? `, plus up to ${pct(c.dynMaxBps)} when volatile` : ""}`,
     ...(c.baseFees ? ["Buys pay their fee in the tokens bought, sells in the quote: fees accrue in both"] : []),
+    ...(c.holderShareBps > 0n ? [`Holders who stake: ${pct(c.holderShareBps)} of each fee first (curve trades, until graduation); the rest splits as below`] : []),
     `Of each fee: creator ${pct(c.creatorShareBps)}, ${c.referralShareBps > 0n ? `referrer ${pct(c.referralShareBps)} of the rest${c.referrerAllowlist ? " (allowed referrers only)" : ""}` : "no referrals"}, platform the remainder`,
     `Graduates at ${quoteText(c, c.threshold)}; migration fee ${pct(c.migrationFeeBps)}; locked liquidity ${pct(c.lpCreatorBps)} creator / ${pct(10_000n - c.lpCreatorBps)} platform; pool fee ${pct(c.poolFeeBps)}`,
     c.vestAmount > 0n ? `Creator vesting: ${tokenText(c, c.vestAmount)} tokens over ${c.vestDuration} slots after a ${c.vestCliff}-slot cliff, from graduation` : "No creator vesting",
@@ -497,6 +498,7 @@ async function showDetail(address) {
   }
   await refreshWallet();
   updateQuote();
+  showStaking(open).catch((e) => toast(`Holder rewards: ${explain(e)}`, null, true));
   if (!$("detail").open) $("detail").showModal();
   history.replaceState(null, "", `?curve=${address.toBase58()}${REF ? `&ref=${REF.toBase58()}` : ""}${params.get("rpc") ? `&rpc=${encodeURIComponent(RPC)}` : ""}`);
 }
@@ -1150,6 +1152,90 @@ function platformRow(l) {
   return row;
 }
 
+// ---------------------------------------------------------- holder rewards
+//
+// On a config with a holders' share: what is staked, the wallet's stake and
+// rewards, the unstake lock counting down, an ESTIMATE of the yearly return
+// from recent trades, and stake / unstake / claim.
+
+const SLOT_SECONDS = 0.4;
+let stake = null; // { o, pos, est } for the open launch
+
+function lockText(unlockSlot) {
+  const left = unlockSlot - slot;
+  if (left <= 0n) return "Unlocked: you can unstake.";
+  const secs = Math.ceil(Number(left) * SLOT_SECONDS);
+  return `Locked for about ${secs >= 60 ? `${Math.floor(secs / 60)} min ${secs % 60} s` : `${secs} s`} more (${left} slots): a stake locks for ${v3.HOLDER_LOCK_SLOTS} slots, so nobody can stake just around one trade.`;
+}
+
+async function showStaking(o) {
+  const c = o.config;
+  const fake = params.has("layout-test");
+  $("stake-box").hidden = !(c.holderShareBps > 0n) && !fake;
+  if ($("stake-box").hidden) { stake = null; return; }
+  const curve = fake && !(c.holderShareBps > 0n)
+    ? { ...o.curve, holderStaked: (1n << 62n) + 12345n, holderAcc: 0n, holderFees: 1n << 61n }
+    : o.curve;
+  const share = fake && !(c.holderShareBps > 0n) ? 5_000n : c.holderShareBps;
+  $("s-terms").textContent = `${pct(share)} of every trading fee goes to holders who stake ${o.symbol || "the token"}, in proportion to their stake, until graduation. Nothing is taken while less than ${tokenText(c, v3.MIN_STAKED)} tokens are staked.`;
+  $("s-total").textContent = `${tokenText(c, curve.holderStaked)} tokens`;
+  let pos = null;
+  if (wallet) {
+    const at = v3.holderPosition(o.curve.address, wallet.publicKey);
+    pos = v3.decodeHolder((await conn.getAccountInfo(at))?.data, at);
+  }
+  if (fake && !pos) pos = { staked: (1n << 62n) + 999n, snapshot: 0n, pending: (1n << 62n) + 7n, unlockSlot: slot + 120n };
+  const claimable = pos ? v3.holderClaimable(curve, pos) : 0n;
+  $("s-mine").textContent = pos ? `${tokenText(c, pos.staked)} tokens` : wallet ? "none" : "connect a wallet";
+  $("s-claimable").textContent = quoteText(c, claimable);
+  $("s-lock").textContent = pos && pos.staked > 0n ? lockText(pos.unlockSlot) : "";
+  // The estimate: from the trades the page has read, at the current price.
+  let est = null;
+  if (curve.state === 0) try {
+    const trades = o.trades ?? (o.trades = await v3.fetchTrades(conn, o.curve.address, 60, tradeCache));
+    const price = curve.state === 2 ? null : v3.priceFloat(c, curve.sold < c.saleAmount ? curve.sold : c.saleAmount - 1n);
+    est = price ? v3.holderEstimate({ ...c, holderShareBps: share }, curve, trades, price) : null;
+  } catch { /* the estimate is optional */ }
+  $("s-estimate").textContent = curve.state !== 0
+    ? "Trading on the curve has ended: no new rewards. You can still claim and unstake."
+    : est
+      ? `Estimate, not a promise: if trading continued as in the last ${est.trades} trades (${Math.max(1, Math.round(est.spanSeconds / 60))} min), stakers would earn about ${(est.rate * 100).toLocaleString(undefined, { maximumFractionDigits: 1 })}% a year at today's price (${quoteText(c, BigInt(Math.round(est.perYear)))} a year shared by all). Volume changes; the curve ends at graduation.`
+      : "Estimate: not enough recent trades (or stake) to estimate a return.";
+  stake = { o, pos, curve };
+  const mine = wallet && !fake;
+  $("s-stake").disabled = !mine || curve.state !== 0;
+  $("s-unstake").disabled = !mine || !pos || pos.staked === 0n || pos.unlockSlot > slot;
+  $("s-claim").disabled = !mine || claimable === 0n;
+}
+
+function stakeAmount(max) {
+  const c = stake.o.config;
+  const a = parseAmount($("s-amount").value, c.tokenDecimals);
+  if (a === null || a === 0n) { toast("Enter an amount of tokens.", null, true); return null; }
+  if (max !== undefined && a > max) { toast(`That's more than the ${tokenText(c, max)} tokens you have there.`, null, true); return null; }
+  return a;
+}
+
+$("s-stake").onclick = async () => {
+  if (!stake) return;
+  const o = stake.o;
+  const held = await v3.fetchBalance(conn, wallet.publicKey, o.keys.mint);
+  const a = stakeAmount(held);
+  if (a === null) return;
+  if (await send(v3.holderStakeTx(o.keys, wallet.publicKey, a), "Stake")) await reshow(o);
+};
+$("s-unstake").onclick = async () => {
+  if (!stake?.pos) return;
+  const a = stakeAmount(stake.pos.staked);
+  if (a === null) return;
+  if (await send(v3.holderUnstakeTx(stake.o.keys, wallet.publicKey, a), "Unstake")) await reshow(stake.o);
+};
+$("s-claim").onclick = async () => {
+  if (!stake) return;
+  const o = stake.o;
+  if (await send(v3.holderClaimTx(o.keys, o.config.quoteMint, wallet.publicKey), "Claim holder rewards")) await reshow(o);
+};
+
 // -------------------------------------------------------- platform console
 //
 // For a partner: the configs they own (their terms), each config's launches
@@ -1216,7 +1302,7 @@ const raised = (l) => (l.curve.state === 2 ? l.config.threshold : l.curve.reserv
 function configCard(c, ls) {
   const card = el("div", { className: "dash-row card plat-config" });
   card.dataset.config = c.address.toBase58();
-  const flags = [c.quote.symbol, ...(c.referrerAllowlist ? ["allow-list"] : []), ...(c.baseFees ? ["fees in both"] : [])];
+  const flags = [c.quote.symbol, ...(c.referrerAllowlist ? ["allow-list"] : []), ...(c.baseFees ? ["fees in both"] : []), ...(c.holderShareBps > 0n ? [`holders ${pct(c.holderShareBps)}`] : [])];
   const link = el("a", { className: "mono muted", href: explorer("address", c.address.toBase58()), target: "_blank", rel: "noopener", textContent: short(c.address.toBase58()) });
   card.append(el("div", { className: "dash-head" },
     el("h3", {}, `Config #${c.id}`, ...flags.map((f) => el("span", { className: "badge", textContent: f }))), link));
@@ -1340,7 +1426,7 @@ const DEFAULT_TERMS = {
   tokenDecimals: 6n, totalSupply: 1_100_000_000_000_000n, vestAmount: 0n, vestCliff: 0n, vestDuration: 0n,
   migrationFeeBps: 200n, migrationCreatorBps: 5_000n, lpCreatorBps: 5_000n, poolFeeBps: 30n, metadataPolicy: 1n,
   feeMode: 1n, feeStartBps: 500n, feeEndBps: 100n, feePeriod: 1_500n, feeReductionBps: 0n,
-  dynMaxBps: 0n, dynFactor: 0n, dynHalfLife: 0n, creatorShareBps: 3_000n, referralShareBps: 2_000n,
+  dynMaxBps: 0n, dynFactor: 0n, dynHalfLife: 0n, creatorShareBps: 3_000n, referralShareBps: 2_000n, holderShareBps: 0n,
   baseFees: false, referrerAllowlist: false,
   // 800M tokens from 0.000000028 SOL each until they raise 80 SOL.
   segments: [v3.segmentFor(800_000_000_000_000n, 0.000000028 * 1e9 / 1e6, 80_000_000_000n)],
@@ -1394,6 +1480,7 @@ function applyTemplate() {
   F("dyn-half").value = String(t.dynHalfLife);
   F("creator").value = bpsText(t.creatorShareBps);
   F("referral").value = bpsText(t.referralShareBps);
+  F("holder").value = bpsText(t.holderShareBps ?? 0n);
   F("allowlist").checked = !!t.referrerAllowlist;
   F("base-fees").checked = !!t.baseFees;
   F("mig-fee").value = bpsText(t.migrationFeeBps);
@@ -1453,6 +1540,7 @@ function readNewConfig() {
       feePeriod: int("period", "Period"), feeReductionBps: bps("reduction", "Cut per step"),
       dynMaxBps: bps("dyn-max", "Volatility fee"), dynFactor: int("dyn-factor", "Volatility factor"), dynHalfLife: int("dyn-half", "Half-life"),
       creatorShareBps: bps("creator", "Creator share"), referralShareBps: bps("referral", "Referral share"),
+      holderShareBps: bps("holder", "Holders' share"),
       baseFees: F("base-fees").checked, referrerAllowlist: F("allowlist").checked,
       segments,
     };
@@ -1496,7 +1584,8 @@ function updateNewConfig() {
     ["Raises", quoteText(c, c.threshold)],
     ["Into the pool", `${quoteText(c, g.poolQuote)} + ${tokenText(c, g.poolTokens)} tokens`],
     ["Leftover tokens", tokenText(c, g.leftover)],
-    ["Platform's part of a fee", pct(10_000n - c.creatorShareBps) + (c.referralShareBps > 0n ? `, less ${pct(c.referralShareBps)} of it for a referrer` : "")],
+    ...(c.holderShareBps > 0n ? [["Holders' part of a fee", `${pct(c.holderShareBps)}, to stakers (when at least ${tokenText(c, v3.MIN_STAKED)} tokens are staked)`]] : []),
+    ["Platform's part of a fee", `${pct(10_000n - c.creatorShareBps)} of ${c.holderShareBps > 0n ? "the rest" : "it"}` + (c.referralShareBps > 0n ? `, less ${pct(c.referralShareBps)} of that for a referrer` : "")],
   ].map(([k, v]) => el("div", {}, el("span", { textContent: k }), el("strong", { textContent: v }))));
 }
 
@@ -1567,5 +1656,10 @@ setInterval(async () => {
   if (o && o.curve.state === 0) {
     $("d-fee").textContent = pct(v3.rate(o.config, o.curve, slot));
     updateQuote();
+  }
+  // The unstake lock counts down with the slot.
+  if (stake?.pos && stake.pos.staked > 0n && !$("stake-box").hidden) {
+    $("s-lock").textContent = lockText(stake.pos.unlockSlot);
+    if (stake.pos.unlockSlot <= slot && wallet) $("s-unstake").disabled = false;
   }
 }, 4_000);
