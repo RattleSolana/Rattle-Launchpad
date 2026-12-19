@@ -1,6 +1,6 @@
 // "Verify this program": rebuilds launchpad v3 or pool v3 from the commit
-// its launch recorded, with the compiler that commit
-// pins for them (tests/Cargo.toml, a tag through tests/Cargo.lock:
+// its launch recorded (which must be on main), with the compiler that
+// commit pins for them (tests/Cargo.toml, a tag through tests/Cargo.lock:
 // rattle-svm v0.1.0, then 3805811, then rattlec v0.4.0 f8f0eee), built as
 // WebAssembly (vendor/, each sha256-checked), and compares the bytes with
 // the program deployed on chain. The build is the same one
@@ -90,6 +90,15 @@ export async function compilerAt(commit, fetchText = fetchOk) {
 
 const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
 const sha256 = async (bytes) => hex(await crypto.subtle.digest("SHA-256", bytes));
+
+/** Whether `commit` is on the repository's main branch (GitHub serves a fork's commits under the parent's path too). */
+export async function onMain(commit, fetchJson = (u) => fetch(u, { headers: { Accept: "application/vnd.github+json" } })) {
+  const r = await fetchJson(`https://api.github.com/repos/RattleSolana/Rattle-Launchpad/compare/main...${commit}`);
+  if (r.status === 404) return false;
+  if (!r.ok) throw new Error(`couldn't check whether that commit is on main (GitHub: ${r.status})`);
+  const { status } = await r.json();
+  return status === "behind" || status === "identical";
+}
 
 const compilers = {};
 

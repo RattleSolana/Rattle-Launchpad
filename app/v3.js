@@ -6,7 +6,7 @@
 
 import { Connection, PublicKey, Transaction } from "@solana/web3.js";
 import * as v3 from "./launchpad_v3.js";
-import { compilerAt, rawSourcesAt, sourceSha256, sourcesAt, verify } from "./verify_v3.js";
+import { compilerAt, onMain, rawSourcesAt, sourceSha256, sourcesAt, verify } from "./verify_v3.js";
 import * as charts from "./charts.js";
 
 const params = new URLSearchParams(location.search);
@@ -833,6 +833,10 @@ $("verify").onclick = async () => {
   const commit = v3.sourceCommit(open.curve);
   $("verify-result").textContent = "Fetching the sources and compiling…";
   try {
+    if (!(await onMain(commit))) {
+      $("verify-result").textContent = `✗ Commit ${commit.slice(0, 10)} is not on the repository's main branch: not verified.`;
+      return;
+    }
     const files = await sourcesAt(commit);
     const wasm = await compilerAt(commit);
     const a = await verify(conn, v3.PROGRAM_ID, "launchpad.rt", files, wasm);
