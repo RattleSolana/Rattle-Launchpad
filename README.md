@@ -64,14 +64,21 @@ below stays deployed and unchanged.
   added to and revoked; and a form for a new config that checks every rule
   the program checks and draws the price curve and fee schedule as it is
   filled in. `?partner=<wallet>` shows any platform's console, read only.
-* **Holder rewards (in development: awaiting an independent review, not on
-  devnet).** A config can give holders a share of every curve trading fee,
+* **Holder rewards (live on devnet, after an independent review and its
+  fixes, H-1..H-5 in [`docs/AUDIT.md`](docs/AUDIT.md)).** A config can give holders a share of every curve trading fee,
   up to 50%. Holders opt in by staking the launched token. The curve keeps
   one running total, the rewards earned per staked token, so no
   instruction ever loops over holders, and each staker claims their share
   in the quote at any time.
-  * No share is taken while less than about one token is staked, so no pot
-    waits for whoever stakes first.
+  * A stake earns only from 2 slots after it (about a second), once its
+    owner claims, stakes or unstakes again: a stake, a large buy and a
+    claim in one transaction or bundle earn nothing from that buy. The
+    page offers "Start earning" when the wait is over.
+  * No share is taken while less than 0.1% of the sale is staked and
+    earning, so no pot waits for whoever stakes first, and a trader can't
+    stake a sliver to get their own fee back. A staker does earn the
+    holders' share of their own trades too, in proportion to their stake;
+    a platform that doesn't want that sets no holders' share.
   * A stake is locked for 150 slots (about a minute), so nobody can stake
     just around one large trade.
   * Rewards come from curve trades until graduation; after it, pool fees
@@ -81,17 +88,17 @@ below stays deployed and unchanged.
     labelled as an estimate: past volume, not a promise.
   * Specified in [`docs/SPEC-v3.md`](docs/SPEC-v3.md) (Holder rewards), and
     tested against the model step for step and against substituted
-    accounts in the VM ([`docs/AUDIT.md`](docs/AUDIT.md) lists what the
-    review should check).
+    accounts in the VM; each review finding has a test that failed before
+    its fix.
 
 On devnet:
 
 * Launchpad v3: [`GBARroSGbupfg37Yki5Y2YXDJ8K56M5hXSgi38UtdEdz`](https://explorer.solana.com/address/GBARroSGbupfg37Yki5Y2YXDJ8K56M5hXSgi38UtdEdz?cluster=devnet)
-  (118,616 bytes, commit `bf90e03`: fees in both tokens, the source sha256, the referrer allow-list; upgraded in place in
-  [`2twGo3c7…`](https://explorer.solana.com/tx/2twGo3c7TzBTjUA5qiT2Em9TKUijDdFmxeu1T3SM6KtBS2chu2EVMXS3LHDeUVZSYuaFsEHr89ozUztDZG2tavSm?cluster=devnet))
+  (140,528 bytes, commit `76564a4`: holder rewards with the review's fixes, fees in both tokens, the source sha256, the referrer allow-list; upgraded in place in
+  [`34tGaJ3n…`](https://explorer.solana.com/tx/34tGaJ3nWuqCV5hpKQgWMh39PLXdeuuRKVA9dQicbMKjEdsMR8XRZgeCP1WvqrFzcZUTLJhMsqQHpjnPiammok4d?cluster=devnet))
 * Pool v3: [`9e4pUNHTJHri4kkawoZugvLTTTpkuwT8x5Hn4CL61NUg`](https://explorer.solana.com/address/9e4pUNHTJHri4kkawoZugvLTTTpkuwT8x5Hn4CL61NUg?cluster=devnet)
-  (109,880 bytes, commit `bf90e03`: LP tokens, with the third review's fixes; upgraded in place in
-  [`5QBbDdsy…`](https://explorer.solana.com/tx/5QBbDdsy61d4oNHGWboiSr9W76TSgSUNNDt3xUFxEKX7i1YFqwCb5QojWJajjddnfVDWsWrAXcJBLjMPUdAu8T9Y?cluster=devnet))
+  (109,888 bytes, commit `76564a4`: LP tokens, with the third and fourth reviews' fixes (a swap takes the LP state as a ninth account on both sides of `enable_lp`); upgraded in place in
+  [`KT6AWLip…`](https://explorer.solana.com/tx/KT6AWLipn4jFzy6t5LytHE4ZCTZJ8LK7QTavJBp9AWfon3ZVhvvA8SobhXjadQGegwQ2eLYswtVv9cZVqGQSdrm?cluster=devnet))
 * A test USDC-like token, [`9T3FkVQtuDYoQPfc1dHTYjxV48NoAGvhQFt2sBbVRRQ5`](https://explorer.solana.com/address/9T3FkVQtuDYoQPfc1dHTYjxV48NoAGvhQFt2sBbVRRQ5?cluster=devnet), and a config priced in
   it, [`8gVVa8YytPCTnNDxHQ8zZ8Lh2A614JaspfZnhK8CN6P3`](https://explorer.solana.com/address/8gVVa8YytPCTnNDxHQ8zZ8Lh2A614JaspfZnhK8CN6P3?cluster=devnet).
 * An end-to-end run, every trade checked against the model at the slot it
@@ -119,8 +126,19 @@ cd app && node test/layout_v3.mjs                           # layout: cards, con
 ```
 
 The holder-rewards steps of the browser test (`HOLDERS=1`, or
-`ONLY=holders`) are written but wait for the programs to be deployed with
-holder rewards, after the review.
+`ONLY=holders`) create a config with a holders' share, launch on it,
+stake, start earning, buy, claim and unstake, checking each on chain. They
+passed on devnet against `76564a4`: the claim paid exactly 20% of the
+buy's fee (0.1427194 of 0.713597 tUSDC).
+
+Against the programs at `76564a4` (2026-12-19), every section of the
+browser test has passed on devnet: layout, wizard, token page (trades,
+creator claim, buy-out, graduation, verify and the sha256 badge), pool
+page, LP tokens, dashboard, platform console and holder rewards, in a run
+whose every step passed. That run still exited non-zero, on one 429 the
+public RPC threw at the page where nothing caught it; the page now handles
+those, and the rest of the day's failures were the same public-RPC
+flakiness (rate limits, a node behind), fixed in the page and the test.
 
 v3 is **not audited**: [`docs/AUDIT.md`](docs/AUDIT.md) has its invariants,
 the attack matrix every instruction is tested against, the findings fixed
