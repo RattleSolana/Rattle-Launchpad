@@ -368,6 +368,15 @@ place with the upgradeable loader (buffer, extend if needed, upgrade) and
 then checks the deployed bytes against the file. If a run stops halfway,
 `--close-buffers` returns the SOL held by its buffer.
 
+[`app/scripts/devnet_v3_upgrade.mjs`](app/scripts/devnet_v3_upgrade.mjs)
+takes v3 on devnet to a commit of main (by default the freeze candidate,
+`2136b11`) in one run: it builds both programs at that commit in a
+throwaway worktree, prices every step from on-chain rent and fees, refuses
+if the payer can't cover them, the browser runs and a 0.4 SOL floor,
+upgrades the launchpad then the pool, checks the deployed bytes and the
+page's verify, and runs the Raydium CPMM and classic browser runs.
+`DRY_RUN=1` prints every step and its cost and sends nothing.
+
 ### End-to-end test in a browser
 
 [`app/test/e2e.mjs`](app/test/e2e.mjs) drives the page in headless Chrome
