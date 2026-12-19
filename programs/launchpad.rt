@@ -628,6 +628,64 @@ fn token_account_of(account: u64, curve: u64) -> u64 {
     0
 }
 
+// create_at_address's lamports and space (functions take at most five
+// words of arguments).
+const CREATE_LAMPORTS: u64 = HEAP + 1408;
+const CREATE_SPACE: u64 = HEAP + 1416;
+
+/// Creates the account at `acc`, a program address of this program whose
+/// seeds (with the bump) are seeds 0..n_seeds, with CREATE_SPACE bytes and
+/// CREATE_LAMPORTS lamports, owned by the program whose id is at `owner`,
+/// paid for by `payer`. If someone already sent SOL to the address,
+/// CreateAccount would fail, so this tops it up instead, then allocates and
+/// assigns it.
+fn create_at_address(payer: u64, acc: u64, system: u64, owner: u64, n_seeds: u64) -> u64 {
+    let lamports = load_u64(CREATE_LAMPORTS);
+    let space = load_u64(CREATE_SPACE);
+    let have = load_u64(acc + ACC_LAMPORTS);
+    if have == 0 {
+        // CreateAccount { lamports, space, owner }.
+        store_u32(CPI_DATA, 0);
+        store_u64(CPI_DATA + 4, lamports);
+        store_u64(CPI_DATA + 12, space);
+        memcpy(CPI_DATA + 20, owner, 32);
+        cpi_meta(0, payer + ACC_KEY, true, true);
+        cpi_meta(1, acc + ACC_KEY, true, true);
+        cpi_info(0, payer);
+        cpi_info(1, acc);
+        cpi_info(2, system);
+        return cpi_call(system + ACC_KEY, 2, 52, 3, n_seeds);
+    }
+    if have < lamports {
+        // Transfer { the rest }.
+        store_u32(CPI_DATA, 2);
+        store_u64(CPI_DATA + 4, lamports - have);
+        cpi_meta(0, payer + ACC_KEY, true, true);
+        cpi_meta(1, acc + ACC_KEY, true, false);
+        cpi_info(0, payer);
+        cpi_info(1, acc);
+        cpi_info(2, system);
+        if cpi_call(system + ACC_KEY, 2, 12, 3, 0) != 0 {
+            return CALL_FAILED;
+        }
+    }
+    // Allocate { space }, then Assign { owner }, both signed by the seeds.
+    store_u32(CPI_DATA, 8);
+    store_u64(CPI_DATA + 4, space);
+    cpi_meta(0, acc + ACC_KEY, true, true);
+    cpi_info(0, acc);
+    cpi_info(1, system);
+    if cpi_call(system + ACC_KEY, 1, 12, 2, n_seeds) != 0 {
+        return CALL_FAILED;
+    }
+    store_u32(CPI_DATA, 1);
+    memcpy(CPI_DATA + 4, owner, 32);
+    cpi_meta(0, acc + ACC_KEY, true, true);
+    cpi_info(0, acc);
+    cpi_info(1, system);
+    cpi_call(system + ACC_KEY, 1, 36, 2, n_seeds)
+}
+
 // ----------------------------------------------------------- instructions
 
 /// Writes a config's fees and recipient from instruction data, in bounds.
@@ -676,18 +734,9 @@ fn init_config(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     if load_u64(config + ACC_DATA_LEN) != 0 {
         return ALREADY_INITIALIZED;
     }
-    // CreateAccount { lamports, space, owner: this program }, signed by the
-    // config's seeds. It fails if the config already exists.
-    store_u32(CPI_DATA, 0);
-    store_u64(CPI_DATA + 4, load_u64(data + 56));
-    store_u64(CPI_DATA + 12, CONFIG_SIZE);
-    memcpy(CPI_DATA + 20, program_id, 32);
-    cpi_meta(0, admin + ACC_KEY, true, true);
-    cpi_meta(1, config + ACC_KEY, true, true);
-    cpi_info(0, admin);
-    cpi_info(1, config);
-    cpi_info(2, system);
-    if cpi_call(system + ACC_KEY, 2, 52, 3, 2) != 0 {
+    store_u64(CREATE_LAMPORTS, load_u64(data + 56));
+    store_u64(CREATE_SPACE, CONFIG_SIZE);
+    if create_at_address(admin, config, system, program_id, 2) != 0 {
         return CALL_FAILED;
     }
     let c = config + ACC_DATA;
@@ -890,23 +939,17 @@ fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     }
     store_u64(d + AUTHORITY_BUMP, load_u8(CPI_BUMP) as u64);
 
-    // The mint: ("mint", curve), created by the creator, owned by SPL Token.
+    // The mint: ("mint", curve), created by the creator, owned by SPL Token,
+    // even if someone sent SOL to its address first (see create_at_address).
     cpi_seed(0, "mint".as_ptr(), 4);
     cpi_seed(1, curve + ACC_KEY, 32);
     cpi_find_address(2, program_id);
     if !key_eq(CPI_ADDRESS, mint + ACC_KEY) {
         return WRONG_ADDRESS;
     }
-    store_u32(CPI_DATA, 0);
-    store_u64(CPI_DATA + 4, mint_lamports);
-    store_u64(CPI_DATA + 12, MINT_SIZE);
-    memcpy(CPI_DATA + 20, token + ACC_KEY, 32);
-    cpi_meta(0, creator + ACC_KEY, true, true);
-    cpi_meta(1, mint + ACC_KEY, true, true);
-    cpi_info(0, creator);
-    cpi_info(1, mint);
-    cpi_info(2, system);
-    if cpi_call(system + ACC_KEY, 2, 52, 3, 3) != 0 {
+    store_u64(CREATE_LAMPORTS, mint_lamports);
+    store_u64(CREATE_SPACE, MINT_SIZE);
+    if create_at_address(creator, mint, system, token + ACC_KEY, 3) != 0 {
         return CALL_FAILED;
     }
     // InitializeMint2 { decimals, mint_authority, freeze_authority: None }.

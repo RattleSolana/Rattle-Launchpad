@@ -1725,3 +1725,30 @@ fn a_creator_cannot_launch_under_their_own_config() {
     env.claim_platform(&ck, &config, &rec).unwrap();
     assert_eq!(env.lamports(&rec.pubkey()) + TX_FEE - before, bps_up(10 * SOL, 5000 + PLATFORM_BPS + MAX_CREATOR_BPS) - bps_down(10 * SOL, MAX_CREATOR_BPS));
 }
+
+/// Review finding 2: anyone who sees a curve's key before its launch lands
+/// sends SOL to its mint's address; creating the mint then failed, so
+/// that launch could never happen. The launch must go through anyway.
+#[test]
+fn a_prefunded_mint_address_does_not_block_a_launch() {
+    let mut env = Env::new();
+    let cr = funded(&mut env);
+    let griefer = env.user();
+    let curve_kp = Keypair::new();
+    let ck = curve_kp.pubkey();
+    env.blank(&ck, CURVE_SIZE);
+    let mint = env.mint(&ck);
+    // The least a transfer can leave there is rent-exempt for no data.
+    let lamports = env.svm.minimum_balance_for_rent_exemption(0);
+    let ix = transfer(&griefer.kp.pubkey(), &mint, lamports);
+    env.send(&[ix], &[&griefer.kp]).unwrap();
+    let p = Params::default();
+    let config = env.config;
+    let ix = env.launch_ix(&ck, &config, &cr.pubkey(), &p);
+    env.send(&[ix], &[&cr, &curve_kp]).unwrap();
+    let a = env.svm.get_account(&mint).unwrap();
+    assert_eq!((a.owner, a.data.len()), (token_program(), 82), "the mint exists");
+    let u = env.user();
+    env.buy(&u, &ck, SOL, 0).unwrap();
+    assert_books(&env, &ck, &p);
+}
