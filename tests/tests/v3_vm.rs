@@ -1365,7 +1365,48 @@ fn matrix(env: &mut Env, ix: &Instruction, alt: &Instruction, signers: &[&Keypai
         }
         assert!(env.send(&[bad], signers).is_err(), "{what}: account {i} duplicated");
     }
+    multisig_shaped(env, ix, signers, what);
     env.send(&[ix.clone()], signers).unwrap_or_else(|e| panic!("{what}: the real instruction: {e}"));
+}
+
+/// Each token account `ix` takes, replaced where it is by a token
+/// program's 355-byte Multisig whose bytes read like it (a Multisig's
+/// signer keys are the creator's to choose, and the mint's first bytes
+/// can be ground to fit `m`, `n` and the initialized flag), with the
+/// account type byte at 165 set to an account's. Where a wallet holds the
+/// account (the caller's to choose) the program refuses it itself as no
+/// token account; the rest, held by a program address, sit at addresses
+/// the programs derive and create at 165 bytes, and must still fail (the
+/// token program refuses them).
+fn multisig_shaped(env: &mut Env, ix: &Instruction, signers: &[&Keypair], what: &str) {
+    for i in 0..ix.accounts.len() {
+        let key = ix.accounts[i].pubkey;
+        if ix.accounts[..i].iter().any(|m| m.pubkey == key) {
+            continue;
+        }
+        let Some(real) = env.svm.get_account(&key) else { continue };
+        let token_owned = real.owner == token_program() || real.owner == token_2022();
+        let n = real.data.len();
+        if !token_owned || !(n == 165 || (n > 165 && real.data[165] == 2)) {
+            continue;
+        }
+        let real_data = real.data.clone();
+        let mut data = real.data[..165].to_vec();
+        data.resize(355, 0);
+        data[165] = 2;
+        let lamports = env.svm.minimum_balance_for_rent_exemption(355);
+        env.svm.set_account(key, Account { lamports, data, ..real.clone() }).unwrap();
+        let r = env.send(&[ix.clone()], signers);
+        env.svm.set_account(key, real).unwrap();
+        // (The CPMM's pool-creation fee account, held by a wallet, is at an
+        // address the CPMM fixes.)
+        let held_by_a_wallet = Address::try_from(&real_data[32..64]).unwrap().is_on_curve();
+        if held_by_a_wallet && key != cpmm_fee_receiver() {
+            expect_code(r, BAD_TOKEN_ACCOUNT, &format!("{what}: account {i} as a 355-byte Multisig"));
+        } else {
+            assert!(r.is_err(), "{what}: account {i} as a 355-byte Multisig succeeded");
+        }
+    }
 }
 
 /// Two launches on the same config, with fees to claim on both.
