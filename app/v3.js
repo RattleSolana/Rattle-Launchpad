@@ -495,12 +495,17 @@ async function showChart(o) {
     return;
   }
   $("chart-note").textContent = "Reading trades…";
-  if (!o.trades) {
+  // The public RPC rate-limits bursts: try a few times, waiting longer each time.
+  for (let i = 0; !o.trades; i++) {
     try {
       o.trades = await v3.fetchTrades(conn, o.curve.address, 60);
     } catch (e) {
-      if (open === o) $("chart-note").textContent = `Couldn't read trades: ${e.message}`;
-      return;
+      if (i >= 3) {
+        if (open === o) $("chart-note").textContent = `Couldn't read trades (${e.message.slice(0, 60)}): click Trades to try again`;
+        return;
+      }
+      if (open === o) $("chart-note").textContent = "Reading trades… (the RPC is busy, retrying)";
+      await new Promise((r) => setTimeout(r, 3_000 * 2 ** i));
     }
   }
   if (open !== o || chartKind !== "trades") return;

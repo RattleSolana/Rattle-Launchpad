@@ -166,7 +166,8 @@ try {
 
   await page.click('.tab[data-chart="trades"]');
   // The trades come from the transactions' logs; the RPC may index the latest a moment late.
-  await page.waitForFunction(() => /curve trades? ·/.test(document.getElementById("chart-note").textContent), { timeout: 60_000 });
+  await page.waitForFunction(() => /curve trades? ·/.test(document.getElementById("chart-note").textContent), { timeout: 150_000 })
+    .catch(async (e) => { throw new Error(`the trades chart: ${await text("chart-note")} (${e.message})`); });
   console.log("  chart:", await text("chart-note"));
   const dots = await count("#chart circle");
   await check(dots >= 4, `the trades chart shows ${dots} trades (of the first buy and four trades so far; the RPC may index the newest a moment late)`);
