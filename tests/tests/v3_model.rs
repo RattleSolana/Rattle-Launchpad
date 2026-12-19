@@ -5,88 +5,11 @@
 //!
 //! `V3_CASES` sets the number of random configs (default 300).
 
+use rattle_launchpad_tests::gen::*;
 use rattle_launchpad_tests::model::*;
-
-/// A small seeded generator (xorshift), so failures reproduce.
-pub struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        if n == 0 { 0 } else { self.next() % n }
-    }
-    fn range(&mut self, lo: u64, hi: u64) -> u64 {
-        lo + self.below(hi - lo + 1)
-    }
-    /// A number spread over orders of magnitude, in `1..=max`.
-    fn wide(&mut self, max: u64) -> u64 {
-        let bits = self.range(0, 63 - max.leading_zeros() as u64);
-        (self.next() >> (63 - bits)).clamp(1, max)
-    }
-}
 
 fn cases() -> u64 {
     std::env::var("V3_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(300)
-}
-
-/// A random valid config.
-fn random_config(rng: &mut Rng) -> Config {
-    loop {
-        let n = rng.range(1, 16) as usize;
-        let mut segments = Vec::new();
-        let mut end = 0u64;
-        for _ in 0..n {
-            let len = rng.wide(1 << 50);
-            end += len;
-            let vt = len + rng.wide(1 << 52);
-            let vq = rng.wide(1 << 40);
-            segments.push((end, vq, vt));
-        }
-        let fee_mode = [FeeMode::Fixed, FeeMode::Linear, FeeMode::Exponential][rng.below(3) as usize];
-        let fee_start_bps = rng.range(0, 5_000);
-        let fee_end_bps = if fee_mode == FeeMode::Fixed { fee_start_bps } else { rng.range(0, fee_start_bps) };
-        let dyn_max_bps = if rng.below(2) == 0 { 0 } else { rng.range(1, 2_000) };
-        let p = ConfigParams {
-            token_decimals: rng.range(6, 9),
-            total_supply: 0,
-            vest_amount: if rng.below(2) == 0 { 0 } else { rng.wide(1 << 50) },
-            vest_cliff: 0,
-            vest_duration: 0,
-            migration_fee_bps: rng.range(0, 1_000),
-            migration_creator_bps: rng.range(0, 10_000),
-            lp_creator_bps: rng.range(0, 10_000),
-            pool_fee_bps: rng.range(1, 1_000),
-            metadata_policy: rng.range(0, 2),
-            fee_mode,
-            fee_start_bps,
-            fee_end_bps,
-            fee_period: rng.range(1, 2_000),
-            fee_reduction_bps: rng.range(1, 9_999),
-            dyn_max_bps,
-            dyn_factor: rng.range(0, 100_000),
-            dyn_half_life: rng.range(1, 500),
-            creator_share_bps: rng.range(0, 10_000),
-            referral_share_bps: rng.range(0, 5_000),
-            segments,
-        };
-        let mut p = p;
-        if p.vest_amount > 0 {
-            p.vest_cliff = rng.range(0, 1_000);
-            p.vest_duration = rng.range(0, 10_000);
-        }
-        // Total supply: enough for sale + pool + vesting, plus some leftover.
-        p.total_supply = 1 << 62;
-        let Ok(c) = Config::new(p.clone()) else { continue };
-        let needed = c.sale_amount + c.pool_tokens + c.p.vest_amount;
-        p.total_supply = needed + rng.below(1 << 40);
-        if let Ok(c) = Config::new(p) {
-            return c;
-        }
-    }
 }
 
 #[test]
@@ -143,7 +66,7 @@ fn trading_is_path_independent_and_cannot_be_farmed() {
             match curve.trade(&c, kind, a, b, now, with_ref) {
                 Ok(t) => {
                     assert_eq!(t.creator + t.referral + t.platform, t.fee, "fees add up");
-                    assert!(t.tokens > 0 && t.quote > 0);
+                    assert!(t.tokens > 0 && (t.quote > 0 || curve.state == 1), "only the last buy may be free");
                     match kind {
                         Kind::BuyExactIn | Kind::BuyExactOut => {
                             paid_in += t.trader_buy_pays() as u128;

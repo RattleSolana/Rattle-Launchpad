@@ -370,11 +370,14 @@ impl Curve {
                 (s2, self.sold - s2, self.reserve - c.q(s2))
             }
         };
-        if tokens == 0 || quote == 0 {
+        let buy = matches!(kind, Kind::BuyExactIn | Kind::BuyExactOut);
+        // A trade must move tokens and quote, except the buy that completes
+        // the sale: the last tokens can cost nothing (the quote rounds to the
+        // threshold early), and refusing them would stop graduation forever.
+        if tokens == 0 || (quote == 0 && !(buy && new_sold == c.sale_amount)) {
             return Err(Error::ZeroAmount);
         }
         let fee = bps_up(quote, rate);
-        let buy = matches!(kind, Kind::BuyExactIn | Kind::BuyExactOut);
         match kind {
             Kind::BuyExactIn if quote + fee > a || tokens < b => return Err(Error::Slippage),
             Kind::BuyExactOut if quote + fee > b => return Err(Error::Slippage),
@@ -551,12 +554,16 @@ impl Pool {
         p.pending + share_of(self.acc - p.snapshot, p.shares)
     }
 
+    /// Claims a position's fees. Like every instruction, a failed claim
+    /// changes nothing (not even the position's snapshot).
     pub fn claim(&mut self, p: &mut Position) -> Result<u64> {
-        self.settle(p);
-        let paid = p.pending;
+        let mut settled = p.clone();
+        self.settle(&mut settled);
+        let paid = settled.pending;
         if paid == 0 {
             return Err(Error::NothingToClaim);
         }
+        *p = settled;
         p.pending = 0;
         self.fees_owed -= paid;
         Ok(paid)

@@ -49,11 +49,13 @@ not machine-checked yet (the prover run awaits a Linux build machine).
   platform's, which keep earning the pool's trading fees.
 * **Vesting.** An optional creator allocation unlocks linearly after
   graduation, after an optional cliff.
-* **Proof badge.** Each launch records the source hash compiled into the
-  program (SHA-256 of the program sources with the hash itself zeroed), so
-  the app can show which source a launch's program was built from and
-  check the deployed bytes against it with the rattle-svm WebAssembly
-  compiler.
+* **Proof badge.** Each launch records the source revision compiled into
+  the program: the git commit the build was made from (20 bytes, then 12
+  zero bytes), which the build writes into `source_hash()` in
+  `programs/v3/ids.rt` (zero in the repository). The app shows it and can
+  rebuild the program from that commit's sources with the rattle-svm
+  WebAssembly compiler, the same commit written in, and compare the bytes
+  with the deployed program.
 
 ## Units and rounding
 
@@ -214,7 +216,11 @@ so graduation moves exact amounts).
   tokens `s − s' ≤ max_tokens`; gets `g − fee ≥ want`.
 * When `s'` reaches `S`, state becomes 1 (sold out).
 
-A trade that moves no tokens or no quote fails with ZERO_AMOUNT.
+A trade that moves no tokens or no quote fails with ZERO_AMOUNT, with one
+exception: the buy that completes the sale may cost nothing. Q rounds up,
+so the curve can reach the threshold a few tokens before S; refusing those
+free tokens would leave the launch unable to sell out and graduate. Free
+tokens can't be sold for anything (Q is a function of s), so nothing leaks.
 
 ## Graduation
 
@@ -247,7 +253,7 @@ it when `duration = 0`).
 | Tag | Instruction | Accounts |
 |---:|---|---|
 | 0 | create_config(id, fee_recipient[32], leftover_receiver[32], 20 numbers (the config's settable fields, offsets 152..=328 except the computed ones, in order), n, 3·n numbers) | config w, partner w s, quote mint, system |
-| 1 | launch(name, symbol, uri, first_buy_max_in, first_buy_min_out) | curve w s, config, creator w s, mint w, authority, base vault w, quote vault w, quote mint, metadata w, system, token, metadata program; plus creator's quote and base token accounts w when first_buy_max_in > 0 |
+| 1 | launch(name_len, symbol_len, uri_len, name[32], symbol[16], uri[200]) | curve w s, config, creator w s, mint w, authority, base vault w, quote vault w, quote mint, metadata w, system, token, metadata program; plus the partner when the metadata policy is 2. The creator's first buy is a buy_exact_in later in the same transaction (their token account for the mint can only be made once launch has made the mint) |
 | 2 | buy_exact_in(max_in, min_out) | curve w, config, trader s, trader quote w, trader base w, base vault w, quote vault w, authority, token, [referrer quote w] |
 | 3 | buy_exact_out(amount, max_in) | same |
 | 4 | sell_exact_in(amount, min_out) | same |
