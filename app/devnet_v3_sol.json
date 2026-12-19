@@ -1,0 +1,75 @@
+{
+  "configId": 2,
+  "config": "6dcFw6bEUpdmHSfXW6UPBpXazSGieAummHhbhwCJ5aoQ",
+  "lastCurve": "EwRe6XfBGezvB71Ua7DoTwCooFN9sW4ndYfvhb9NZwkk",
+  "lastRun": [
+    {
+      "what": "create the SOL config",
+      "tx": "bH4xmWNUmYchF9LcBQsSM23xMSLGd3ngV3gwGfj57yGqetyA1drfTVP8WckkQxB6LsNshAsdyy4HQVrgoand7zu"
+    },
+    {
+      "what": "launch Rattle SOL 49913 with the creator's first buy of 0.001 SOL",
+      "tx": "5YtM8PpyunZ8HS2zrmweMiA6T4VMkQWFjRxhu5TjmUbBWZvTauKy1jspdTQA31LQdeWLPMfD7BZKkMgMGCEcPYtZ"
+    },
+    {
+      "what": "create the referrer's wrapped-SOL account",
+      "tx": "3FC9ioqcogzahC6rtHssdNRuZUw7sh9SMEybhxKnNQvZwyzJRro7tmoZHTGykjGykdomt5p1kqUxh3Q89gmqL28K"
+    },
+    {
+      "what": "buy exact in: 0.003 SOL, with a referrer",
+      "tx": "31qMLXmdieSbCQ1t2jt55xeqmgbd3mjBT793fn3eMe9P2ZGQ3nQKeLmTjdeZvpi3EXkxeECbkmVjKxxh7oLgFLnh"
+    },
+    {
+      "what": "buy exact out: 20,000,000 tokens",
+      "tx": "5wRd7i8r4AacfuGwUH16yeBRCWKytJFPfbhM8ZnuDiXPDduMT38ko8jdutrERC2Mc58SBGK5XDVqZmjmPHoa6Fif"
+    },
+    {
+      "what": "sell exact in: a third of the tokens",
+      "tx": "3atkVVG69LVkv2FfPXgNzT476c4wzyz3KqezRKGcnqQSVzrAW8xD92gR4QJEpmyx5xf6QX1PLEcwVDPRpRhXVN6u"
+    },
+    {
+      "what": "sell exact out: 0.0005 SOL",
+      "tx": "4rMpk5vsBqHLbvpaDyRxX4y5ozjSWfG5n2KxoZndJvMMTt4sjEcjn3n1CxSFfBdGqfCGuj77ifPBSQsPgm3e9eC9"
+    },
+    {
+      "what": "claim creator fees",
+      "tx": "5JapVB9ySHhHsYDeU65NBZ4WgygQXcVr1RyFfSFfXmfu3iivFy4BNp9scZEVdvXCvkWwYxvThFnAMkAgtNRxsirk"
+    },
+    {
+      "what": "claim platform fees",
+      "tx": "3thu6NWcLHKRMuBvTVnaFUtSpSn3w5649cN33wQD5SACJooHKSpMkzDtG5gbS1cmZzCJZnz669LkykMwjjMALDg2"
+    },
+    {
+      "what": "buy out the rest of the sale",
+      "tx": "2SdHhLYiNnLjitFJGiEMax7RQgGp6KhXAtEqooeaoPKtWGVmvmr1gHBXPUFyXoMUbP9uNJsBH9bfJth2pMFvWbr7"
+    },
+    {
+      "what": "graduate into the pool",
+      "tx": "2RGFaoP6cMKCrPySDSKhitH18k2RYnUxPgEfN5CN69Y8sAU4vmAW78t1wjAEbKSdkyJPQazrerexXcJdqA7RBNe"
+    },
+    {
+      "what": "pool: buy with 0.002 SOL",
+      "tx": "3UgqNgMgfGs5iaBawWVA4H8fN5tG6espU422VrKv43oWs3WGmvjULDzhUsb6LrDdRgSNSFePpRBLHDyAugAGBydd"
+    },
+    {
+      "what": "pool: sell 1,000,000 tokens",
+      "tx": "zwJXgSEDkifGaBWXafFZGAFG2k3EFj6Yfv3d8omaxqmoPD61PpAaqyQdN4DByikYEmYkmuzrunX9Ai3T8kzhLqL"
+    },
+    {
+      "what": "pool: add liquidity, 0.001 SOL",
+      "tx": "4c4K1hxLAoK2vGTykRAzSCrEzwmRcEpN6ZJkGmubWtpMcy9C6H6ZQ1s2FngK1ctL6Qs5Hrrfa7iywAbcZ2Pp8oRW"
+    },
+    {
+      "what": "pool: remove half of it",
+      "tx": "koD9Tm1uTjhwik53Jczv7dYKSkGk2vH6vPDJ9MShRvjE3CnRzjBzKbMKYyYwaqqSsHvq4uLNcBXkEUQfZvuYyE6"
+    },
+    {
+      "what": "pool: the creator's locked liquidity claims its fees",
+      "tx": "2AF6RDXDPa9v6ZWgabXZ7Dk9u9VEH6BV371JxfBfDajLsi8gojBspFj7CNhetCeZbY8MU3BoDSX7jwXmHKE3csHo"
+    },
+    {
+      "what": "pool: the platform's locked liquidity claims its fees",
+      "tx": "3NfkoUoNsUuXeFHhPmBpQWKjiDk5aYSgdVsfYc6zvMHxnDzvSBRsp6Axpim6iaATr4VNpLhX3LPAaNUWGCMp4cm2"
+    }
+  ]
+}

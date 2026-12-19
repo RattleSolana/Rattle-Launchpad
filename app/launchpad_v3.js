@@ -410,6 +410,7 @@ export async function launchTx(conn, creator, config, meta, firstBuy) {
     addAll(tx, wrapIfNative(creator, config.quoteMint, firstBuy.maxIn));
     tx.add(tradeIx({ ...k, config: config.address }, creator, KIND.buyExactIn, firstBuy.maxIn, firstBuy.minOut,
       ata(creator, config.quoteMint), ata(creator, k.mint), null));
+    if (config.quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(ata(creator, NATIVE_MINT), creator));
   }
   return { tx, curve, keys: k };
 }
