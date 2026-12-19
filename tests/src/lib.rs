@@ -34,6 +34,41 @@ pub fn source_sha256() -> [u8; 32] {
 /// whole build: the app's "verify this program" does the same in the
 /// browser with the same commit's sources.
 pub fn compile_v3(root: &str, revision: &[u8; 32]) -> Vec<u8> {
+    compile_v3_for(root, revision, Cluster::Devnet)
+}
+
+/// Which cluster's Raydium CPMM a build names. `ids.rt` holds devnet's;
+/// a mainnet build swaps in mainnet's program id and create-pool fee
+/// receiver and changes nothing else (the launchpad's and the pool's own
+/// ids are the deployer's keys, and stay as they are here).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cluster {
+    Devnet,
+    Mainnet,
+}
+
+/// Raydium CPMM's program id and create-pool fee receiver on each cluster
+/// (base58), as `ids.rt` names them for devnet; docs/MAINNET-RUNBOOK.md
+/// says where the mainnet ones come from.
+pub const CPMM_DEVNET: (&str, &str) = ("DRaycpLY18LhpbydsBWbVJtxpNv9oXPgjRSfpF2bWpYb", "3oE58BKVt8KuYkGxx8zBojugnymWmBiyafWgMrnb6eYy");
+pub const CPMM_MAINNET: (&str, &str) = ("CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C", "DNXgeM9EiiaAbaWvwjHj9fQQLAX5ZsfHyvmYUNRAdNC8");
+
+impl Cluster {
+    /// (program id, create-pool fee receiver) as 32 bytes each.
+    pub fn cpmm(self) -> ([u8; 32], [u8; 32]) {
+        let (p, f) = match self {
+            Cluster::Devnet => CPMM_DEVNET,
+            Cluster::Mainnet => CPMM_MAINNET,
+        };
+        let key = |s: &str| -> [u8; 32] { s.parse::<solana_address::Address>().unwrap().to_bytes() };
+        (key(p), key(f))
+    }
+}
+
+/// `compile_v3` for a cluster: on mainnet, `cpmm_program_id()` and
+/// `cpmm_fee_receiver()` in `ids.rt` name mainnet's CPMM. Each devnet
+/// value must be in `ids.rt` exactly once.
+pub fn compile_v3_for(root: &str, revision: &[u8; 32], cluster: Cluster) -> Vec<u8> {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../programs/v3");
     let zero = format!("pub fn source_hash() -> u64 {{\n    b\"{}\"", byte_literal(&[0u8; 32]));
     let filled = format!("pub fn source_hash() -> u64 {{\n    b\"{}\"", byte_literal(revision));
@@ -44,7 +79,16 @@ pub fn compile_v3(root: &str, revision: &[u8; 32]) -> Vec<u8> {
         if name == "ids.rt" {
             assert_eq!(src.matches(&zero).count(), 1, "ids.rt must hold the zero source hash");
             assert_eq!(src.matches(&zero_sha).count(), 1, "ids.rt must hold the zero source sha256");
-            return Some(src.replace(&zero, &filled).replace(&zero_sha, &filled_sha));
+            let mut src = src.replace(&zero, &filled).replace(&zero_sha, &filled_sha);
+            if cluster == Cluster::Mainnet {
+                let (dev, main) = (Cluster::Devnet.cpmm(), Cluster::Mainnet.cpmm());
+                for (d, m) in [(dev.0, main.0), (dev.1, main.1)] {
+                    let d = format!("b\"{}\"", byte_literal(&d));
+                    assert_eq!(src.matches(&d).count(), 1, "ids.rt must name each devnet CPMM value once");
+                    src = src.replace(&d, &format!("b\"{}\"", byte_literal(&m)));
+                }
+            }
+            return Some(src);
         }
         Some(src)
     };

@@ -20,20 +20,22 @@ These aren't done, and each one blocks a mainnet deploy:
    (rattlec v0.4.0, `f8f0eee`, pinned in `tests/Cargo.toml`) and the tests.
    Fix what they find, have the fixes reviewed, and deploy the commit they
    signed off.
-2. **A mainnet ids commit.** [`programs/v3/ids.rt`](../programs/v3/ids.rt)
-   names the devnet programs it depends on. A mainnet build changes these
-   values and nothing else:
-   - the launchpad's and the pool's own ids (new program keypairs,
-     generated offline);
-   - `cpmm_program_id()`: `CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C`;
-   - `cpmm_fee_receiver()`: `DNXgeM9EiiaAbaWvwjHj9fQQLAX5ZsfHyvmYUNRAdNC8`.
-
-   SPL Token, Token Metadata, Associated Token and the system program have
-   the same ids on both clusters. The tests load Raydium CPMM at its
-   devnet id from devnet fixtures, so the mainnet build needs a test that
-   it differs from the tested build only in those constants: compile both
-   and compare, as `compile_v3` already does when it substitutes the two
-   v3 ids. That test isn't written yet.
+2. **The launchpad's and the pool's own mainnet ids** (new program
+   keypairs, generated offline: the user's decision) go into
+   [`programs/v3/ids.rt`](../programs/v3/ids.rt) in a commit of their own.
+   *Done:* Raydium CPMM's mainnet values. `V3_CLUSTER=mainnet cargo run
+   --release --example build` names `CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C`
+   and its fee receiver `DNXgeM9EiiaAbaWvwjHj9fQQLAX5ZsfHyvmYUNRAdNC8` in
+   place of devnet's (`compile_v3_for`), and nothing else changes:
+   `tests/tests/v3_mainnet.rs` checks that every differing byte lies
+   inside those two constants and that putting devnet's back gives the
+   devnet build. Every CPMM VM test also runs on the mainnet build against
+   mainnet's CPMM program and AmmConfig 0, dumped read-only by
+   `fetch-fixtures.sh`. Raydium's program refuses to run at another id
+   (Anchor's DeclaredProgramIdMismatch, 4100, tried), so the devnet binary
+   can't stand in. Mainnet's AmmConfig 0 has a creator fee of 500 per
+   million (devnet's has 2,500). SPL Token, Token Metadata, Associated
+   Token and the system program have the same ids on both clusters.
 3. **A first-deploy tool.** [`app/scripts/upgrade.mjs`](../app/scripts/upgrade.mjs)
    only upgrades a program that already exists, and it is devnet only. The
    Solana CLI's deploy couldn't parse these ELFs when it was tried.
