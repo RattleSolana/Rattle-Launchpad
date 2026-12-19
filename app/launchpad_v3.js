@@ -105,6 +105,9 @@ export function poolKeys(mint) {
     quoteVault: pda([enc("quote"), p], POOL_PROGRAM_ID),
     creatorPosition: pda([enc("locked-creator"), p], POOL_PROGRAM_ID),
     platformPosition: pda([enc("locked-platform"), p], POOL_PROGRAM_ID),
+    lpState: pda([enc("lp-state"), p], POOL_PROGRAM_ID),
+    lpMint: pda([enc("lp"), p], POOL_PROGRAM_ID),
+    stakeVault: pda([enc("staked"), p], POOL_PROGRAM_ID),
   };
 }
 
@@ -152,7 +155,15 @@ export function decodeCurve(data, address) {
     state: Number(u64(data, 168)), launchSlot: u64(data, 176), vol: u64(data, 184), volSlot: u64(data, 192),
     graduationSlot: u64(data, 200), vestClaimed: u64(data, 208), pool: key(data, 248),
     creatorBaseFees: u64(data, 280), platformBaseFees: u64(data, 288),
+    sourceSha256: data.slice(296, 328),
   };
+}
+
+/** The sha256 of its program's sources a launch recorded (hex), or null (launches before it was recorded). */
+export function sourceSha256(curve) {
+  const h = curve.sourceSha256;
+  if (!h || h.every((b) => b === 0)) return null;
+  return [...h].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 export function decodePool(data, address) {
@@ -162,7 +173,22 @@ export function decodePool(data, address) {
     curve: key(data, 8), baseMint: key(data, 40), quoteMint: key(data, 72), creator: key(data, 104), feeRecipient: key(data, 136),
     quote: u64(data, 168), base: u64(data, 176), shares: u64(data, 184), feeBps: u64(data, 192),
     acc: (u64(data, 208) << 64n) | u64(data, 200), feesOwed: u64(data, 216),
+    lpEnabled: data[249] !== 0,
   };
+}
+
+/** A pool's LP state (once LP tokens are enabled): shares staked, and the fee index last swept. */
+export function decodeLpState(data) {
+  if (!data || data.length < 96 || u64(data, 0) !== 0x0000_3356_5350_4c52n) return null;
+  return { pool: key(data, 8), staked: u64(data, 40), mark: (u64(data, 56) << 64n) | u64(data, 48) };
+}
+
+/** What `lp` LP tokens redeem for now, after the sweep the burn would do. */
+export function quoteRemoveLp(pool, lpState, lp) {
+  const unstaked = pool.shares - lpState.staked;
+  const swept = ((pool.acc - lpState.mark) * unstaked) >> 64n;
+  const quote = pool.quote + swept;
+  return { quote: (lp * quote) / pool.shares, base: (lp * pool.base) / pool.shares };
 }
 
 export function decodePosition(data, address) {
@@ -540,6 +566,50 @@ export function poolClaimTx(mint, quoteMint, position, owner) {
     ix(POOL_PROGRAM_ID, [w(p.pool), w(position), rs(owner), w(to), w(p.quoteVault), r(p.authority), r(TOKEN_PROGRAM_ID)], bytes(4)));
   if (quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(to, owner));
   return tx;
+}
+
+// ------------------------------------------------------------- LP tokens
+
+/** Turns a pool's liquidity into SPL LP tokens (once per pool; anyone may). */
+export function enableLpTx(mint, payer) {
+  const p = poolKeys(mint);
+  return new Transaction().add(ix(POOL_PROGRAM_ID, [w(p.pool), w(p.lpState), w(p.lpMint), w(p.stakeVault), r(p.authority),
+    ws(payer), r(SystemProgram.programId), r(TOKEN_PROGRAM_ID)], bytes(5)));
+}
+
+/** Adds liquidity for LP tokens, into the owner's associated LP account. */
+export function addLiquidityLpTx(mint, quoteMint, owner, maxQuote, maxBase, minLp) {
+  const p = poolKeys(mint);
+  const tx = new Transaction().add(createAtaIx(owner, owner, quoteMint), createAtaIx(owner, owner, p.lpMint));
+  addAll(tx, wrapIfNative(owner, quoteMint, maxQuote));
+  tx.add(ix(POOL_PROGRAM_ID, [w(p.pool), w(p.lpState), w(p.lpMint), rs(owner), w(ata(owner, quoteMint)), w(ata(owner, mint)),
+    w(ata(owner, p.lpMint)), w(p.baseVault), w(p.quoteVault), r(p.authority), r(TOKEN_PROGRAM_ID)], bytes(6, maxQuote, maxBase, minLp)));
+  if (quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(ata(owner, quoteMint), owner));
+  return tx;
+}
+
+/** Burns LP tokens for their share of the reserves. */
+export function removeLiquidityLpTx(mint, quoteMint, owner, lp, minQuote, minBase) {
+  const p = poolKeys(mint);
+  const tx = new Transaction().add(createAtaIx(owner, owner, quoteMint), createAtaIx(owner, owner, mint));
+  tx.add(ix(POOL_PROGRAM_ID, [w(p.pool), w(p.lpState), w(p.lpMint), rs(owner), w(ata(owner, p.lpMint)), w(ata(owner, quoteMint)),
+    w(ata(owner, mint)), w(p.baseVault), w(p.quoteVault), r(p.authority), r(TOKEN_PROGRAM_ID)], bytes(7, lp, minQuote, minBase)));
+  if (quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(ata(owner, quoteMint), owner));
+  return tx;
+}
+
+/** Stakes LP tokens into the owner's position, to earn their whole share of fees. */
+export function stakeTx(mint, owner, lp) {
+  const p = poolKeys(mint);
+  return new Transaction().add(ix(POOL_PROGRAM_ID, [w(p.pool), w(p.lpState), w(positionAddress(p.pool, owner)), ws(owner),
+    w(ata(owner, p.lpMint)), w(p.stakeVault), r(SystemProgram.programId), r(TOKEN_PROGRAM_ID)], bytes(8, lp)));
+}
+
+/** Unstakes LP tokens from the owner's position. */
+export function unstakeTx(mint, owner, lp) {
+  const p = poolKeys(mint);
+  return new Transaction().add(createAtaIx(owner, owner, p.lpMint), ix(POOL_PROGRAM_ID, [w(p.pool), w(p.lpState),
+    w(positionAddress(p.pool, owner)), rs(owner), w(ata(owner, p.lpMint)), w(p.stakeVault), r(p.authority), r(TOKEN_PROGRAM_ID)], bytes(9, lp)));
 }
 
 // --------------------------------------------------------- SPL helpers

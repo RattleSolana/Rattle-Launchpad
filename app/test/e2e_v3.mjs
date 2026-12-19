@@ -8,6 +8,8 @@
 //     graduate, verify the program and see the badge;
 //   pool page: price, liquidity and the locked positions, trade in the
 //     pool, claim the locked liquidity's fees;
+//   LP tokens: enable them on the pool, add liquidity for LP, stake it,
+//     unstake it and burn it;
 //   dashboard: the launch listed with its rewards, the vesting timeline,
 //     and the vested tokens claimed from there. The
 // wallet is a stand-in with Phantom's interface that signs in Node with a
@@ -212,6 +214,28 @@ try {
   await check(/claimable fees [1-9]|claimable fees 0\.\d*[1-9]/.test((await page.$$eval(".position.mine", (els) => els.map((e) => e.textContent))).join(" ")), "your locked position has fees to claim");
   await page.click("#claim-lp");
   await waitFor("Claim liquidity fees: done");
+
+  step("LP tokens");
+  await page.waitForSelector("#lp-enable-line:not([hidden])");
+  await page.click("#lp-enable");
+  await waitFor("Enable LP tokens: done");
+  await page.waitForFunction(() => /LP tokens in all/.test(document.getElementById("p-state").textContent), { timeout: 60_000 });
+  await check(/staked, the locked liquidity's included/.test(await text("p-state")), "the pool counts its LP, staked included");
+  await page.$eval("#lp-quote", (e) => (e.value = "5"));
+  await page.click("#lp-add");
+  await waitFor("Add liquidity: done");
+  await page.waitForSelector("#lp-stake:not([hidden])", { timeout: 60_000 });
+  await check(/LP tokens/.test(await text("lp-mine")), `the LP tokens are yours: ${await text("lp-mine")}`);
+  await page.click("#lp-stake");
+  await waitFor("Stake LP: done");
+  await page.waitForSelector("#lp-unstake:not([hidden])", { timeout: 60_000 });
+  await page.click("#lp-unstake");
+  await waitFor("Unstake LP: done");
+  await page.waitForSelector("#lp-remove:not([hidden])", { timeout: 60_000 });
+  await page.click("#lp-remove");
+  await waitFor("Remove liquidity: done");
+  await page.waitForFunction(() => document.getElementById("lp-remove").hidden, { timeout: 60_000 });
+  await check(true, "LP added, staked, unstaked and burned through the page");
 
   step("dashboard");
   await page.evaluate(() => document.getElementById("close").click());

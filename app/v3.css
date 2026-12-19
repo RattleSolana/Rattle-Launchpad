@@ -119,3 +119,8 @@ dialog { width: min(760px, 96vw); max-height: 94vh; }
 .detail-title { flex: 1; min-width: 0; }
 .detail-title h2 { overflow-wrap: anywhere; }
 #d-avatar .avatar { width: 48px; height: 48px; border-radius: 12px; }
+.lp-actions { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+#lp-enable-line .muted { min-width: 0; }
+.badge.sha { font-variant-numeric: tabular-nums; }
+.badge.sha.ok { color: var(--accent, #6ee7a8); border-color: currentColor; }
+.badge.sha.bad { color: #f87171; border-color: currentColor; }

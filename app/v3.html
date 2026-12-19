@@ -190,7 +190,12 @@
       <div class="positions" id="p-positions"></div>
       <div class="line"><span>Add liquidity: up to <input id="lp-quote" class="inline" inputmode="decimal" placeholder="quote"></span>
         <button id="lp-add" class="btn">Add</button></div>
-      <div class="line"><span id="lp-mine"></span><button id="lp-remove" class="btn" hidden>Remove all</button></div>
+      <div class="line"><span id="lp-mine"></span><span class="lp-actions">
+        <button id="lp-stake" class="btn" hidden>Stake all</button>
+        <button id="lp-unstake" class="btn" hidden>Unstake all</button>
+        <button id="lp-remove" class="btn" hidden>Remove all</button></span></div>
+      <div class="line" id="lp-enable-line" hidden><span class="muted">Liquidity here is position accounts. LP tokens make it a transferable SPL token (once per pool; anyone may, for about 0.004 SOL of rent).</span>
+        <button id="lp-enable" class="btn">Enable LP tokens</button></div>
     </div>
 
     <div class="fees" id="dashboard">

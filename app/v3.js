@@ -6,7 +6,7 @@
 
 import { Connection, PublicKey } from "@solana/web3.js";
 import * as v3 from "./launchpad_v3.js";
-import { sourcesAt, verify } from "./verify_v3.js";
+import { rawSourcesAt, sourceSha256, sourcesAt, verify } from "./verify_v3.js";
 import * as charts from "./charts.js";
 
 const params = new URLSearchParams(location.search);
@@ -459,6 +459,7 @@ async function showDetail(address) {
   $("verify").hidden = !commit;
   $("verify-result").textContent = "";
   showVerified(commit);
+  checkSourceHash(open, commit);
 
   pool = null;
   if (curve.state === 2) {
@@ -565,6 +566,32 @@ function showVerified(commit) {
   $("d-badge").append(Object.assign(document.createElement("span"), { className: "badge verified", textContent: "✓ source verified", title: kept }));
 }
 
+// The sha256 of its program's sources a launch recorded, recomputed from
+// the repository's files at the recorded commit: a match shows a badge.
+async function checkSourceHash(o, commit) {
+  document.querySelector("#d-badge .sha")?.remove();
+  const recorded = v3.sourceSha256(o.curve);
+  if (!recorded || !commit) return;
+  const badge = Object.assign(document.createElement("span"), { className: "badge sha", textContent: "sha256 …" });
+  badge.title = `This launch's program recorded the sha256 of its sources: ${recorded}. Checking it against the repository at ${commit.slice(0, 10)}…`;
+  $("d-badge").append(badge);
+  try {
+    const key = `sha:${commit}`;
+    const computed = sessionStorage.getItem(key) ?? (await sourceSha256(await rawSourcesAt(commit)));
+    sessionStorage.setItem(key, computed);
+    if (open !== o) return;
+    const same = computed === recorded;
+    badge.classList.add(same ? "ok" : "bad");
+    badge.textContent = same ? `✓ sha256 ${recorded.slice(0, 8)}` : "✗ sha256 differs";
+    badge.title = same
+      ? `The sha256 of the program's sources this launch recorded (${recorded}) matches the repository's programs/v3 at commit ${commit}.`
+      : `Recorded ${recorded}; the repository at ${commit} hashes to ${computed}.`;
+  } catch (e) {
+    badge.textContent = "sha256 unchecked";
+    badge.title = `Couldn't fetch the sources: ${e.message}`;
+  }
+}
+
 $("share").onclick = async () => {
   try {
     await navigator.clipboard.writeText(location.href);
@@ -612,7 +639,13 @@ async function refreshWallet() {
     $("p-price").textContent = priceText(c, (Number(pool.quote) / Number(pool.base)) * scale);
     $("p-liq").textContent = `${quoteText(c, pool.quote)} + ${charts.compact(Number(pool.base) / 10 ** Number(c.tokenDecimals))} ${open.symbol}`;
     $("p-fee").textContent = pct(pool.feeBps);
-    $("p-state").textContent = `${pool.shares.toLocaleString()} shares in all. Fees accrue to every position, locked or not, by its shares.`;
+    const lpState = pool.lpEnabled ? v3.decodeLpState((await conn.getAccountInfo(pk.lpState))?.data) : null;
+    if (open !== o) return;
+    o.lpState = lpState;
+    $("p-state").textContent = lpState
+      ? `${pool.shares.toLocaleString()} LP tokens in all (mint ${short(pk.lpMint.toBase58())}), ${lpState.staked.toLocaleString()} staked, the locked liquidity's included. Staked LP earns its share of every fee; unstaked LP's fees go into the reserve, shared by all LP.`
+      : `${pool.shares.toLocaleString()} shares in all. Fees accrue to every position, locked or not, by its shares.`;
+    $("lp-enable-line").hidden = !!lpState || !me;
     const positions = await conn.getMultipleAccountsInfo([pk.creatorPosition, pk.platformPosition, me ? v3.positionAddress(pk.pool, me) : pk.pool]);
     if (open !== o) return;
     const [cp, pp, mine] = positions.map((a, i) => v3.decodePosition(a?.data, [pk.creatorPosition, pk.platformPosition, me ? v3.positionAddress(pk.pool, me) : null][i]));
@@ -645,8 +678,18 @@ async function refreshWallet() {
     $("d-lpfees").textContent = fees.length ? fees.join(" + ") : `${quoteText(c, cp ? v3.claimable(pool, cp) : 0n)} creator, ${quoteText(c, pp ? v3.claimable(pool, pp) : 0n)} platform`;
     $("claim-lp").hidden = !o.lpClaims.length;
     o.myShares = mine && !mine.locked ? mine.shares : 0n;
-    $("lp-mine").textContent = o.myShares > 0n ? `Your liquidity: ${o.myShares.toLocaleString()} shares` : "";
-    $("lp-remove").hidden = !(o.myShares > 0n);
+    o.myLp = lpState && me ? ((await conn.getAccountInfo(v3.ata(me, pk.lpMint)))?.data?.readBigUInt64LE(64) ?? 0n) : 0n;
+    if (open !== o) return;
+    if (lpState) {
+      const parts = [o.myLp > 0n ? `${o.myLp.toLocaleString()} LP tokens` : "", o.myShares > 0n ? `${o.myShares.toLocaleString()} staked` : ""].filter(Boolean);
+      $("lp-mine").textContent = parts.length ? `Your liquidity: ${parts.join(", ")}` : "";
+    } else {
+      $("lp-mine").textContent = o.myShares > 0n ? `Your liquidity: ${o.myShares.toLocaleString()} shares` : "";
+    }
+    $("lp-stake").hidden = !(lpState && o.myLp > 0n);
+    $("lp-unstake").hidden = !(lpState && o.myShares > 0n);
+    $("lp-remove").hidden = lpState ? !(o.myLp > 0n) : !(o.myShares > 0n);
+    $("lp-remove").textContent = lpState ? "Burn LP for its share" : "Remove all";
     $("lp-add").disabled = !me;
   }
 }
@@ -820,14 +863,33 @@ $("lp-add").onclick = async () => {
   if (!q) return toast("How much quote to add?", null, true);
   // Base in proportion, rounded up, with 1% room; the program takes only what the shares need.
   const base = (q * pool.base * 101n) / (pool.quote * 100n) + 1n;
-  if (await send(v3.addLiquidityTx(o.keys.mint, c.quoteMint, wallet.publicKey, q, base, 1n), "Add liquidity")) await reshow(o);
+  const tx = o.lpState
+    ? v3.addLiquidityLpTx(o.keys.mint, c.quoteMint, wallet.publicKey, q, base, 1n)
+    : v3.addLiquidityTx(o.keys.mint, c.quoteMint, wallet.publicKey, q, base, 1n);
+  if (await send(tx, "Add liquidity")) await reshow(o);
 };
 $("lp-remove").onclick = async () => {
   const o = open;
   if (!o) return;
-  if (await send(v3.removeLiquidityTx(o.keys.mint, o.config.quoteMint, wallet.publicKey, o.myShares, 0n, 0n), "Remove liquidity")) {
-    await reshow(o);
-  }
+  const tx = o.lpState
+    ? v3.removeLiquidityLpTx(o.keys.mint, o.config.quoteMint, wallet.publicKey, o.myLp, 0n, 0n)
+    : v3.removeLiquidityTx(o.keys.mint, o.config.quoteMint, wallet.publicKey, o.myShares, 0n, 0n);
+  if (await send(tx, "Remove liquidity")) await reshow(o);
+};
+$("lp-enable").onclick = async () => {
+  const o = open;
+  if (!o) return;
+  if (await send(v3.enableLpTx(o.keys.mint, wallet.publicKey), "Enable LP tokens")) await reshow(o);
+};
+$("lp-stake").onclick = async () => {
+  const o = open;
+  if (!o) return;
+  if (await send(v3.stakeTx(o.keys.mint, wallet.publicKey, o.myLp), "Stake LP")) await reshow(o);
+};
+$("lp-unstake").onclick = async () => {
+  const o = open;
+  if (!o) return;
+  if (await send(v3.unstakeTx(o.keys.mint, wallet.publicKey, o.myShares), "Unstake LP")) await reshow(o);
 };
 
 // --------------------------------------------------------------- dashboard
