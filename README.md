@@ -146,7 +146,9 @@ that loads sBPF v3 programs (Agave 4.x, tested with 4.5.0-rc.1; set
 `SOLANA_TEST_VALIDATOR` if it isn't on your PATH), plus the solana CLI,
 cargo, node and Chrome. `COMMIT=<sha>` picks the programs' commit; the
 default is the freeze candidate. The page itself takes `?rpc=<url>&state=<file>.json`
-for a local cluster.
+for a local cluster. GitHub Actions runs it on every push to main, and by
+hand ([`e2e-local.yml`](.github/workflows/e2e-local.yml)), with Agave's
+release tarball pinned by its sha256 and no secrets.
 
 The holder-rewards steps of the browser test (`HOLDERS=1`, or
 `ONLY=holders`) create a config with a holders' share, launch on it,
