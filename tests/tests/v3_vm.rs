@@ -9,6 +9,7 @@
 
 use litesvm::LiteSVM;
 use rattle_launchpad_tests::compile_v3;
+use rattle_launchpad_tests::fixtures;
 use rattle_launchpad_tests::gen::*;
 use rattle_launchpad_tests::model::{self, Config, ConfigParams, FeeMode, Kind};
 use solana_account::Account;
@@ -23,6 +24,9 @@ use std::sync::OnceLock;
 
 const SOL: u64 = 1_000_000_000;
 const CURVE_SIZE: usize = 384;
+/// The curve's pool address, once graduated.
+const CURVE_POOL: usize = 248;
+const BURN_LP_BIT: u64 = 128;
 const SOURCE_HASH: [u8; 32] = *b"0123456789abcdef0123456789abcdef";
 
 // Error codes (programs/v3/cpi.rt).
@@ -37,6 +41,8 @@ const NOT_GRADUATED: u32 = 27;
 const NOTHING_TO_CLAIM: u32 = 28;
 const LOCKED: u32 = 29;
 const BAD_PARAMS: u32 = 18;
+const WRONG_CONFIG: u32 = 19;
+const WRONG_PROGRAM: u32 = 20;
 
 fn cases() -> u64 {
     std::env::var("V3_VM_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
@@ -274,6 +280,10 @@ impl Env {
         let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/mpl_token_metadata.so");
         assert!(std::path::Path::new(fixture).exists(), "missing {fixture}: run tests/fetch-fixtures.sh");
         svm.add_program_from_file(metadata_program(), fixture).unwrap();
+        // Raydium CPMM, its AmmConfig 0 and create-pool fee receiver (devnet).
+        svm.add_program_from_file(cpmm_id(), fixtures::program_path("raydium_cpmm.so")).unwrap();
+        svm.set_account(amm_config_address(0), fixtures::account("cpmm_amm_config_0.json")).unwrap();
+        svm.set_account(cpmm_fee_receiver(), fixtures::account("cpmm_create_pool_fee.json")).unwrap();
         let partner = Keypair::new();
         let recipient = Keypair::new();
         let leftover = Keypair::new();
@@ -632,6 +642,7 @@ fn simple_params() -> ConfigParams {
         creator_share_bps: 3_000,
         referral_share_bps: 2_000,
         segments,
+        cpmm: None,
     };
     p.total_supply = 1 << 62;
     let c = Config::new(p.clone()).unwrap();
@@ -2831,4 +2842,478 @@ fn the_accumulator_aborts_rather_than_wraps() {
     let r = env.trade(&l, Kind::BuyExactIn, &t, c.threshold / 10, 0, None);
     assert!(r.is_err(), "a trade that would wrap the accumulator aborts");
     assert!(code(&r).is_none(), "by the checked arithmetic (no custom code): {r:?}");
+}
+
+// ------------------------------------------------- graduation to Raydium CPMM
+//
+// SPEC-v3, Graduation to Raydium CPMM: the real CPMM program and devnet
+// accounts (tests/fetch-fixtures.sh).
+
+fn cpmm_id() -> Address {
+    Address::from_str("DRaycpLY18LhpbydsBWbVJtxpNv9oXPgjRSfpF2bWpYb").unwrap()
+}
+fn cpmm_fee_receiver() -> Address {
+    Address::from_str("3oE58BKVt8KuYkGxx8zBojugnymWmBiyafWgMrnb6eYy").unwrap()
+}
+fn ata_program() -> Address {
+    Address::from_str("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL").unwrap()
+}
+fn amm_config_address(index: u16) -> Address {
+    pda(&[b"amm_config", &index.to_be_bytes()], &cpmm_id())
+}
+fn ata(owner: &Address, mint: &Address) -> Address {
+    pda(&[owner.as_ref(), token_program().as_ref(), mint.as_ref()], &ata_program())
+}
+
+/// CPMM's accounts for a launch's pool on AmmConfig `index`.
+#[derive(Clone, Copy, Debug)]
+struct CpmmKeys {
+    amm_config: Address,
+    authority: Address,
+    pool: Address,
+    lp_mint: Address,
+    lp_account: Address,
+    mint0: Address,
+    mint1: Address,
+    vault0: Address,
+    vault1: Address,
+    observation: Address,
+}
+
+fn cpmm_keys(l: &Launch, quote_mint: &Address, index: u16) -> CpmmKeys {
+    let amm_config = amm_config_address(index);
+    let (mint0, mint1) = if l.mint.as_ref() < quote_mint.as_ref() { (l.mint, *quote_mint) } else { (*quote_mint, l.mint) };
+    let pool = pda(&[b"pool", amm_config.as_ref(), mint0.as_ref(), mint1.as_ref()], &cpmm_id());
+    let lp_mint = pda(&[b"pool_lp_mint", pool.as_ref()], &cpmm_id());
+    CpmmKeys {
+        amm_config,
+        authority: pda(&[b"vault_and_lp_mint_auth_seed"], &cpmm_id()),
+        pool,
+        lp_mint,
+        lp_account: ata(&l.authority, &lp_mint),
+        mint0,
+        mint1,
+        vault0: pda(&[b"pool_vault", pool.as_ref(), mint0.as_ref()], &cpmm_id()),
+        vault1: pda(&[b"pool_vault", pool.as_ref(), mint1.as_ref()], &cpmm_id()),
+        observation: pda(&[b"observation", pool.as_ref()], &cpmm_id()),
+    }
+}
+
+fn cpmm_params(index: u16, burn_lp: bool) -> ConfigParams {
+    let mut p = simple_params();
+    p.pool_fee_bps = 0;
+    p.cpmm = Some(model::Cpmm { amm_config_index: index, burn_lp });
+    p
+}
+
+impl Env {
+    fn graduate_cpmm_ix(&self, l: &Launch, payer: &Address, leftover_account: &Address, k: &CpmmKeys) -> Instruction {
+        ix(launchpad_id(), words(17, &[]), vec![
+            AccountMeta::new(l.curve, false),
+            AccountMeta::new_readonly(l.config, false),
+            AccountMeta::new(*payer, true),
+            AccountMeta::new_readonly(l.mint, false),
+            AccountMeta::new(l.authority, false),
+            AccountMeta::new(l.base_vault, false),
+            AccountMeta::new(l.quote_vault, false),
+            AccountMeta::new_readonly(self.quote_mint, false),
+            AccountMeta::new(*leftover_account, false),
+            AccountMeta::new_readonly(token_program(), false),
+            AccountMeta::new_readonly(system_program(), false),
+            AccountMeta::new_readonly(cpmm_id(), false),
+            AccountMeta::new_readonly(k.amm_config, false),
+            AccountMeta::new_readonly(k.authority, false),
+            AccountMeta::new(k.pool, false),
+            AccountMeta::new(k.lp_mint, false),
+            AccountMeta::new(k.lp_account, false),
+            AccountMeta::new(k.vault0, false),
+            AccountMeta::new(k.vault1, false),
+            AccountMeta::new(cpmm_fee_receiver(), false),
+            AccountMeta::new(k.observation, false),
+            AccountMeta::new_readonly(ata_program(), false),
+        ])
+    }
+
+    /// A CPMM launch, sold out: (launch, its CPMM keys, a leftover account).
+    fn sold_out_cpmm_launch(&mut self, config: &Address, index: u16) -> (Launch, CpmmKeys, Address) {
+        let creator = self.user();
+        let l = self.launch(config, &creator, 0);
+        let t = self.trader(&l, 1 << 62);
+        self.trade(&l, Kind::BuyExactIn, &t, 1_000_000_000, 0, None).unwrap();
+        sell_out(self, &l, &t);
+        let left = self.token_account(&l.mint, &self.leftover.pubkey(), 0);
+        let q = self.quote_mint;
+        (l.clone_keys(), cpmm_keys(&l, &q, index), left)
+    }
+}
+
+impl Launch {
+    fn clone_keys(&self) -> Launch {
+        Launch { ..*self }
+    }
+}
+
+fn mint_supply(env: &Env, mint: &Address) -> u64 {
+    u64_at(&env.data(mint), 36)
+}
+
+/// `swap_base_input` on a CPMM pool, `amount` of `mint_in` from `input` to `output`.
+fn cpmm_swap(k: &CpmmKeys, payer: &Address, input: &Address, output: &Address, mint_in: &Address, amount: u64) -> Instruction {
+    let (vin, vout, mint_out) = if *mint_in == k.mint0 { (k.vault0, k.vault1, k.mint1) } else { (k.vault1, k.vault0, k.mint0) };
+    let mut data = vec![143, 190, 90, 218, 196, 30, 51, 222];
+    data.extend_from_slice(&amount.to_le_bytes());
+    data.extend_from_slice(&0u64.to_le_bytes());
+    ix(cpmm_id(), data, vec![
+        AccountMeta::new_readonly(*payer, true),
+        AccountMeta::new_readonly(k.authority, false),
+        AccountMeta::new_readonly(k.amm_config, false),
+        AccountMeta::new(k.pool, false),
+        AccountMeta::new(*input, false),
+        AccountMeta::new(*output, false),
+        AccountMeta::new(vin, false),
+        AccountMeta::new(vout, false),
+        AccountMeta::new_readonly(token_program(), false),
+        AccountMeta::new_readonly(token_program(), false),
+        AccountMeta::new_readonly(*mint_in, false),
+        AccountMeta::new_readonly(mint_out, false),
+        AccountMeta::new(k.observation, false),
+    ])
+}
+
+/// Graduation into CPMM moves exactly the model's amounts into CPMM's
+/// vaults, books the migration fee as the model does, keeps the LP locked
+/// in the curve authority's account, costs the caller only CPMM's fee and
+/// rents, and leaves a pool that trades; in a test-USDC and a wrapped-SOL
+/// quote, with the launch's mint on either side of the quote mint.
+#[test]
+fn cpmm_graduation_matches_the_model() {
+    let mut orders = [0u32; 2];
+    for native in [false, true] {
+        for i in 0..6u8 {
+            // Test USDC at a low or a high address, so the launch's mint
+            // sorts after or before it; wrapped SOL is where it is.
+            let mut quote = [i; 32];
+            quote[0] = if i % 2 == 0 { 0x01 } else { 0xfe };
+            let mut env = if native { Env::native() } else { Env::with_quote(Address::new_from_array(quote), 6) };
+            let config = env.config(&cpmm_params(0, false));
+            let c = Config::new(cpmm_params(0, false)).unwrap();
+            let (l, k, left) = env.sold_out_cpmm_launch(&config, 0);
+            orders[(k.mint0 == l.mint) as usize] += 1;
+            let mut want = env.curve(&l);
+            let g = want.graduate_cpmm(&c, env.slot()).unwrap();
+            let payer = env.user();
+            let before = env.svm.get_balance(&payer.pubkey()).unwrap();
+            let base_before = env.amount(&l.base_vault);
+            let quote_before = env.amount(&l.quote_vault);
+            let ix = env.graduate_cpmm_ix(&l, &payer.pubkey(), &left, &k);
+            env.send(&[ix], &[&payer]).unwrap();
+            let cost = before - env.svm.get_balance(&payer.pubkey()).unwrap();
+            let (base_in, quote_in) = if k.mint0 == l.mint { (k.vault0, k.vault1) } else { (k.vault1, k.vault0) };
+            assert_eq!(env.amount(&base_in), g.pool_tokens, "CPMM holds the pool's tokens");
+            assert_eq!(env.amount(&quote_in), g.pool_quote, "CPMM holds the pool's quote");
+            assert_eq!(base_before - env.amount(&l.base_vault), g.pool_tokens + g.leftover, "the base vault lost the pool's tokens and the leftover");
+            assert_eq!(quote_before - env.amount(&l.quote_vault), g.pool_quote, "the quote vault lost the pool's quote");
+            assert_eq!(env.amount(&left), g.leftover, "the leftover went to the receiver");
+            let got = env.curve(&l);
+            assert_eq!((got.state, got.reserve, got.creator_fees, got.platform_fees), (want.state, want.reserve, want.creator_fees, want.platform_fees), "the books match the model");
+            assert_eq!(&env.data(&l.curve)[CURVE_POOL..CURVE_POOL + 32], k.pool.as_ref(), "the curve records CPMM's pool");
+            let lp = env.amount(&k.lp_account);
+            assert!(lp > 0 && lp == mint_supply(&env, &k.lp_mint), "all the LP minted is locked with the curve's authority");
+            assert_eq!(env.svm.get_balance(&l.authority).unwrap_or(0), 0, "the authority ends empty");
+            assert!(cost > 150_000_000 && cost < 175_000_000, "the caller paid CPMM's fee and rents: {cost}");
+            // The pool trades (after its open time).
+            let mut clock = env.svm.get_sysvar::<solana_clock::Clock>();
+            clock.unix_timestamp += 10;
+            env.svm.set_sysvar(&clock);
+            let t = env.user();
+            let tq = env.token_account(&env.quote_mint.clone(), &t.pubkey(), 1_000_000_000);
+            let tb = env.token_account(&l.mint, &t.pubkey(), 0);
+            if native {
+                // A wrapped-SOL account holds its amount in lamports too.
+                let mut a = env.svm.get_account(&tq).unwrap();
+                a.lamports += 1_000_000_000;
+                env.svm.set_account(tq, a).unwrap();
+            }
+            env.send(&[cpmm_swap(&k, &t.pubkey(), &tq, &tb, &env.quote_mint.clone(), 1_000_000_000)], &[&t]).unwrap();
+            assert!(env.amount(&tb) > 0, "a buy on the new pool");
+            // Graduated: neither path runs again.
+            let again = env.graduate_cpmm_ix(&l, &payer.pubkey(), &left, &k);
+            expect_code(env.send(&[again], &[&payer]), ALREADY_GRADUATED, "graduate twice");
+        }
+    }
+    assert!(orders[0] > 0 && orders[1] > 0, "both mint orders: {orders:?}");
+}
+
+#[test]
+fn cpmm_graduation_can_burn_the_lp() {
+    let mut env = Env::new();
+    let config = env.config(&cpmm_params(0, true));
+    let (l, k, left) = env.sold_out_cpmm_launch(&config, 0);
+    let payer = env.user();
+    let ix = env.graduate_cpmm_ix(&l, &payer.pubkey(), &left, &k);
+    let logs = env.send(&[ix], &[&payer]).unwrap();
+    let cu = logs.iter().rev().find(|s| s.contains(&launchpad_id().to_string()) && s.contains("consumed")).cloned().unwrap_or_default();
+    println!("graduate_cpmm (burning the LP): {cu}");
+    assert_eq!(env.amount(&k.lp_account), 0, "no LP left");
+    assert_eq!(mint_supply(&env, &k.lp_mint), 0, "the LP supply is burned: nobody can withdraw");
+    assert!(env.amount(&k.vault0) > 0 && env.amount(&k.vault1) > 0, "the liquidity stays in the pool");
+}
+
+/// Configs choose one path, and each instruction refuses the other's.
+#[test]
+fn cpmm_and_own_pool_paths_do_not_mix() {
+    let mut env = Env::new();
+    // Config validation.
+    let mut p = cpmm_params(0, false);
+    p.pool_fee_bps = 30;
+    expect_code(env.try_config(&p).1, BAD_PARAMS, "a CPMM config with a pool v3 fee");
+    let mut p = simple_params();
+    p.pool_fee_bps = 0;
+    expect_code(env.try_config(&p).1, BAD_PARAMS, "a pool v3 config without a fee");
+    for (fee_mode_extra, what) in [(BURN_LP_BIT, "BURN_LP without CPMM"), (1u64 << 32, "an AmmConfig index without CPMM"), (1u64 << 48, "bits 48-63")] {
+        let p = simple_params();
+        let partner = env.partner.insecure_clone();
+        let id = env.next_id;
+        env.next_id += 1;
+        let mut ixn = env.config_ix(&partner.pubkey(), id, &p, &env.quote_mint.clone());
+        let at = 8 + 8 + 64 + 8 * 10;
+        let w = u64_at(&ixn.data, at) | fee_mode_extra;
+        ixn.data[at..at + 8].copy_from_slice(&w.to_le_bytes());
+        expect_code(env.send(&[ixn], &[&partner]), BAD_PARAMS, what);
+    }
+    assert!(Config::new({ let mut p = cpmm_params(0, false); p.pool_fee_bps = 30; p }).is_err());
+    // A CPMM launch can't graduate into pool v3, nor an own-pool launch into CPMM.
+    let cpmm_config = env.config(&cpmm_params(0, false));
+    let (l, k, left) = env.sold_out_cpmm_launch(&cpmm_config, 0);
+    let payer = env.user();
+    expect_code(env.send(&[env.graduate_ix(&l, &payer.pubkey(), &left)], &[&payer]), WRONG_CONFIG, "a CPMM launch into pool v3");
+    let own = env.config(&simple_params());
+    let (l2, k2, left2) = env.sold_out_cpmm_launch(&own, 0);
+    expect_code(env.send(&[env.graduate_cpmm_ix(&l2, &payer.pubkey(), &left2, &k2)], &[&payer]), WRONG_CONFIG, "an own-pool launch into CPMM");
+    // Not sold out.
+    let creator = env.user();
+    let l3 = env.launch(&cpmm_config, &creator, 0);
+    let q = env.quote_mint;
+    let k3 = cpmm_keys(&l3, &q, 0);
+    let left3 = env.token_account(&l3.mint, &env.leftover.pubkey(), 0);
+    expect_code(env.send(&[env.graduate_cpmm_ix(&l3, &payer.pubkey(), &left3, &k3)], &[&payer]), NOT_SOLD_OUT, "graduate before sell-out");
+    let mut want = model::Curve::default();
+    want.state = 1;
+    assert_eq!(want.graduate(&Config::new(cpmm_params(0, false)).unwrap(), 0).unwrap_err(), model::Error::WrongConfig);
+    // The model and the program agree; the CPMM launch still graduates.
+    let ix = env.graduate_cpmm_ix(&l, &payer.pubkey(), &left, &k);
+    env.send(&[ix], &[&payer]).unwrap();
+}
+
+/// Every account of graduate_cpmm substituted: another launch's, a copy,
+/// a foreign-owned copy, a fresh address; and specific ones: a fake CPMM
+/// program, another AmmConfig, another fee receiver, the own pool program.
+#[test]
+fn cpmm_graduation_refuses_every_substitution() {
+    let mut env = Env::new();
+    let config = env.config(&cpmm_params(0, false));
+    let (l, k, left) = env.sold_out_cpmm_launch(&config, 0);
+    let (l2, k2, left2) = env.sold_out_cpmm_launch(&config, 0);
+    // AmmConfig 1: CPMM's address for index 1, with index 0's data (as if
+    // it existed): still not the config's index.
+    let mut other = fixtures::account("cpmm_amm_config_0.json");
+    other.data[10..12].copy_from_slice(&1u16.to_le_bytes());
+    env.svm.set_account(amm_config_address(1), other).unwrap();
+    // A fake CPMM: the own pool program deployed at another id, and a
+    // fee receiver that isn't CPMM's.
+    let fake_receiver = env.token_account(&native_mint(), &Address::new_unique(), 0);
+    let payer = env.user();
+    let ix = env.graduate_cpmm_ix(&l, &payer.pubkey(), &left, &k);
+    let alt = env.graduate_cpmm_ix(&l2, &payer.pubkey(), &left2, &k2);
+    // Each refused by the launchpad's own checks, before any call.
+    let targeted: Vec<(usize, Address, u32, &str)> = vec![
+        (11, pool_id(), WRONG_PROGRAM, "the own pool program as CPMM"),
+        (11, metadata_program(), WRONG_PROGRAM, "another program as CPMM"),
+        (12, amm_config_address(1), WRONG_ADDRESS, "another AmmConfig"),
+        (12, k2.pool, WRONG_ADDRESS, "another account as the AmmConfig"),
+        (13, Address::new_unique(), WRONG_ADDRESS, "another CPMM authority"),
+        (14, k2.pool, WRONG_ADDRESS, "another launch's pool"),
+        (15, k2.lp_mint, WRONG_ADDRESS, "another LP mint"),
+        (17, k2.vault0, WRONG_ADDRESS, "another pool vault"),
+        (19, fake_receiver, WRONG_ADDRESS, "another fee receiver"),
+        (20, k2.observation, WRONG_ADDRESS, "another observation"),
+        (21, token_program(), 3, "the token program again as the associated-token program (a duplicate)"),
+        (21, metadata_program(), WRONG_PROGRAM, "another associated-token program"),
+        (16, ata(&payer.pubkey(), &k.lp_mint), WRONG_ADDRESS, "the LP to the caller"),
+        (16, ata(&l.creator, &k.lp_mint), WRONG_ADDRESS, "the LP to the creator"),
+    ];
+    for (i, sub, want, what) in targeted {
+        let mut bad = ix.clone();
+        bad.accounts[i].pubkey = sub;
+        expect_code(env.send(&[bad], &[&payer]), want, what);
+    }
+    // The curve's vaults in each other's place, and the pool's vaults swapped.
+    for (i, j) in [(5, 6), (17, 18), (14, 15)] {
+        let mut bad = ix.clone();
+        bad.accounts.swap(i, j);
+        assert!(env.send(&[bad], &[&payer]).is_err(), "accounts {i} and {j} swapped succeeded");
+    }
+    // The generic matrix: the leftover account (8) may be any of the
+    // receiver's; the curve and lp accounts the caller can't pick.
+    matrix(&mut env, &ix, &alt, &[&payer], &[8], "graduate_cpmm");
+    // The leftover goes only to the configured receiver.
+    let mine = env.token_account(&l2.mint, &payer.pubkey(), 0);
+    expect_code(env.send(&[env.graduate_cpmm_ix(&l2, &payer.pubkey(), &mine, &k2)], &[&payer]), WRONG_OWNER, "the leftover to someone else");
+}
+
+/// Lamports someone sent the curve's authority before graduation don't
+/// block it: they go back to the caller with CPMM's change.
+#[test]
+fn lamports_sent_to_the_authority_do_not_block_cpmm_graduation() {
+    let mut env = Env::new();
+    let config = env.config(&cpmm_params(0, false));
+    for gift in [1u64, 890_879, 5_000_000] {
+        let (l, k, left) = env.sold_out_cpmm_launch(&config, 0);
+        let payer = env.user();
+        env.send(&[transfer(&payer.pubkey(), &l.authority, gift)], &[&payer]).unwrap_or_else(|_| {
+            // Below the rent minimum a plain transfer is refused; set it directly.
+            vec![]
+        });
+        if env.svm.get_balance(&l.authority).unwrap_or(0) != gift {
+            env.svm.set_account(l.authority, Account { lamports: gift, data: vec![], owner: system_program(), executable: false, rent_epoch: 0 }).unwrap();
+        }
+        let ix = env.graduate_cpmm_ix(&l, &payer.pubkey(), &left, &k);
+        env.send(&[ix], &[&payer]).unwrap();
+        assert_eq!(env.svm.get_balance(&l.authority).unwrap_or(0), 0, "the authority ends empty");
+    }
+}
+
+impl Env {
+    fn claim_cpmm_fees_ix(&self, l: &Launch, k: &CpmmKeys) -> Instruction {
+        let share = pda(&[b"creator_fee_share", l.authority.as_ref(), k.amm_config.as_ref()], &cpmm_id());
+        ix(launchpad_id(), words(18, &[]), vec![
+            AccountMeta::new(l.curve, false),
+            AccountMeta::new_readonly(l.config, false),
+            AccountMeta::new(l.authority, false),
+            AccountMeta::new(l.base_vault, false),
+            AccountMeta::new(l.quote_vault, false),
+            AccountMeta::new_readonly(l.mint, false),
+            AccountMeta::new_readonly(self.quote_mint, false),
+            AccountMeta::new_readonly(token_program(), false),
+            AccountMeta::new_readonly(system_program(), false),
+            AccountMeta::new_readonly(cpmm_id(), false),
+            AccountMeta::new_readonly(k.authority, false),
+            AccountMeta::new(k.pool, false),
+            AccountMeta::new_readonly(k.amm_config, false),
+            AccountMeta::new(k.vault0, false),
+            AccountMeta::new(k.vault1, false),
+            AccountMeta::new(ata(&l.authority, &l.mint), false),
+            AccountMeta::new(ata(&l.authority, &self.quote_mint), false),
+            AccountMeta::new_readonly(ata_program(), false),
+            AccountMeta::new_readonly(share, false),
+        ])
+    }
+
+    /// A graduated CPMM launch whose pool has traded both ways, and the
+    /// authority's associated accounts created (as anyone may).
+    fn traded_cpmm_launch(&mut self, config: &Address, amount: u64) -> (Launch, CpmmKeys) {
+        let (l, k, left) = self.sold_out_cpmm_launch(config, 0);
+        let payer = self.user();
+        let ix = self.graduate_cpmm_ix(&l, &payer.pubkey(), &left, &k);
+        self.send(&[ix], &[&payer]).unwrap();
+        let mut clock = self.svm.get_sysvar::<solana_clock::Clock>();
+        clock.unix_timestamp += 10;
+        self.svm.set_sysvar(&clock);
+        self.cpmm_trade_both_ways(&l, &k, amount);
+        let q = self.quote_mint;
+        for m in [l.mint, q] {
+            let at = ata(&l.authority, &m);
+            self.set_token(&at, &m, &l.authority, 0);
+        }
+        (l, k)
+    }
+
+    fn cpmm_trade_both_ways(&mut self, l: &Launch, k: &CpmmKeys, amount: u64) {
+        let t = self.user();
+        let q = self.quote_mint;
+        let tq = self.token_account(&q, &t.pubkey(), amount);
+        let tb = self.token_account(&l.mint, &t.pubkey(), 0);
+        if q == native_mint() {
+            let mut a = self.svm.get_account(&tq).unwrap();
+            a.lamports += amount;
+            self.svm.set_account(tq, a).unwrap();
+        }
+        self.send(&[cpmm_swap(k, &t.pubkey(), &tq, &tb, &q, amount)], &[&t]).unwrap();
+        let got = self.amount(&tb);
+        self.send(&[cpmm_swap(k, &t.pubkey(), &tb, &tq, &l.mint, got)], &[&t]).unwrap();
+    }
+}
+
+/// CPMM's creator fee, collected by anyone into the curve's vaults, booked
+/// as the model books it, and claimed with the usual fee claims.
+#[test]
+fn cpmm_creator_fees_are_booked_and_claimed() {
+    for native in [false, true] {
+        let mut env = if native { Env::native() } else { Env::new() };
+        let config = env.config(&cpmm_params(0, false));
+        let c = Config::new(cpmm_params(0, false)).unwrap();
+        let (l, k) = env.traded_cpmm_launch(&config, 4_000_000_000);
+        let mut want = env.curve(&l);
+        let (base0, quote0) = (env.amount(&l.base_vault), env.amount(&l.quote_vault));
+        let anyone = env.user();
+        let logs = env.send(&[env.claim_cpmm_fees_ix(&l, &k)], &[&anyone]).unwrap();
+        let cu = logs.iter().rev().find(|s| s.contains(&launchpad_id().to_string()) && s.contains("consumed")).cloned().unwrap_or_default();
+        println!("claim_cpmm_fees: {cu}");
+        let (base, quote) = (env.amount(&l.base_vault) - base0, env.amount(&l.quote_vault) - quote0);
+        // 0.25% of the 4,000,000,000 quote paid in, and of the tokens sold back.
+        assert!(quote.abs_diff(10_000_000) <= 1, "the quote fee: {quote}");
+        assert!(base > 0, "the base fee: {base}");
+        want.book_cpmm_fees(&c, base, quote).unwrap();
+        let got = env.curve(&l);
+        assert_eq!((got.creator_fees, got.platform_fees, got.creator_base_fees, got.platform_base_fees), (want.creator_fees, want.platform_fees, want.creator_base_fees, want.platform_base_fees), "booked as the model books it");
+        assert_eq!(env.amount(&ata(&l.authority, &l.mint)) + env.amount(&ata(&l.authority, &env.quote_mint.clone())), 0, "nothing left with the authority");
+        // Nothing new: CPMM refuses the collect (NoFeeCollect, 6014), and
+        // the whole call with it.
+        expect_code(env.send(&[env.claim_cpmm_fees_ix(&l, &k)], &[&anyone]), 6014, "a second collect");
+        // The creator and the platform claim with the usual instructions.
+        let recipient = env.recipient.insecure_clone();
+        let q = env.quote_mint;
+        let rq = env.token_account(&q, &recipient.pubkey(), 0);
+        let rb = env.token_account(&l.mint, &recipient.pubkey(), 0);
+        let before = env.amount(&rq);
+        env.send(&[env.claim_ix(&l, 7, &recipient.pubkey(), &rq)], &[&recipient]).unwrap();
+        assert_eq!(env.amount(&rq) - before, got.platform_fees, "the platform's quote fees");
+        env.send(&[env.base_claim_ix(&l, 11, &recipient.pubkey(), &rb)], &[&recipient]).unwrap();
+        assert_eq!(env.amount(&rb), got.platform_base_fees, "the platform's base fees");
+    }
+}
+
+#[test]
+fn cpmm_fee_claims_refuse_every_substitution() {
+    let mut env = Env::new();
+    let config = env.config(&cpmm_params(0, false));
+    let (l, k) = env.traded_cpmm_launch(&config, 4_000_000_000);
+    let (l2, k2) = env.traded_cpmm_launch(&config, 4_000_000_000);
+    let anyone = env.user();
+    let ix = env.claim_cpmm_fees_ix(&l, &k);
+    let alt = env.claim_cpmm_fees_ix(&l2, &k2);
+    let targeted: Vec<(usize, Address, u32, &str)> = vec![
+        (9, pool_id(), WRONG_PROGRAM, "the own pool program as CPMM"),
+        (11, k2.pool, WRONG_ADDRESS, "another launch's pool"),
+        (13, k2.vault0, WRONG_ADDRESS, "another pool's vault"),
+        (15, env.token_account(&l.mint, &l.authority, 0), WRONG_ADDRESS, "a non-associated account of the authority's"),
+        (16, ata(&anyone.pubkey(), &env.quote_mint.clone()), WRONG_ADDRESS, "the caller's account"),
+        (18, Address::new_unique(), WRONG_ADDRESS, "another fee share"),
+    ];
+    for (i, sub, want, what) in targeted {
+        let mut bad = ix.clone();
+        bad.accounts[i].pubkey = sub;
+        expect_code(env.send(&[bad], &[&anyone]), want, what);
+    }
+    matrix(&mut env, &ix, &alt, &[&anyone], &[], "claim_cpmm_fees");
+    // Not graduated; an own-pool launch.
+    let creator = env.user();
+    let l3 = env.launch(&config, &creator, 0);
+    let q = env.quote_mint;
+    let k3 = cpmm_keys(&l3, &q, 0);
+    expect_code(env.send(&[env.claim_cpmm_fees_ix(&l3, &k3)], &[&anyone]), NOT_GRADUATED, "before graduation");
+    let own = env.config(&simple_params());
+    let l4 = env.launch(&own, &creator, 0);
+    let k4 = cpmm_keys(&l4, &q, 0);
+    expect_code(env.send(&[env.claim_cpmm_fees_ix(&l4, &k4)], &[&anyone]), WRONG_CONFIG, "an own-pool launch");
 }

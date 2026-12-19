@@ -1,7 +1,7 @@
 //! Rattle Launchpad v3: token launches for any platform, priced in any SPL
 //! token, on curves of up to 16 segments, with creator rewards, referral
 //! fees, an anti-sniper fee schedule, a dynamic fee, graduation into a pool
-//! with locked liquidity, and creator vesting.
+//! with locked liquidity (pool v3, or Raydium's CPMM), and creator vesting.
 //!
 //! docs/SPEC-v3.md is the specification: account layouts, formulas, rounding
 //! and invariants. tests/src/model.rs is the reference model the tests hold
@@ -48,6 +48,21 @@
 //!     A stake earns only from 2 slots after it, once settled then (any
 //!     of the three; a claim with nothing to pay just activates); no share
 //!     is taken while less than max(2^20, 0.1% of the sale) is active.
+//!
+//!  17 graduate_cpmm()
+//!       [curve w, config, payer w s, mint, authority w, base vault w, quote vault w,
+//!        quote mint, leftover account w, token, system, cpmm program, amm config,
+//!        cpmm authority, pool state w, lp mint w, lp account w, pool vault 0 w,
+//!        pool vault 1 w, create-pool fee receiver w, observation w, associated token program]
+//!  18 claim_cpmm_fees()
+//!       [curve w, config, authority w, base vault w, quote vault w, mint, quote mint,
+//!        token, system, cpmm program, cpmm authority, pool state w, amm config,
+//!        pool vault 0 w, pool vault 1 w, authority's base account w,
+//!        authority's quote account w, associated token program, creator fee share]
+//!     For configs with GRADUATE_CPMM (fee_mode bit 6; the AmmConfig index in
+//!     bits 32–47; BURN_LP, bit 7, burns the LP): graduation into Raydium's
+//!     CPMM, the curve's authority as the pool's creator, and the creator
+//!     fee CPMM pays it booked as fees. SPEC-v3, Graduation to Raydium CPMM.
 //!
 //! With BASE_FEES in the config's fee mode, buys pay their fee in the
 //! tokens bought, and a buy's referrer account is one of the base mint.
@@ -298,13 +313,21 @@ fn validate_config(c: u64, segs: u64, n: u64) -> u64 {
     if cfg.migration_fee_bps > 1_000 || cfg.migration_creator_bps > BPS || cfg.lp_creator_bps > BPS {
         return BAD_PARAMS;
     }
-    if cfg.pool_fee_bps == 0 || cfg.pool_fee_bps > 1_000 || cfg.metadata_policy > 2 {
+    // The pool's fee: pool v3's (1 to 1,000), or 0 for CPMM, whose
+    // AmmConfig sets it.
+    let cpmm = cfg.fee_mode & GRADUATE_CPMM != 0;
+    if (cpmm && cfg.pool_fee_bps != 0) || (!cpmm && (cfg.pool_fee_bps == 0 || cfg.pool_fee_bps > 1_000)) || cfg.metadata_policy > 2 {
         return BAD_PARAMS;
     }
     let schedule = cfg.fee_mode & FEE_SCHEDULE;
     let flags = cfg.fee_mode & 0xffff;
-    let holder_share = cfg.fee_mode >> HOLDER_SHARE_SHIFT;
-    if cfg.fee_start_bps > 5_000 || cfg.fee_end_bps > cfg.fee_start_bps || schedule > 2 || flags > (FEE_SCHEDULE | BASE_FEES | REFERRER_ALLOWLIST) {
+    let holder_share = holder_share_bps(cfg.fee_mode);
+    if cfg.fee_start_bps > 5_000 || cfg.fee_end_bps > cfg.fee_start_bps || schedule > 2 || flags > (FEE_SCHEDULE | BASE_FEES | REFERRER_ALLOWLIST | GRADUATE_CPMM | BURN_LP) {
+        return BAD_PARAMS;
+    }
+    // Bits 32–47: the CPMM AmmConfig index, only with GRADUATE_CPMM (as
+    // BURN_LP); bits 48–63: nothing.
+    if cfg.fee_mode >> 48 != 0 || (flags & GRADUATE_CPMM == 0 && (flags & BURN_LP != 0 || cfg.fee_mode >> CPMM_INDEX_SHIFT != 0)) {
         return BAD_PARAMS;
     }
     if holder_share > MAX_HOLDER_SHARE_BPS || (holder_share > 0 && flags & BASE_FEES != 0) {
@@ -829,7 +852,7 @@ fn trade_core(
     // rest as before.
     let mut holder: u64 = 0;
     if !fee_in_base && cur.holder_staked >= min_staked(cfg.sale_amount) {
-        holder = bps_down(fee, cfg.fee_mode >> HOLDER_SHARE_SHIFT);
+        holder = bps_down(fee, holder_share_bps(cfg.fee_mode));
     }
     let rest = fee - holder;
     let creator_part = bps_down(rest, cfg.creator_share_bps);
@@ -1147,6 +1170,10 @@ fn graduate(input: u64, data_len: u64, program_id: u64) -> u64 {
     if cur.state == GRADUATED {
         return ALREADY_GRADUATED;
     }
+    // A CPMM config's launches graduate with graduate_cpmm only.
+    if cfg.fee_mode & GRADUATE_CPMM != 0 {
+        return WRONG_CONFIG;
+    }
     if !signer(payer) {
         return NOT_SIGNER;
     }
@@ -1242,6 +1269,526 @@ fn graduate(input: u64, data_len: u64, program_id: u64) -> u64 {
         }
     }
     log("graduated");
+    0
+}
+
+// ------------------------------------------------- graduation to Raydium CPMM
+//
+// SPEC-v3, Graduation to Raydium CPMM. The curve's authority is CPMM's pool
+// creator: it signs initialize_v2 with its seeds, CPMM takes the pool's
+// amounts from the curve's own vaults, and the caller funds the
+// create-pool fee and rents through the authority, which gives back what
+// CPMM didn't spend.
+
+/// What the caller lends the authority beyond the create-pool fee, for
+/// CPMM's rents (about 0.016 SOL measured); the rest comes back.
+const CPMM_RENT_ALLOWANCE: u64 = 50_000_000;
+/// initialize_v2's discriminator [67,153,175,39,218,16,38,32], little-endian.
+const CPMM_INITIALIZE_V2: u64 = 0x2026_10da_27af_9943;
+/// collect_creator_fee's discriminator [20,22,86,123,198,28,219,132].
+const CPMM_COLLECT_CREATOR_FEE: u64 = 0x84db_1cc6_7b56_1614;
+/// AmmConfig: 8-byte discriminator, bump, disable_create_pool, index (u16),
+/// trade, protocol and fund fee rates, then create_pool_fee.
+const AMM_CONFIG_DISABLED: u64 = 9;
+const AMM_CONFIG_CREATE_POOL_FEE: u64 = 36;
+const AMM_CONFIG_SIZE: u64 = 236;
+/// Scratch for the AmmConfig index's two big-endian bytes.
+const CPMM_INDEX_BYTES: u64 = SCRATCH + 1024;
+
+/// Whether the 32 bytes at `a` sort before those at `b` (CPMM orders a
+/// pool's mints so).
+fn key_lt(a: u64, b: u64) -> bool {
+    let mut i: u64 = 0;
+    while i < 32 {
+        let x = load_u8(a + i);
+        let y = load_u8(b + i);
+        if x != y {
+            return x < y;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether `acc` is the address of seeds 0..n under `program` (any bump).
+fn is_found_address(acc: u64, n_seeds: u64, program: u64) -> bool {
+    cpi_find_address(n_seeds, program);
+    key_eq(CPI_ADDRESS, acc + ACC_KEY)
+}
+
+/// System transfer of `lamports` from `from` to `to`, signed by `from`
+/// (with seeds 0..n_seeds when `from` is this program's address).
+fn system_transfer(system: u64, from: u64, to: u64, lamports: u64, n_seeds: u64) -> u64 {
+    store_u64(CPI_DATA, 2); // Transfer, then 4 bytes of 0 (the u32 tag's top)
+    store_u64(CPI_DATA + 4, lamports);
+    cpi_meta(0, from + ACC_KEY, true, true);
+    cpi_meta(1, to + ACC_KEY, true, false);
+    cpi_info(0, from);
+    cpi_info(1, to);
+    cpi_info(2, system);
+    cpi_call(system + ACC_KEY, 2, 12, 3, n_seeds)
+}
+
+/// SPL Token burn of `amount` from `acc` (of `mint`), signed by `authority`.
+fn token_burn(token: u64, acc: u64, mint: u64, authority: u64, amount: u64, n_seeds: u64) -> u64 {
+    store_u8(CPI_DATA, 8);
+    store_u64(CPI_DATA + 1, amount);
+    cpi_meta(0, acc + ACC_KEY, true, false);
+    cpi_meta(1, mint + ACC_KEY, true, false);
+    cpi_meta(2, authority + ACC_KEY, false, true);
+    cpi_info(0, acc);
+    cpi_info(1, mint);
+    cpi_info(2, authority);
+    cpi_info(3, token);
+    cpi_call(token + ACC_KEY, 3, 9, 4, n_seeds)
+}
+
+/// 17 graduate_cpmm()
+///   [curve w, config, payer w s, mint, authority w, base vault w, quote vault w,
+///    quote mint, leftover account w, token, system, cpmm program, amm config,
+///    cpmm authority, pool state w, lp mint w, lp account w, pool vault 0 w,
+///    pool vault 1 w, create-pool fee receiver w, observation w, associated token program]
+fn graduate_cpmm(input: u64, data_len: u64, program_id: u64) -> u64 {
+    if load_u64(input) != 22 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    if data_len != 8 {
+        return BAD_DATA;
+    }
+    let curve = account(input, 0);
+    let config = account(input, 1);
+    let payer = account(input, 2);
+    let mint = account(input, 3);
+    let authority = account(input, 4);
+    let base_vault = account(input, 5);
+    let quote_vault = account(input, 6);
+    let quote_mint = account(input, 7);
+    let leftover_account = account(input, 8);
+    let token = account(input, 9);
+    let system = account(input, 10);
+    let cpmm = account(input, 11);
+    let amm_config = account(input, 12);
+    let cpmm_authority = account(input, 13);
+    let pool = account(input, 14);
+    let lp_mint = account(input, 15);
+    let lp_account = account(input, 16);
+    let pool_vault_0 = account(input, 17);
+    let pool_vault_1 = account(input, 18);
+    let fee_receiver = account(input, 19);
+    let observation = account(input, 20);
+    let ata_program = account(input, 21);
+    let e = check_curve_and_config(curve, config, program_id);
+    if e != 0 {
+        return e;
+    }
+    let e = check_curve_accounts(curve, authority, base_vault, quote_vault, token, program_id);
+    if e != 0 {
+        return e;
+    }
+    let c = config + ACC_DATA;
+    let cfg = Config::at(c);
+    let cur = Curve::at(curve + ACC_DATA);
+    if cur.state == TRADING {
+        return NOT_SOLD_OUT;
+    }
+    if cur.state == GRADUATED {
+        return ALREADY_GRADUATED;
+    }
+    if cfg.fee_mode & GRADUATE_CPMM == 0 {
+        return WRONG_CONFIG;
+    }
+    if !signer(payer) {
+        return NOT_SIGNER;
+    }
+    if !writable(payer) || !writable(authority) || !writable(pool) || !writable(lp_mint) || !writable(lp_account)
+        || !writable(pool_vault_0) || !writable(pool_vault_1) || !writable(fee_receiver) || !writable(observation)
+        || !writable(leftover_account) {
+        return NOT_WRITABLE;
+    }
+    if !key_eq(mint + ACC_KEY, cur.mint.as_ptr()) || !key_eq(quote_mint + ACC_KEY, cfg.quote_mint.as_ptr()) {
+        return WRONG_MINT;
+    }
+    if !key_eq(system + ACC_KEY, system_program_id()) || !key_eq(ata_program + ACC_KEY, associated_token_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    if !key_eq(fee_receiver + ACC_KEY, cpmm_fee_receiver()) {
+        return WRONG_ADDRESS;
+    }
+    // The pool's mints in CPMM's order.
+    let mut mint_0 = mint;
+    let mut mint_1 = quote_mint;
+    let mut from_0 = base_vault;
+    let mut from_1 = quote_vault;
+    if key_lt(quote_mint + ACC_KEY, mint + ACC_KEY) {
+        mint_0 = quote_mint;
+        mint_1 = mint;
+        from_0 = quote_vault;
+        from_1 = base_vault;
+    }
+    let e = check_cpmm_accounts(cfg.fee_mode, cpmm, amm_config, cpmm_authority, pool, mint_0, mint_1, pool_vault_0, pool_vault_1);
+    if e != 0 {
+        return e;
+    }
+    if load_u8(amm_config + ACC_DATA + AMM_CONFIG_DISABLED) != 0 {
+        return WRONG_CONFIG;
+    }
+    let create_pool_fee = load_u64(amm_config + ACC_DATA + AMM_CONFIG_CREATE_POOL_FEE);
+    // The pool and its LP mint, derived here.
+    cpi_seed(0, "pool".as_ptr(), 4);
+    cpi_seed(1, amm_config + ACC_KEY, 32);
+    cpi_seed(2, mint_0 + ACC_KEY, 32);
+    cpi_seed(3, mint_1 + ACC_KEY, 32);
+    if !is_found_address(pool, 4, cpmm_program_id()) {
+        return WRONG_ADDRESS;
+    }
+    cpi_seed(0, "pool_lp_mint".as_ptr(), 12);
+    cpi_seed(1, pool + ACC_KEY, 32);
+    if !is_found_address(lp_mint, 2, cpmm_program_id()) {
+        return WRONG_ADDRESS;
+    }
+    cpi_seed(0, "observation".as_ptr(), 11);
+    cpi_seed(1, pool + ACC_KEY, 32);
+    if !is_found_address(observation, 2, cpmm_program_id()) {
+        return WRONG_ADDRESS;
+    }
+    // The LP goes to the authority's associated account for the LP mint.
+    cpi_seed(0, authority + ACC_KEY, 32);
+    cpi_seed(1, token + ACC_KEY, 32);
+    cpi_seed(2, lp_mint + ACC_KEY, 32);
+    if !is_found_address(lp_account, 3, associated_token_program_id()) {
+        return WRONG_ADDRESS;
+    }
+    // The leftover goes to an account of the base mint owned by the
+    // config's leftover receiver.
+    let e = token_account_of(leftover_account, cur.mint.as_ptr(), token_program_id());
+    if e != 0 {
+        return e;
+    }
+    if !key_eq(leftover_account + ACC_DATA + TA_OWNER, cfg.leftover_receiver.as_ptr()) {
+        return WRONG_OWNER;
+    }
+    let before = surplus(curve, quote_vault);
+    let base_before = base_surplus(base_vault, base_owed(c, curve + ACC_DATA));
+    let threshold = cfg.threshold;
+    let migration_fee = bps_down(threshold, cfg.migration_fee_bps);
+    let creator_part = bps_down(migration_fee, cfg.migration_creator_bps);
+    let pool_quote = threshold - migration_fee;
+    let pool_tokens = cfg.pool_tokens;
+    let leftover = cfg.total_supply - cfg.sale_amount - pool_tokens - cfg.vest_amount;
+    cur.creator_fees = cur.creator_fees + creator_part;
+    cur.platform_fees = cur.platform_fees + migration_fee - creator_part;
+    cur.reserve = 0;
+    cur.state = GRADUATED;
+    cur.graduation_slot = slot();
+    copy32(cur.pool.as_ptr(), pool + ACC_KEY);
+    let mut amount_0 = pool_tokens;
+    let mut amount_1 = pool_quote;
+    if from_0 == quote_vault {
+        amount_0 = pool_quote;
+        amount_1 = pool_tokens;
+    }
+
+    // The caller lends the authority the create-pool fee and the rents.
+    let lent = create_pool_fee + CPMM_RENT_ALLOWANCE;
+    if system_transfer(system, payer, authority, lent, 0) != 0 {
+        return CALL_FAILED;
+    }
+
+    // initialize_v2(amount_0, amount_1, open_time 0, creator_fee_on Some(both tokens)).
+    store_u64(CPI_DATA, CPMM_INITIALIZE_V2);
+    store_u64(CPI_DATA + 8, amount_0);
+    store_u64(CPI_DATA + 16, amount_1);
+    store_u64(CPI_DATA + 24, 0);
+    store_u8(CPI_DATA + 32, 1);
+    store_u8(CPI_DATA + 33, 0);
+    cpi_meta(0, authority + ACC_KEY, true, true);
+    cpi_meta(1, amm_config + ACC_KEY, false, false);
+    cpi_meta(2, cpmm_authority + ACC_KEY, false, false);
+    cpi_meta(3, pool + ACC_KEY, true, false);
+    cpi_meta(4, mint_0 + ACC_KEY, false, false);
+    cpi_meta(5, mint_1 + ACC_KEY, false, false);
+    cpi_meta(6, lp_mint + ACC_KEY, true, false);
+    cpi_meta(7, from_0 + ACC_KEY, true, false);
+    cpi_meta(8, from_1 + ACC_KEY, true, false);
+    cpi_meta(9, lp_account + ACC_KEY, true, false);
+    cpi_meta(10, pool_vault_0 + ACC_KEY, true, false);
+    cpi_meta(11, pool_vault_1 + ACC_KEY, true, false);
+    cpi_meta(12, fee_receiver + ACC_KEY, true, false);
+    cpi_meta(13, observation + ACC_KEY, true, false);
+    cpi_meta(14, token + ACC_KEY, false, false);
+    cpi_meta(15, token + ACC_KEY, false, false);
+    cpi_meta(16, token + ACC_KEY, false, false);
+    cpi_meta(17, ata_program + ACC_KEY, false, false);
+    cpi_meta(18, system + ACC_KEY, false, false);
+    cpi_info(0, authority);
+    cpi_info(1, amm_config);
+    cpi_info(2, cpmm_authority);
+    cpi_info(3, pool);
+    cpi_info(4, mint_0);
+    cpi_info(5, mint_1);
+    cpi_info(6, lp_mint);
+    cpi_info(7, from_0);
+    cpi_info(8, from_1);
+    cpi_info(9, lp_account);
+    cpi_info(10, pool_vault_0);
+    cpi_info(11, pool_vault_1);
+    cpi_info(12, fee_receiver);
+    cpi_info(13, observation);
+    cpi_info(14, token);
+    cpi_info(15, ata_program);
+    cpi_info(16, system);
+    cpi_info(17, cpmm);
+    authority_seeds(curve);
+    if cpi_call(cpmm + ACC_KEY, 19, 34, 18, 3) != 0 {
+        return CALL_FAILED;
+    }
+    // What CPMM didn't spend goes back to the caller: all the authority
+    // holds, so it ends empty (lamports someone sent it before go too; a
+    // remainder below the rent minimum would fail the transfer).
+    let back = load_u64(authority + ACC_LAMPORTS);
+    authority_seeds(curve);
+    if back > 0 && system_transfer(system, authority, payer, back, 3) != 0 {
+        return CALL_FAILED;
+    }
+    // CPMM took exactly the pool's amounts, into the pool's vaults.
+    if token_amount(pool_vault_0) != amount_0 || token_amount(pool_vault_1) != amount_1 {
+        return ACCOUNTING;
+    }
+    if base_surplus(base_vault, cfg.vest_amount + leftover + base_fees_owed(curve + ACC_DATA)) != base_before {
+        return ACCOUNTING;
+    }
+    if surplus(curve, quote_vault) != before {
+        return ACCOUNTING;
+    }
+    // The LP: locked in the authority's account (no instruction moves it),
+    // or burned.
+    let lp = token_amount(lp_account);
+    if lp == 0 {
+        return ACCOUNTING;
+    }
+    if cfg.fee_mode & BURN_LP != 0 {
+        authority_seeds(curve);
+        if token_burn(token, lp_account, lp_mint, authority, lp, 3) != 0 {
+            return CALL_FAILED;
+        }
+    }
+    if leftover > 0 {
+        authority_seeds(curve);
+        if token_transfer(token, base_vault, leftover_account, authority, leftover, 3) != 0 {
+            return CALL_FAILED;
+        }
+    }
+    log("graduated to CPMM");
+    0
+}
+
+/// Checks the CPMM program, AmmConfig (CPMM's, at the config's index), the
+/// CPMM authority and, for the pool at `pool`, the vaults of `mint_0` and
+/// `mint_1`; returns 0 or an error.
+fn check_cpmm_accounts(cfg_fee_mode: u64, cpmm: u64, amm_config: u64, cpmm_authority: u64, pool: u64, mint_0: u64, mint_1: u64, vault_0: u64, vault_1: u64) -> u64 {
+    if !key_eq(cpmm + ACC_KEY, cpmm_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    let index = (cfg_fee_mode >> CPMM_INDEX_SHIFT) & 0xffff;
+    store_u8(CPMM_INDEX_BYTES, (index >> 8) as u8);
+    store_u8(CPMM_INDEX_BYTES + 1, (index & 0xff) as u8);
+    cpi_seed(0, "amm_config".as_ptr(), 10);
+    cpi_seed(1, CPMM_INDEX_BYTES, 2);
+    if !key_eq(amm_config + ACC_OWNER, cpmm_program_id()) || load_u64(amm_config + ACC_DATA_LEN) != AMM_CONFIG_SIZE
+        || !is_found_address(amm_config, 2, cpmm_program_id()) {
+        return WRONG_ADDRESS;
+    }
+    cpi_seed(0, "vault_and_lp_mint_auth_seed".as_ptr(), 27);
+    if !is_found_address(cpmm_authority, 1, cpmm_program_id()) {
+        return WRONG_ADDRESS;
+    }
+    cpi_seed(0, "pool_vault".as_ptr(), 10);
+    cpi_seed(1, pool + ACC_KEY, 32);
+    cpi_seed(2, mint_0 + ACC_KEY, 32);
+    if !is_found_address(vault_0, 3, cpmm_program_id()) {
+        return WRONG_ADDRESS;
+    }
+    cpi_seed(2, mint_1 + ACC_KEY, 32);
+    if !is_found_address(vault_1, 3, cpmm_program_id()) {
+        return WRONG_ADDRESS;
+    }
+    0
+}
+
+/// Whether `acc` is the curve authority's associated token account for `mint`.
+fn is_authority_ata(acc: u64, authority: u64, mint: u64) -> bool {
+    cpi_seed(0, authority + ACC_KEY, 32);
+    cpi_seed(1, token_program_id(), 32);
+    cpi_seed(2, mint + ACC_KEY, 32);
+    is_found_address(acc, 3, associated_token_program_id())
+}
+
+/// 18 claim_cpmm_fees()
+///   [curve w, config, authority w, base vault w, quote vault w, mint, quote mint,
+///    token, system, cpmm program, cpmm authority, pool w, amm config,
+///    pool vault 0 w, pool vault 1 w, authority's base account w,
+///    authority's quote account w, associated token program, creator fee share]
+///
+/// Anyone may call it. CPMM pays the pool's creator fee (the curve
+/// authority's) into the authority's associated accounts, which must exist
+/// (anyone can create them); this moves all they hold into the curve's
+/// vaults and books it as fees, split by `lp_creator_bps`, claimed with the
+/// usual fee claims.
+fn claim_cpmm_fees(input: u64, data_len: u64, program_id: u64) -> u64 {
+    if load_u64(input) != 19 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    if data_len != 8 {
+        return BAD_DATA;
+    }
+    let curve = account(input, 0);
+    let config = account(input, 1);
+    let authority = account(input, 2);
+    let base_vault = account(input, 3);
+    let quote_vault = account(input, 4);
+    let mint = account(input, 5);
+    let quote_mint = account(input, 6);
+    let token = account(input, 7);
+    let system = account(input, 8);
+    let cpmm = account(input, 9);
+    let cpmm_authority = account(input, 10);
+    let pool = account(input, 11);
+    let amm_config = account(input, 12);
+    let pool_vault_0 = account(input, 13);
+    let pool_vault_1 = account(input, 14);
+    let base_account = account(input, 15);
+    let quote_account = account(input, 16);
+    let ata_program = account(input, 17);
+    let fee_share = account(input, 18);
+    let e = check_curve_and_config(curve, config, program_id);
+    if e != 0 {
+        return e;
+    }
+    let e = check_curve_accounts(curve, authority, base_vault, quote_vault, token, program_id);
+    if e != 0 {
+        return e;
+    }
+    let c = config + ACC_DATA;
+    let cfg = Config::at(c);
+    let cur = Curve::at(curve + ACC_DATA);
+    if cfg.fee_mode & GRADUATE_CPMM == 0 {
+        return WRONG_CONFIG;
+    }
+    if cur.state != GRADUATED {
+        return NOT_GRADUATED;
+    }
+    if !writable(authority) || !writable(pool) || !writable(pool_vault_0) || !writable(pool_vault_1) || !writable(base_account) || !writable(quote_account) {
+        return NOT_WRITABLE;
+    }
+    if !key_eq(mint + ACC_KEY, cur.mint.as_ptr()) || !key_eq(quote_mint + ACC_KEY, cfg.quote_mint.as_ptr()) {
+        return WRONG_MINT;
+    }
+    if !key_eq(system + ACC_KEY, system_program_id()) || !key_eq(ata_program + ACC_KEY, associated_token_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    if !key_eq(pool + ACC_KEY, cur.pool.as_ptr()) {
+        return WRONG_ADDRESS;
+    }
+    let mut mint_0 = mint;
+    let mut mint_1 = quote_mint;
+    let mut to_0 = base_account;
+    let mut to_1 = quote_account;
+    if key_lt(quote_mint + ACC_KEY, mint + ACC_KEY) {
+        mint_0 = quote_mint;
+        mint_1 = mint;
+        to_0 = quote_account;
+        to_1 = base_account;
+    }
+    let e = check_cpmm_accounts(cfg.fee_mode, cpmm, amm_config, cpmm_authority, pool, mint_0, mint_1, pool_vault_0, pool_vault_1);
+    if e != 0 {
+        return e;
+    }
+    // The authority's associated accounts, existing (so CPMM creates
+    // nothing and the authority pays nothing).
+    if !is_authority_ata(base_account, authority, mint) || !is_authority_ata(quote_account, authority, quote_mint) {
+        return WRONG_ADDRESS;
+    }
+    let e = token_account_of(base_account, mint + ACC_KEY, token_program_id());
+    if e != 0 {
+        return e;
+    }
+    let e = token_account_of(quote_account, quote_mint + ACC_KEY, token_program_id());
+    if e != 0 {
+        return e;
+    }
+    cpi_seed(0, "creator_fee_share".as_ptr(), 17);
+    cpi_seed(1, authority + ACC_KEY, 32);
+    cpi_seed(2, amm_config + ACC_KEY, 32);
+    if !is_found_address(fee_share, 3, cpmm_program_id()) {
+        return WRONG_ADDRESS;
+    }
+
+    // collect_creator_fee, signed by the authority (the pool's creator).
+    store_u64(CPI_DATA, CPMM_COLLECT_CREATOR_FEE);
+    cpi_meta(0, authority + ACC_KEY, true, true);
+    cpi_meta(1, cpmm_authority + ACC_KEY, false, false);
+    cpi_meta(2, pool + ACC_KEY, true, false);
+    cpi_meta(3, amm_config + ACC_KEY, false, false);
+    cpi_meta(4, pool_vault_0 + ACC_KEY, true, false);
+    cpi_meta(5, pool_vault_1 + ACC_KEY, true, false);
+    cpi_meta(6, mint_0 + ACC_KEY, false, false);
+    cpi_meta(7, mint_1 + ACC_KEY, false, false);
+    cpi_meta(8, to_0 + ACC_KEY, true, false);
+    cpi_meta(9, to_1 + ACC_KEY, true, false);
+    cpi_meta(10, token + ACC_KEY, false, false);
+    cpi_meta(11, token + ACC_KEY, false, false);
+    cpi_meta(12, ata_program + ACC_KEY, false, false);
+    cpi_meta(13, system + ACC_KEY, false, false);
+    cpi_meta(14, fee_share + ACC_KEY, false, false);
+    cpi_info(0, authority);
+    cpi_info(1, cpmm_authority);
+    cpi_info(2, pool);
+    cpi_info(3, amm_config);
+    cpi_info(4, pool_vault_0);
+    cpi_info(5, pool_vault_1);
+    cpi_info(6, mint_0);
+    cpi_info(7, mint_1);
+    cpi_info(8, to_0);
+    cpi_info(9, to_1);
+    cpi_info(10, token);
+    cpi_info(11, ata_program);
+    cpi_info(12, system);
+    cpi_info(13, fee_share);
+    cpi_info(14, cpmm);
+    authority_seeds(curve);
+    if cpi_call(cpmm + ACC_KEY, 15, 8, 15, 3) != 0 {
+        return CALL_FAILED;
+    }
+    // All the accounts hold goes into the curve's vaults, booked as fees.
+    let base = token_amount(base_account);
+    let quote = token_amount(quote_account);
+    if base == 0 && quote == 0 {
+        return NOTHING_TO_CLAIM;
+    }
+    let before = surplus(curve, quote_vault);
+    let base_before = base_surplus(base_vault, base_owed(c, curve + ACC_DATA));
+    let creator_quote = bps_down(quote, cfg.lp_creator_bps);
+    let creator_base = bps_down(base, cfg.lp_creator_bps);
+    cur.creator_fees = cur.creator_fees + creator_quote;
+    cur.platform_fees = cur.platform_fees + quote - creator_quote;
+    cur.creator_base_fees = cur.creator_base_fees + creator_base;
+    cur.platform_base_fees = cur.platform_base_fees + base - creator_base;
+    if quote > 0 {
+        authority_seeds(curve);
+        if token_transfer(token, quote_account, quote_vault, authority, quote, 3) != 0 {
+            return CALL_FAILED;
+        }
+    }
+    if base > 0 {
+        authority_seeds(curve);
+        if token_transfer(token, base_account, base_vault, authority, base, 3) != 0 {
+            return CALL_FAILED;
+        }
+    }
+    if surplus(curve, quote_vault) != before || base_surplus(base_vault, base_owed(c, curve + ACC_DATA)) != base_before {
+        return ACCOUNTING;
+    }
+    log("claimed CPMM fees");
     0
 }
 
@@ -1555,7 +2102,7 @@ fn holder_stake(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     }
     let d = curve + ACC_DATA;
     let cur = Curve::at(d);
-    if Config::at(config + ACC_DATA).fee_mode >> HOLDER_SHARE_SHIFT == 0 || cur.state != TRADING {
+    if holder_share_bps(Config::at(config + ACC_DATA).fee_mode) == 0 || cur.state != TRADING {
         return BAD_PARAMS;
     }
     let amount = load_u64(data + 8);
@@ -1784,7 +2331,7 @@ fn holder_claim(input: u64, data_len: u64, program_id: u64) -> u64 {
 #[entrypoint]
 fn entrypoint(input: u64) -> u64 {
     let n = load_u64(input);
-    if n == 0 || n > 18 {
+    if n == 0 || n > 22 {
         return WRONG_ACCOUNT_COUNT;
     }
     let e = check_accounts(input, n);
@@ -1840,6 +2387,12 @@ fn entrypoint(input: u64) -> u64 {
     }
     if tag == 16 {
         return holder_claim(input, data_len, program_id);
+    }
+    if tag == 17 {
+        return graduate_cpmm(input, data_len, program_id);
+    }
+    if tag == 18 {
+        return claim_cpmm_fees(input, data_len, program_id);
     }
     UNKNOWN_INSTRUCTION
 }

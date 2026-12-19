@@ -111,6 +111,17 @@ pub const REFERRER_ALLOWLIST: u64 = 32;
 /// Bits 16–31 of `fee_mode`: the share of each curve fee (in bps, at most
 /// 5,000) for holders who stake the launched token; not with BASE_FEES.
 pub const HOLDER_SHARE_SHIFT: u64 = 16;
+/// The holder share: fee_mode bits 16–31.
+pub fn holder_share_bps(fee_mode: u64) -> u64 {
+    (fee_mode >> HOLDER_SHARE_SHIFT) & 0xffff
+}
+/// Set: launches graduate into Raydium's CPMM (`graduate_cpmm`), not pool
+/// v3, on the AmmConfig whose index is fee_mode bits 32–47; BURN_LP
+/// (only with it) burns the LP instead of keeping it locked. SPEC-v3,
+/// Graduation to Raydium CPMM.
+pub const GRADUATE_CPMM: u64 = 64;
+pub const BURN_LP: u64 = 128;
+pub const CPMM_INDEX_SHIFT: u64 = 32;
 pub const MAX_HOLDER_SHARE_BPS: u64 = 5_000;
 /// No holder share is taken while fewer tokens than MIN_STAKED, or than
 /// MIN_STAKE_BPS of the sale, are staked and active (review H-2).

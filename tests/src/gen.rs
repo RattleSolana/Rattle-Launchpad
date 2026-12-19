@@ -66,6 +66,7 @@ pub fn random_config(rng: &mut Rng) -> Config {
             creator_share_bps: rng.range(0, 10_000),
             referral_share_bps: rng.range(0, 5_000),
             segments,
+            cpmm: None,
         };
         let mut p = p;
         if p.vest_amount > 0 {

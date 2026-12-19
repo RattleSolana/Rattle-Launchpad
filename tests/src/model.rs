@@ -15,6 +15,8 @@ pub enum Error {
     SoldOut = 14,
     NotSoldOut = 24,
     AlreadyGraduated = 25,
+    /// The launch's config graduates the other way (own pool or CPMM).
+    WrongConfig = 19,
     NotGraduated = 27,
     NothingToClaim = 28,
     Locked = 29,
@@ -105,7 +107,21 @@ pub struct ConfigParams {
     pub referral_share_bps: u64,
     /// `(end, vq, vt)` for each segment.
     pub segments: Vec<(u64, u64, u64)>,
+    /// Graduate into Raydium's CPMM on this AmmConfig instead of pool v3
+    /// (`pool_fee_bps` must then be 0).
+    pub cpmm: Option<Cpmm>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cpmm {
+    pub amm_config_index: u16,
+    /// Burn the LP tokens instead of keeping them locked.
+    pub burn_lp: bool,
+}
+
+pub const GRADUATE_CPMM: u64 = 64;
+pub const BURN_LP: u64 = 128;
+pub const CPMM_INDEX_SHIFT: u64 = 32;
 
 impl ConfigParams {
     /// The 20 numbers of create_config, in order, before the segments.
@@ -124,7 +140,11 @@ impl ConfigParams {
             self.fee_mode as u64
                 | if self.base_fees { BASE_FEES } else { 0 }
                 | if self.referrer_allowlist { REFERRER_ALLOWLIST } else { 0 }
-                | self.holder_share_bps << HOLDER_SHARE_SHIFT,
+                | self.holder_share_bps << HOLDER_SHARE_SHIFT
+                | match self.cpmm {
+                    None => 0,
+                    Some(m) => GRADUATE_CPMM | if m.burn_lp { BURN_LP } else { 0 } | (m.amm_config_index as u64) << CPMM_INDEX_SHIFT,
+                },
             self.fee_start_bps,
             self.fee_end_bps,
             self.fee_period,
@@ -167,7 +187,12 @@ impl Config {
         if p.migration_fee_bps > 1_000 || p.migration_creator_bps > BPS || p.lp_creator_bps > BPS {
             return Err(B);
         }
-        if p.pool_fee_bps == 0 || p.pool_fee_bps > 1_000 || p.metadata_policy > 2 {
+        // The pool's fee: pool v3's, or none when CPMM's AmmConfig sets it.
+        let pool_fee_ok = match p.cpmm {
+            None => (1..=1_000).contains(&p.pool_fee_bps),
+            Some(_) => p.pool_fee_bps == 0,
+        };
+        if !pool_fee_ok || p.metadata_policy > 2 {
             return Err(B);
         }
         if p.fee_start_bps > 5_000 || p.fee_end_bps > p.fee_start_bps {
@@ -599,11 +624,24 @@ impl Curve {
     }
 
     /// The amounts graduation moves.
+    /// Graduation into pool v3.
     pub fn graduate(&mut self, c: &Config, now: u64) -> Result<Graduation> {
+        self.graduate_into(c, now, false)
+    }
+
+    /// Graduation into Raydium's CPMM: the same amounts, into CPMM's pool.
+    pub fn graduate_cpmm(&mut self, c: &Config, now: u64) -> Result<Graduation> {
+        self.graduate_into(c, now, true)
+    }
+
+    fn graduate_into(&mut self, c: &Config, now: u64, cpmm: bool) -> Result<Graduation> {
         match self.state {
             0 => return Err(Error::NotSoldOut),
             2 => return Err(Error::AlreadyGraduated),
             _ => {}
+        }
+        if c.p.cpmm.is_some() != cpmm {
+            return Err(Error::WrongConfig);
         }
         let migration_fee = bps_down(c.threshold, c.p.migration_fee_bps);
         let creator_part = bps_down(migration_fee, c.p.migration_creator_bps);
@@ -615,6 +653,27 @@ impl Curve {
         self.graduation_slot = now;
         self.reserve = 0;
         Ok(Graduation { pool_quote, pool_tokens: c.pool_tokens, leftover, migration_fee })
+    }
+
+    /// CPMM's creator fee collected after graduation (`claim_cpmm_fees`):
+    /// booked as fees in each token, split by `lp_creator_bps`.
+    pub fn book_cpmm_fees(&mut self, c: &Config, base: u64, quote: u64) -> Result<()> {
+        if c.p.cpmm.is_none() {
+            return Err(Error::WrongConfig);
+        }
+        if self.state != 2 {
+            return Err(Error::NotGraduated);
+        }
+        if base == 0 && quote == 0 {
+            return Err(Error::NothingToClaim);
+        }
+        let creator_quote = bps_down(quote, c.p.lp_creator_bps);
+        let creator_base = bps_down(base, c.p.lp_creator_bps);
+        self.creator_fees += creator_quote;
+        self.platform_fees += quote - creator_quote;
+        self.creator_base_fees += creator_base;
+        self.platform_base_fees += base - creator_base;
+        Ok(())
     }
 
     /// What the creator may claim from vesting at `now`.

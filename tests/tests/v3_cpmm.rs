@@ -1,7 +1,7 @@
 //! Graduation to Raydium CPMM (docs/SPEC-v3.md): the CPMM program and its
 //! devnet accounts, dumped by `tests/fetch-fixtures.sh`, in LiteSVM.
 //!
-//! This first part checks what the design relies on about CPMM itself,
+//! These check what the launchpad relies on about CPMM itself,
 //! with a plain wallet as the pool's creator: that `initialize_v2` runs
 //! here, what it costs its creator, where the LP goes, and that the
 //! creator fee can be collected.
@@ -14,6 +14,7 @@ use solana_keypair::Keypair;
 use solana_message::Message;
 use solana_signer::Signer;
 use solana_transaction::Transaction;
+use rattle_launchpad_tests::fixtures;
 use std::str::FromStr;
 
 const SOL: u64 = 1_000_000_000;
@@ -49,44 +50,6 @@ fn u64_at(d: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(d[at..at + 8].try_into().unwrap())
 }
 
-/// The base64 `data` of a `solana account --output json-compact` file, and its owner.
-fn fixture_account(name: &str) -> Account {
-    let path = format!("{}/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|_| panic!("missing {path}: run tests/fetch-fixtures.sh"));
-    let field = |k: &str| {
-        let i = text.find(&format!("\"{k}\":")).unwrap() + k.len() + 3;
-        text[i..].trim_start_matches(['[', '"']).split('"').next().unwrap().to_string()
-    };
-    let lamports = {
-        let i = text.find("\"lamports\":").unwrap() + 11;
-        text[i..].split([',', '}']).next().unwrap().trim().parse().unwrap()
-    };
-    Account { lamports, data: base64(&field("data")), owner: key(&field("owner")), executable: false, rent_epoch: 0 }
-}
-
-fn base64(s: &str) -> Vec<u8> {
-    let val = |c: u8| match c {
-        b'A'..=b'Z' => c - b'A',
-        b'a'..=b'z' => c - b'a' + 26,
-        b'0'..=b'9' => c - b'0' + 52,
-        b'+' => 62,
-        b'/' => 63,
-        _ => panic!("not base64"),
-    } as u32;
-    let b: Vec<u8> = s.bytes().filter(|&c| c != b'=').collect();
-    let mut out = Vec::new();
-    for ch in b.chunks(4) {
-        let mut n = 0u32;
-        for (i, &c) in ch.iter().enumerate() {
-            n |= val(c) << (18 - 6 * i);
-        }
-        for i in 0..ch.len() - 1 {
-            out.push((n >> (16 - 8 * i)) as u8);
-        }
-    }
-    out
-}
-
 struct Env {
     svm: LiteSVM,
 }
@@ -94,11 +57,9 @@ struct Env {
 impl Env {
     fn new() -> Env {
         let mut svm = LiteSVM::new().with_mainnet_features();
-        let so = format!("{}/fixtures/raydium_cpmm.so", env!("CARGO_MANIFEST_DIR"));
-        assert!(std::path::Path::new(&so).exists(), "missing {so}: run tests/fetch-fixtures.sh");
-        svm.add_program_from_file(cpmm(), &so).unwrap();
-        svm.set_account(amm_config(), fixture_account("cpmm_amm_config_0.json")).unwrap();
-        svm.set_account(fee_receiver(), fixture_account("cpmm_create_pool_fee.json")).unwrap();
+        svm.add_program_from_file(cpmm(), fixtures::program_path("raydium_cpmm.so")).unwrap();
+        svm.set_account(amm_config(), fixtures::account("cpmm_amm_config_0.json")).unwrap();
+        svm.set_account(fee_receiver(), fixtures::account("cpmm_create_pool_fee.json")).unwrap();
         Env { svm }
     }
 
@@ -320,4 +281,42 @@ fn cpmm_pays_its_creator_fee_to_the_pool_creator() {
     // 0.25% of each 10,000,000,000 swap's input.
     assert!(f0 > 0 && f1 > 0, "the creator fee accrued in both tokens");
     assert!(f0.abs_diff(25_000_000) <= 1 && f1.abs_diff(25_000_000) <= 1, "0.25% of the input: {f0} {f1}");
+}
+
+#[test]
+/// What claim_cpmm_fees relies on: CPMM pays the creator fee only into the
+/// creator's associated accounts, and its 15th account must be the creator
+/// fee share address ("creator_fee_share", creator, AmmConfig).
+fn cpmm_collects_only_into_associated_accounts() {
+    let mut env = Env::new();
+    let creator = Keypair::new();
+    env.svm.airdrop(&creator.pubkey(), 10 * SOL).unwrap();
+    let (a, b) = (env.mint(6), env.mint(9));
+    let p = pool_of(&a, &b);
+    let t0 = env.token(&p.mint0, &creator.pubkey(), 1_000_000_000_000);
+    let t1 = env.token(&p.mint1, &creator.pubkey(), 1_000_000_000_000);
+    env.send(&[initialize_v2(&p, &creator.pubkey(), &t0, &t1, 1_000_000_000_000, 1_000_000_000_000, Some(0))], &[&creator]).unwrap();
+    let mut clock = env.svm.get_sysvar::<solana_clock::Clock>();
+    clock.unix_timestamp += 10;
+    env.svm.set_sysvar(&clock);
+    let trader = Keypair::new();
+    env.svm.airdrop(&trader.pubkey(), 10 * SOL).unwrap();
+    let u0 = env.token(&p.mint0, &trader.pubkey(), 100_000_000_000);
+    let u1 = env.token(&p.mint1, &trader.pubkey(), 100_000_000_000);
+    env.send(&[swap(&p, &trader.pubkey(), &u0, &u1, &p.mint0, 10_000_000_000)], &[&trader]).unwrap();
+    // Plain (non-associated) token accounts of the creator's.
+    let n0 = env.token(&p.mint0, &creator.pubkey(), 0);
+    let n1 = env.token(&p.mint1, &creator.pubkey(), 0);
+    let mut ix = collect_creator_fee(&p, &creator.pubkey());
+    ix.accounts[8].pubkey = n0;
+    ix.accounts[9].pubkey = n1;
+    assert!(env.send(&[ix], &[&creator]).unwrap_err().contains("Custom(3014)"), "AccountNotAssociatedTokenAccount");
+    // A random 15th account.
+    let mut ix = collect_creator_fee(&p, &creator.pubkey());
+    ix.accounts[14].pubkey = Address::new_unique();
+    assert!(env.send(&[ix], &[&creator]).unwrap_err().contains("Custom(2006)"), "ConstraintSeeds on the fee share");
+    let mut ix = collect_creator_fee(&p, &creator.pubkey());
+    ix.accounts.truncate(14);
+    assert!(env.send(&[ix], &[&creator]).unwrap_err().contains("Custom(3005)"), "the fee share is required");
+    env.send(&[collect_creator_fee(&p, &creator.pubkey())], &[&creator]).unwrap();
 }

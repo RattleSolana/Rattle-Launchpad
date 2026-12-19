@@ -1,5 +1,6 @@
 //! Shared code for the tests and the build: the v3 reference model, random
 //! configs, and the v3 compile.
+pub mod fixtures;
 pub mod gen;
 pub mod model;
 

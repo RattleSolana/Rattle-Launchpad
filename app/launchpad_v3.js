@@ -153,7 +153,11 @@ export function decodeConfig(data, address) {
   c.baseFees = (c.feeMode & BASE_FEES) !== 0n;
   c.referrerAllowlist = (c.feeMode & REFERRER_ALLOWLIST) !== 0n;
   // Bits 16–31: the share of each fee for holders who stake (holder rewards).
-  c.holderShareBps = c.feeMode >> HOLDER_SHARE_SHIFT;
+  c.holderShareBps = (c.feeMode >> HOLDER_SHARE_SHIFT) & 0xffffn;
+  // Bit 6: graduation into Raydium's CPMM, on the AmmConfig in bits 32–47; bit 7 burns the LP.
+  c.graduateCpmm = (c.feeMode & 64n) !== 0n;
+  c.burnLp = (c.feeMode & 128n) !== 0n;
+  c.cpmmIndex = (c.feeMode >> 32n) & 0xffffn;
   c.feeMode &= 15n;
   const n = Number(u64(data, 336));
   for (let i = 0; i < n; i++) {

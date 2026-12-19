@@ -133,7 +133,21 @@ async function freshAccount(address) {
   }
 }
 
+const rateLimited = (e) => /\b429\b|rate limit|Too many requests/i.test(String(e?.message ?? e));
+/** `fn()`, tried again while the RPC refuses it for rate limits (up to about 3 more minutes). */
+async function patient(fn) {
+  for (let i = 0; ; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (!rateLimited(e) || i >= 4) throw e;
+      await new Promise((r) => setTimeout(r, 10_000 * (i + 1)));
+    }
+  }
+}
+
 async function send(tx, what, signers = []) {
+  let sig = null;
   try {
     // The app unwraps the SOL it wraps for a trade by closing the wrapped-SOL
     // account after. If you already had that account (with wrapped SOL of
@@ -141,18 +155,19 @@ async function send(tx, what, signers = []) {
     const wsol = v3.ata(wallet.publicKey, v3.NATIVE_MINT);
     const closes = tx.instructions.filter((i) => i.programId.equals(v3.TOKEN_PROGRAM_ID) && i.data.length === 1 && i.data[0] === 9 && i.keys[0].pubkey.equals(wsol));
     let kept = false;
-    if (closes.length && (await conn.getAccountInfo(wsol))) {
+    if (closes.length && (await patient(() => conn.getAccountInfo(wsol)))) {
       tx.instructions = tx.instructions.filter((i) => !closes.includes(i));
       kept = true;
     }
-    const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash();
+    const { blockhash, lastValidBlockHeight } = await patient(() => conn.getLatestBlockhash());
     tx.feePayer = wallet.publicKey;
     tx.recentBlockhash = blockhash;
     if (signers.length) tx.partialSign(...signers);
     const signed = await wallet.signTransaction(tx);
-    const sig = await conn.sendRawTransaction(signed.serialize());
-    await conn.confirmTransaction({ signature: sig, blockhash, lastValidBlockHeight }, "confirmed");
-    const status = await conn.getSignatureStatus(sig);
+    sig = await patient(() => conn.sendRawTransaction(signed.serialize()));
+    // Sent: from here a busy RPC must not report it as failed (it may well have landed).
+    await patient(() => conn.confirmTransaction({ signature: sig, blockhash, lastValidBlockHeight }, "confirmed"));
+    const status = await patient(() => conn.getSignatureStatus(sig));
     if (status.value?.err) throw new Error(JSON.stringify(status.value.err));
     if (status.value?.slot) landed = Math.max(landed, status.value.slot);
     toast(`${what}: done.${kept ? " Your wrapped-SOL account was already open, so it stays open (unwrap it in your wallet when you like)." : ""}`, explorer("tx", sig));
@@ -160,6 +175,10 @@ async function send(tx, what, signers = []) {
     await showBalance().catch(() => {});
     return sig;
   } catch (e) {
+    if (sig && rateLimited(e)) {
+      toast(`${what}: sent, but the RPC is too busy to confirm it. Check it in the explorer before trying again.`, explorer("tx", sig), true);
+      return null;
+    }
     toast(`${what} failed: ${explain(e)}`, null, true);
     return null;
   }

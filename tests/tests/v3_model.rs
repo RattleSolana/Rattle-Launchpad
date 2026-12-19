@@ -741,3 +741,57 @@ fn a_stake_earns_nothing_before_it_is_active() {
     }
     assert!(checked > cases() / 4, "ran often: {checked}");
 }
+
+/// A config graduates one way: CPMM configs (pool fee 0) with
+/// graduate_cpmm, others (pool fee 1..=1,000) with graduate; the amounts
+/// are the same either way.
+#[test]
+fn cpmm_graduation_moves_the_own_pool_amounts() {
+    let mut rng = Rng(0x5eed_00c1);
+    for _ in 0..cases() {
+        let own = random_config(&mut rng);
+        let mut p = own.p.clone();
+        p.cpmm = Some(Cpmm { amm_config_index: rng.below(1 << 16) as u16, burn_lp: rng.below(2) == 0 });
+        assert_eq!(Config::new(p.clone()).unwrap_err(), Error::BadParams, "CPMM with a pool v3 fee");
+        p.pool_fee_bps = 0;
+        let cpmm = Config::new(p).unwrap();
+        let mut q = own.p.clone();
+        q.pool_fee_bps = 0;
+        assert_eq!(Config::new(q).unwrap_err(), Error::BadParams, "pool v3 without a fee");
+        assert_eq!((cpmm.sale_amount, cpmm.threshold, cpmm.pool_tokens), (own.sale_amount, own.threshold, own.pool_tokens));
+        let mut a = Curve::launch(0);
+        a.state = 1;
+        let mut b = a.clone();
+        assert_eq!(a.clone().graduate(&cpmm, 5).unwrap_err(), Error::WrongConfig);
+        assert_eq!(b.clone().graduate_cpmm(&own, 5).unwrap_err(), Error::WrongConfig);
+        assert_eq!(a.graduate(&own, 5).unwrap(), b.graduate_cpmm(&cpmm, 5).unwrap());
+        assert_eq!((a.creator_fees, a.platform_fees, a.state), (b.creator_fees, b.platform_fees, b.state));
+        assert_eq!(b.graduate_cpmm(&cpmm, 6).unwrap_err(), Error::AlreadyGraduated);
+    }
+}
+
+/// CPMM's creator fee is booked whole: creator + platform = what came in,
+/// in each token, the creator's part `lp_creator_bps` rounded down.
+#[test]
+fn cpmm_fees_are_booked_whole() {
+    let mut rng = Rng(0x5eed_00c2);
+    for _ in 0..cases() {
+        let mut p = random_config(&mut rng).p;
+        p.pool_fee_bps = 0;
+        p.cpmm = Some(Cpmm { amm_config_index: 0, burn_lp: false });
+        let c = Config::new(p).unwrap();
+        let mut curve = Curve::launch(0);
+        assert_eq!(curve.book_cpmm_fees(&c, 1, 1).unwrap_err(), Error::NotGraduated);
+        curve.state = 1;
+        curve.graduate_cpmm(&c, 0).unwrap();
+        assert_eq!(curve.book_cpmm_fees(&c, 0, 0).unwrap_err(), Error::NothingToClaim);
+        let before = curve.clone();
+        let (base, quote) = (rng.wide(1 << 60), rng.wide(1 << 60));
+        curve.book_cpmm_fees(&c, base, quote).unwrap();
+        let (cq, pq) = (curve.creator_fees - before.creator_fees, curve.platform_fees - before.platform_fees);
+        let (cb, pb) = (curve.creator_base_fees - before.creator_base_fees, curve.platform_base_fees - before.platform_base_fees);
+        assert_eq!((cq + pq, cb + pb), (quote, base));
+        assert_eq!(cq, (quote as u128 * c.p.lp_creator_bps as u128 / 10_000) as u64);
+        assert_eq!(cb, (base as u128 * c.p.lp_creator_bps as u128 / 10_000) as u64);
+    }
+}
