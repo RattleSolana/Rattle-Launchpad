@@ -400,6 +400,17 @@ config has no pool fee. Whichever runs first wins; the other then
 refuses (ALREADY_GRADUATED). The trust assumption that remains: for a
 day after sell-out the launch depends on CPMM working as tested.
 
+Who pays: `graduate_cpmm`'s caller pays CPMM's create-pool fee (0.15 SOL
+on devnet's AmmConfig 0) and gets nothing back for it. If nobody pays
+within the day, the fallback gives the launch a pool v3 pool, its
+liquidity locked in positions (not burned, even with BURN_LP) and no
+CPMM creator fee. So the platform or the creator is the expected payer,
+and the page says so on the graduate button of a CPMM launch. Vesting
+starts at the slot graduation actually happens, either way. The
+sweep-only mode of `claim_cpmm_fees` works for a launch that fell back
+(it books what the authority's accounts hold); collecting from CPMM
+then has no pool to collect from.
+
 **Fees after graduation: `claim_cpmm_fees` (18).** Accounts: curve w,
 config, curve authority w, base vault w, quote vault w, mint, quote mint,
 token, system, CPMM program, CPMM authority, pool state w, AmmConfig,
@@ -453,6 +464,88 @@ accounts or checks (as on 2026-09-19 and 2026-10-30) could break
 then wait sold out, with their funds in the vaults. The CPI buffers in
 `cpi.rt` grew to 24 metas and 24 infos (the heap layout moved; SCRATCH
 is now HEAP + 2560).
+
+## Token-2022 launch tokens (design; not built)
+
+A config may launch its tokens as Token-2022 mints instead of SPL Token
+mints. The quote mint stays an SPL Token mint (as now: a Token-2022 quote
+mint is refused). This section is the contract for that option; SPL Token
+launches are unchanged.
+
+**What the mint is.** The launchpad creates the mint itself, at the
+mint PDA `("mint", curve)` as now, with exactly two extensions:
+MetadataPointer, pointing at the mint, and TokenMetadata, the name,
+symbol and URI held in the mint. No other extension can be present,
+because nobody else ever initializes this account: in particular no
+transfer fee, transfer hook, permanent delegate, confidential transfers,
+non-transferability, interest or default account state. There is no
+freeze authority. Metaplex's metadata account isn't made for these
+launches (the metadata program isn't called).
+
+**Facts checked against Token-2022 in LiteSVM** (`tests/tests/v3_token2022.rs`,
+from a plain wallet):
+- Created with `165 + 1 + 4 + 64 = 234` bytes (the mint padded to an
+  account's length, the account-type byte, the pointer), pre-funded for
+  the final size; `InitializeMetadataPointer` (authority none, address =
+  the mint), `InitializeMint2` (decimals, mint authority, no freeze),
+  then the metadata interface's `Initialize` (discriminator
+  `sha256("spl_token_metadata_interface:initialize_account")[..8]` =
+  `[210,225,30,162,88,184,77,141]`, the three Borsh strings; accounts
+  mint w, update authority, mint, mint authority s), which reallocates the
+  mint to its final size: `318 + len(name) + len(symbol) + len(uri)`
+  bytes (318 to 560 within the launch's limits). About 6,300 compute
+  units in all.
+- Removing the mint authority (`SetAuthority`, MintTokens, none) keeps
+  the metadata. The metadata's update authority can be changed or set
+  to none (`update_the_authority`, `[215,228,166,228,84,100,86,123]`);
+  once none, nobody can change it.
+- Accounts of such a mint are 165 bytes with no extension needed, and a
+  plain `Transfer` (3) moves the tokens (1,456 units): no `TransferChecked`,
+  as the mint has no transfer fee or hook.
+
+**Config.** `fee_mode` bit 8 (256), TOKEN_2022. Allowed with every other
+option, CPMM graduation included (CPMM takes such a mint, with
+Token-2022 as that side's token program: `cpmm_takes_a_token_2022_mint_with_metadata`
+in `tests/tests/v3_cpmm.rs`). Old configs have 0 there. Until the
+program change, the deployed program refuses the bit (BAD_PARAMS); the
+model already describes the target (`ConfigParams::token_2022`).
+
+**Metadata policy.** As now: 0 immutable (the update authority is set to
+none at launch), 1 the creator, 2 the partner (the metadata's update
+authority). The update instruction for policies 1 and 2 is Token-2022's
+own (`updating_field`), signed by that authority directly; the
+launchpad isn't involved after launch.
+
+**Accounts and programs.** The base vault, the holder vault and pool v3's
+base vault are Token-2022 accounts (165 bytes) for these launches. Every
+instruction that moves base tokens names the base token program: those
+that move only base tokens (claim_vesting, the base-fee claims, holder
+stake and unstake) take it in their existing token slot; those that move
+both (launch, the four trades, graduate, graduate_cpmm, claim_cpmm_fees,
+and pool v3's open, swap, add, remove and claims) take it as one more
+account at the end. The programs check it: Token-2022 for a TOKEN_2022
+config, SPL Token otherwise, and every base token account's owner and
+mint against it.
+
+**What a holder's own account can do.** Token-2022 lets a holder put
+extensions on their own token account. Two can make that holder's own
+transfers through the launchpad fail: CPI Guard (a sell, stake or LP
+add, where they sign a transfer the launchpad makes) and Memo Transfer
+(as a recipient, without a memo). That only affects that holder, who can
+turn them off; the launchpad doesn't add memos.
+
+**Model.** The money is unchanged; the model gains the config bit and
+the mint's size (the launch's rent): `token_2022_mint_size(name, symbol,
+uri)`.
+
+**Tests to write with the program change** (after the CPMM re-check):
+launches on a TOKEN_2022 config for both quote kinds, the mint's
+extensions and size, metadata under each policy, every base-moving
+instruction with the right program and with each substitution (SPL
+Token for Token-2022 and back, another Token-2022 mint, a 165-byte
+account of another program), a full life (trades, sell-out, both
+graduation paths, vesting, base fees, holder rewards, pool v3 and CPMM),
+and a holder account with CPI Guard refused only for its owner.
 
 ## Vesting
 

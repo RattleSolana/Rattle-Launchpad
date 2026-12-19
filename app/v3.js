@@ -961,7 +961,7 @@ async function showCpmmCost(o) {
   if (open !== o || !a) return;
   const fee = v3.cpmmCreatePoolFee(a.data);
   o.cpmmFee = fee;
-  $("graduate-cost").textContent = `Graduating creates the pool on Raydium's CPMM. You pay its create-pool fee, ${sol(fee)} SOL, and about 0.016 SOL of rent for its accounts; the transaction lends ${sol(fee + v3.CPMM_RENT_ALLOWANCE)} SOL and gives back what CPMM doesn't use.`;
+  $("graduate-cost").textContent = `Graduating creates the pool on Raydium's CPMM. Whoever graduates pays its create-pool fee, ${sol(fee)} SOL, and about 0.016 SOL of rent for its accounts, and gets nothing back for it: the platform or the creator is expected to. (The transaction lends ${sol(fee + v3.CPMM_RENT_ALLOWANCE)} SOL and gives back what CPMM doesn't use.) If nobody graduates it within about a day, anyone can graduate it into this launchpad's own pool instead, with its liquidity locked.`;
 }
 const sol = (lamports) => (Number(lamports) / 1e9).toLocaleString("en-US", { maximumFractionDigits: 4 });
 

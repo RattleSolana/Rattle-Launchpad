@@ -397,6 +397,17 @@ use", custom 0; H-1: ACCOUNTING, 16).
 The fallback changes pool v3 (`pool.rt`: the 0.25% for a config without a
 pool fee), so deploying this needs both programs upgraded.
 
+**Re-check at `854e698`.** C-1, H-1, M-1 and L-1 verified, nothing
+exploitable: every derived address pre-funded with 3 SOL, one at a time
+and all at once, in both quote kinds, and graduation succeeds; the
+fallback's boundary is exact; either graduation after the other gives
+ALREADY_GRADUATED. Three notes, documented in SPEC-v3 (info): the sweep
+mode also works on a CPMM launch that fell back to pool v3;
+`graduate_cpmm`'s caller pays CPMM's fee unrefunded, so if nobody does,
+the fallback gives locked (not burned) liquidity and no CPMM creator
+fee: the platform or creator is the expected payer, and the page says
+so; vesting starts at the actual graduation slot.
+
 ## Trust model and known limitations
 
 * **The upgrade authority can change everything.** Both v3 programs are
