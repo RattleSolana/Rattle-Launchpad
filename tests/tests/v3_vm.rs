@@ -1263,6 +1263,49 @@ fn the_leftover_goes_only_to_the_receiver() {
     expect_code(env.send(&[ix], &[&payer]), WRONG_OWNER, "the leftover to someone else");
 }
 
+fn spl_transfer(from: &Address, to: &Address, owner: &Address, amount: u64) -> Instruction {
+    let mut data = vec![3u8];
+    data.extend_from_slice(&amount.to_le_bytes());
+    ix(token_program(), data, vec![AccountMeta::new(*from, false), AccountMeta::new(*to, false), AccountMeta::new_readonly(*owner, true)])
+}
+
+/// Base tokens sent straight to a curve's base vault sit outside its books:
+/// trading, sell-out, graduation and vesting all still work, and the
+/// donation stays where it is. (Second review, F1: the vault's balance had
+/// to equal the books exactly, so one donated token stopped the launch for
+/// good, and after sell-out stranded everything it raised.)
+#[test]
+fn base_tokens_donated_to_the_curve_do_not_block_trading() {
+    let mut env = Env::new();
+    let (l, _, _, t, _) = two_launches(&mut env);
+    env.send(&[spl_transfer(&t.base, &l.base_vault, &t.kp.pubkey(), 1)], &[&t.kp]).unwrap();
+    env.trade(&l, Kind::BuyExactIn, &t, 1_000_000_000, 0, None).unwrap();
+    env.trade(&l, Kind::SellExactIn, &t, 1_000_000_000, 0, None).unwrap();
+    let c = Config::new(simple_params()).unwrap();
+    assert_eq!(env.amount(&l.base_vault), c.p.total_supply - env.curve(&l).sold + 1, "the donated token stays, outside the books");
+    sell_out(&mut env, &l, &t);
+}
+
+#[test]
+fn base_tokens_donated_to_the_curve_do_not_block_graduation_or_vesting() {
+    let mut env = Env::new();
+    let (l, _, creator, t, _) = two_launches(&mut env);
+    sell_out(&mut env, &l, &t);
+    env.send(&[spl_transfer(&t.base, &l.base_vault, &t.kp.pubkey(), 7)], &[&t.kp]).unwrap();
+    let payer = env.user();
+    let left = env.token_account(&l.mint, &env.leftover.pubkey(), 0);
+    let ix = env.graduate_ix(&l, &payer.pubkey(), &left);
+    env.send(&[ix], &[&payer]).unwrap();
+    // More after graduation; vesting still pays out, in full.
+    env.send(&[spl_transfer(&t.base, &l.base_vault, &t.kp.pubkey(), 3)], &[&t.kp]).unwrap();
+    env.warp(10_000_000);
+    let cb = env.token_account(&l.mint, &creator.pubkey(), 0);
+    env.send(&[env.vest_ix(&l, &creator.pubkey(), &cb)], &[&creator]).unwrap();
+    let c = Config::new(simple_params()).unwrap();
+    assert_eq!(env.amount(&cb), c.p.vest_amount);
+    assert_eq!(env.amount(&l.base_vault), 10, "only the donations are left");
+}
+
 /// Wrapped SOL: SOL sent to the pool's quote-vault address before
 /// graduation becomes part of the vault's balance when it's initialized (a
 /// native account's balance is its lamports above the rent reserve). That

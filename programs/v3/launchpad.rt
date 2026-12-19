@@ -157,6 +157,18 @@ fn surplus(curve: u64, quote_vault: u64) -> u64 {
     (held - owed) as u64
 }
 
+/// What the base vault holds above `owed`, the tokens the curve accounts
+/// for. Anyone can send tokens to the vault; they sit outside the books,
+/// and no instruction may change them, exactly as for the quote vault.
+fn base_surplus(base_vault: u64, owed: u64) -> u64 {
+    let held = token_amount(base_vault);
+    if held < owed {
+        log("the base vault holds less than the curve owes");
+        abort();
+    }
+    held - owed
+}
+
 // ---------------------------------------------------------------- config
 
 /// The 20 numbers of create_config, as offsets into the config.
@@ -623,6 +635,7 @@ fn trade_core(
         return SOLD_OUT;
     }
     let before = surplus(curve, quote_vault);
+    let base_before = base_surplus(base_vault, cfg.total_supply - cur.sold);
     let now = slot();
     let rate = rate(c, d, now);
     let sold = cur.sold;
@@ -732,7 +745,7 @@ fn trade_core(
     if surplus(curve, quote_vault) != before {
         return ACCOUNTING;
     }
-    if token_amount(base_vault) != cfg.total_supply - cur.sold {
+    if base_surplus(base_vault, cfg.total_supply - cur.sold) != base_before {
         return ACCOUNTING;
     }
     log_u64(tokens, quote, fee, rate, referral);
@@ -858,12 +871,13 @@ fn claim_vesting(input: u64, data_len: u64, program_id: u64) -> u64 {
     if amount == 0 {
         return NOTHING_TO_CLAIM;
     }
+    let base_before = base_surplus(base_vault, cfg.vest_amount - cur.vest_claimed);
     cur.vest_claimed = unlocked;
     authority_seeds(curve);
     if token_transfer(token, base_vault, creator_base, authority, amount, 3) != 0 {
         return CALL_FAILED;
     }
-    if token_amount(base_vault) != cfg.vest_amount - cur.vest_claimed {
+    if base_surplus(base_vault, cfg.vest_amount - cur.vest_claimed) != base_before {
         return ACCOUNTING;
     }
     0
@@ -929,6 +943,8 @@ fn graduate(input: u64, data_len: u64, program_id: u64) -> u64 {
         return WRONG_OWNER;
     }
     let before = surplus(curve, quote_vault);
+    // Sold out: the curve owes the pool's tokens, the vesting and the leftover.
+    let base_before = base_surplus(base_vault, cfg.total_supply - cur.sold);
     let threshold = cfg.threshold;
     let migration_fee = bps_down(threshold, cfg.migration_fee_bps);
     let creator_part = bps_down(migration_fee, cfg.migration_creator_bps);
@@ -986,7 +1002,7 @@ fn graduate(input: u64, data_len: u64, program_id: u64) -> u64 {
         return CALL_FAILED;
     }
     // The pool took exactly its share.
-    if token_amount(base_vault) != cfg.vest_amount + leftover {
+    if base_surplus(base_vault, cfg.vest_amount + leftover) != base_before {
         return ACCOUNTING;
     }
     if surplus(curve, quote_vault) != before {
