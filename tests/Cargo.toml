@@ -7,6 +7,9 @@ description = "Runs the launchpad program in Solana's VM against a reference mod
 
 [dependencies]
 rattle-svm = { git = "https://github.com/RattleSolana/Rattle-Svm" }
+# v3 is built with the released compiler (u128, structs, modules); v2 keeps
+# the version above, so its deployed bytes still match.
+rattle-svm-v3 = { package = "rattle-svm", git = "https://github.com/RattleSolana/Rattle-Svm", tag = "v0.1.0" }
 litesvm = "0.18.4"
 solana-account = "4"
 solana-address = "2"

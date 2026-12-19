@@ -1,0 +1,796 @@
+//! Rattle Pool v3: the constant-product pool graduated v3 launches move
+//! into. Fees are taken in the quote token and shared among liquidity
+//! positions by shares; the two positions graduation creates are locked for
+//! good and can only claim fees. docs/SPEC-v3.md, "Pool v3", is the
+//! specification; tests/src/model.rs has the reference model.
+//!
+//! Instructions (data starts with a u64 tag; numbers are u64):
+//!   0 open(quote, base)        only through a launchpad v3 graduation
+//!       [pool w, authority, base vault w, quote vault w, creator's locked position w,
+//!        platform's locked position w, base mint, quote mint, curve, config,
+//!        curve authority s, curve base vault w, curve quote vault w, payer w s,
+//!        system, token]
+//!   1 swap(side, amount_in, min_out)   side 0 buys base with quote, 1 sells base
+//!       [pool w, authority, base vault w, quote vault w, trader s, trader quote w,
+//!        trader base w, token]
+//!   2 add_liquidity(max_quote, max_base, min_shares)
+//!       [pool w, position w, owner w s, owner quote w, owner base w,
+//!        base vault w, quote vault w, system, token]
+//!   3 remove_liquidity(shares, min_quote, min_base)
+//!       [pool w, position w, owner s, owner quote w, owner base w,
+//!        base vault w, quote vault w, authority, token]
+//!   4 claim_fees()
+//!       [pool w, position w, owner s, owner quote w, quote vault w, authority, token]
+
+mod cpi;
+mod ids;
+mod state;
+
+use sol::*;
+use cpi::*;
+use ids::*;
+use state::*;
+
+const POOL_MAGIC: u64 = 0x0033_564c_4f4f_5052; // "RPOOLV3\0"
+const POSITION_MAGIC: u64 = 0x0033_5653_4f50_5052; // "RPOSV3\0\0"
+
+#[repr(C)]
+struct Pool {
+    magic: u64,
+    curve: [u8; 32],
+    base_mint: [u8; 32],
+    quote_mint: [u8; 32],
+    creator: [u8; 32],
+    fee_recipient: [u8; 32],
+    quote: u64,
+    base: u64,
+    shares: u64,
+    fee_bps: u64,
+    acc_lo: u64,
+    acc_hi: u64,
+    fees_owed: u64,
+    authority_bump: u64,
+    base_bump: u64,
+    quote_bump: u64,
+    bump: u64,
+}
+
+const POOL_SIZE: u64 = 256;
+const POOL_AUTHORITY_BUMP: u64 = 224;
+const POOL_BASE_BUMP: u64 = 232;
+const POOL_QUOTE_BUMP: u64 = 240;
+
+#[repr(C)]
+struct Position {
+    magic: u64,
+    pool: [u8; 32],
+    owner: [u8; 32],
+    shares: u64,
+    snap_lo: u64,
+    snap_hi: u64,
+    pending: u64,
+    locked: u64,
+    bump: u64,
+}
+
+const POSITION_SIZE: u64 = 128;
+
+const BUY: u64 = 0;
+
+// ------------------------------------------------------------------ maths
+
+fn acc(p: u64) -> u128 {
+    let pool = Pool::at(p);
+    ((pool.acc_hi as u128) << 64) | pool.acc_lo as u128
+}
+
+fn set_acc(p: u64, v: u128) {
+    let pool = Pool::at(p);
+    pool.acc_hi = (v >> 64) as u64;
+    pool.acc_lo = v as u64;
+}
+
+/// `(delta · shares) >> 64` without leaving 128 bits.
+fn share_of(delta: u128, shares: u64) -> u64 {
+    let hi = delta >> 64;
+    let lo = delta & 0xffff_ffff_ffff_ffff;
+    (hi * shares as u128 + ((lo * shares as u128) >> 64)) as u64
+}
+
+/// Credits the position at `pos` with its fees since its snapshot.
+fn settle(p: u64, pos: u64) {
+    let a = acc(p);
+    let position = Position::at(pos);
+    let snap = ((position.snap_hi as u128) << 64) | position.snap_lo as u128;
+    position.pending = position.pending + share_of(a - snap, position.shares);
+    position.snap_hi = (a >> 64) as u64;
+    position.snap_lo = a as u64;
+}
+
+fn take_fee(p: u64, fee: u64) {
+    let pool = Pool::at(p);
+    set_acc(p, acc(p) + ((fee as u128) << 64) / pool.shares as u128);
+    pool.fees_owed = pool.fees_owed + fee;
+}
+
+fn isqrt(n: u128) -> u128 {
+    if n < 2 {
+        return n;
+    }
+    // Newton's method from a power of two above the root.
+    let mut bits: u64 = 0;
+    while bits < 128 && (n >> bits) > 0 {
+        bits += 1;
+    }
+    let mut x: u128 = 1 << ((bits + 1) / 2);
+    let mut y = (x + n / x) / 2;
+    while y < x {
+        x = y;
+        y = (x + n / x) / 2;
+    }
+    x
+}
+
+// --------------------------------------------------------------- accounts
+
+fn pool_seeds(pool: u64, name: u64, name_len: u64, bump_offset: u64) {
+    cpi_seed(0, name, name_len);
+    cpi_seed(1, pool + ACC_KEY, 32);
+    cpi_seed(2, pool + ACC_DATA + bump_offset, 1);
+}
+
+fn authority_seeds(pool: u64) {
+    pool_seeds(pool, "authority".as_ptr(), 9, POOL_AUTHORITY_BUMP);
+}
+
+fn is_address(acc: u64, n_seeds: u64, program_id: u64) -> bool {
+    if create_program_address(CPI_SEEDS, n_seeds, program_id, CPI_ADDRESS) != 0 {
+        return false;
+    }
+    key_eq(CPI_ADDRESS, acc + ACC_KEY)
+}
+
+/// Checks the pool, and the authority and vaults when given (not 0).
+fn check_pool(pool: u64, authority: u64, base_vault: u64, quote_vault: u64, token: u64, program_id: u64) -> u64 {
+    if !key_eq(pool + ACC_OWNER, program_id) {
+        return NOT_OWNED;
+    }
+    if load_u64(pool + ACC_DATA_LEN) < POOL_SIZE || load_u64(pool + ACC_DATA) != POOL_MAGIC {
+        return WRONG_ACCOUNT_TYPE;
+    }
+    if !writable(pool) {
+        return NOT_WRITABLE;
+    }
+    if !key_eq(token + ACC_KEY, token_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    if authority != 0 {
+        authority_seeds(pool);
+        if !is_address(authority, 3, program_id) {
+            return WRONG_ADDRESS;
+        }
+    }
+    if base_vault != 0 {
+        pool_seeds(pool, "base".as_ptr(), 4, POOL_BASE_BUMP);
+        if !is_address(base_vault, 3, program_id) {
+            return WRONG_ADDRESS;
+        }
+        if !writable(base_vault) {
+            return NOT_WRITABLE;
+        }
+    }
+    if quote_vault != 0 {
+        pool_seeds(pool, "quote".as_ptr(), 5, POOL_QUOTE_BUMP);
+        if !is_address(quote_vault, 3, program_id) {
+            return WRONG_ADDRESS;
+        }
+        if !writable(quote_vault) {
+            return NOT_WRITABLE;
+        }
+    }
+    0
+}
+
+/// Checks that `position` is this pool's position account owned by `owner`.
+fn check_position(pool: u64, position: u64, owner: u64, program_id: u64) -> u64 {
+    if !key_eq(position + ACC_OWNER, program_id) {
+        return NOT_OWNED;
+    }
+    if load_u64(position + ACC_DATA_LEN) < POSITION_SIZE || load_u64(position + ACC_DATA) != POSITION_MAGIC {
+        return WRONG_ACCOUNT_TYPE;
+    }
+    if !writable(position) {
+        return NOT_WRITABLE;
+    }
+    let pos = Position::at(position + ACC_DATA);
+    if !key_eq(pos.pool.as_ptr(), pool + ACC_KEY) {
+        return WRONG_ADDRESS;
+    }
+    // Its address, from its seeds and bump: a position is only ever where
+    // this program put it.
+    let bump = position + ACC_DATA + 112;
+    if pos.locked == 0 {
+        cpi_seed(0, "position".as_ptr(), 8);
+        cpi_seed(1, pool + ACC_KEY, 32);
+        cpi_seed(2, owner + ACC_KEY, 32);
+        cpi_seed(3, bump, 1);
+        if !is_address(position, 4, program_id) {
+            return WRONG_ADDRESS;
+        }
+    } else {
+        if key_eq(pos.owner.as_ptr(), Pool::at(pool + ACC_DATA).creator.as_ptr()) {
+            cpi_seed(0, "locked-creator".as_ptr(), 14);
+        } else {
+            cpi_seed(0, "locked-platform".as_ptr(), 15);
+        }
+        cpi_seed(1, pool + ACC_KEY, 32);
+        cpi_seed(2, bump, 1);
+        if !is_address(position, 3, program_id) {
+            // The creator may also be the fee recipient.
+            cpi_seed(0, "locked-platform".as_ptr(), 15);
+            if !is_address(position, 3, program_id) {
+                return WRONG_ADDRESS;
+            }
+        }
+    }
+    if !signer(owner) {
+        return NOT_SIGNER;
+    }
+    if !key_eq(pos.owner.as_ptr(), owner + ACC_KEY) {
+        return WRONG_OWNER;
+    }
+    0
+}
+
+/// What the vaults hold beyond what the pool owes; aborts if less.
+/// Returns quote surplus · 2^64 + base surplus, so one compare checks both.
+fn surplus(pool: u64, base_vault: u64, quote_vault: u64) -> u128 {
+    let p = Pool::at(pool + ACC_DATA);
+    let owed_quote = p.quote as u128 + p.fees_owed as u128;
+    let held_quote = token_amount(quote_vault) as u128;
+    let held_base = token_amount(base_vault);
+    if held_quote < owed_quote || held_base < p.base {
+        log("a pool vault holds less than the pool owes");
+        abort();
+    }
+    ((held_quote - owed_quote) << 64) | (held_base - p.base) as u128
+}
+
+/// Finds ("name", pool), checks it is `acc` and keeps its bump at
+/// `bump_offset` in the pool; leaves the seeds set.
+fn find_pool_address(pool: u64, acc: u64, name: u64, name_len: u64, bump_offset: u64, program_id: u64) -> u64 {
+    cpi_seed(0, name, name_len);
+    cpi_seed(1, pool + ACC_KEY, 32);
+    cpi_find_address(2, program_id);
+    if !key_eq(CPI_ADDRESS, acc + ACC_KEY) {
+        return WRONG_ADDRESS;
+    }
+    store_u64(pool + ACC_DATA + bump_offset, load_u8(CPI_BUMP) as u64);
+    pool_seeds(pool, name, name_len, bump_offset);
+    0
+}
+
+/// Creates a pool vault: a token account of `mint` owned by the pool's authority.
+fn create_vault(pool: u64, vault: u64, mint: u64, authority: u64, payer: u64, system: u64, token: u64, name: u64, name_len: u64, bump_offset: u64, program_id: u64) -> u64 {
+    if find_pool_address(pool, vault, name, name_len, bump_offset, program_id) != 0 {
+        return WRONG_ADDRESS;
+    }
+    let e = create_at_address(payer, vault, system, token + ACC_KEY, TOKEN_ACCOUNT_SIZE, 3);
+    if e != 0 {
+        return e;
+    }
+    token_init_account(token, vault, mint, authority + ACC_KEY)
+}
+
+/// Creates a position account at seeds 0..n (bump included) for `owner`.
+fn create_position(pool: u64, position: u64, owner_key: u64, locked: u64, payer: u64, system: u64, n_seeds: u64, program_id: u64) -> u64 {
+    let e = create_at_address(payer, position, system, program_id, POSITION_SIZE, n_seeds);
+    if e != 0 {
+        return e;
+    }
+    let pos = Position::at(position + ACC_DATA);
+    copy32(pos.pool.as_ptr(), pool + ACC_KEY);
+    copy32(pos.owner.as_ptr(), owner_key);
+    pos.locked = locked;
+    pos.bump = load_u8(CPI_BUMP) as u64;
+    pos.magic = POSITION_MAGIC;
+    0
+}
+
+// ------------------------------------------------------------------- open
+
+fn open(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
+    if load_u64(input) != 16 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    if data_len != 24 {
+        return BAD_DATA;
+    }
+    let pool = account(input, 0);
+    let authority = account(input, 1);
+    let base_vault = account(input, 2);
+    let quote_vault = account(input, 3);
+    let creator_position = account(input, 4);
+    let platform_position = account(input, 5);
+    let base_mint = account(input, 6);
+    let quote_mint = account(input, 7);
+    let curve = account(input, 8);
+    let config = account(input, 9);
+    let curve_authority = account(input, 10);
+    let curve_base = account(input, 11);
+    let curve_quote = account(input, 12);
+    let payer = account(input, 13);
+    let system = account(input, 14);
+    let token = account(input, 15);
+    // Only a launchpad v3 curve's own authority can open a pool, for that
+    // curve's mint: that authority signs only inside graduate.
+    let launchpad = launchpad_program_id();
+    if !key_eq(curve + ACC_OWNER, launchpad) || !key_eq(config + ACC_OWNER, launchpad) {
+        return NOT_OWNED;
+    }
+    if load_u64(curve + ACC_DATA_LEN) < CURVE_SIZE || load_u64(curve + ACC_DATA) != CURVE_MAGIC {
+        return WRONG_ACCOUNT_TYPE;
+    }
+    if load_u64(config + ACC_DATA_LEN) < CONFIG_SIZE || load_u64(config + ACC_DATA) != CONFIG_MAGIC {
+        return WRONG_ACCOUNT_TYPE;
+    }
+    let cur = Curve::at(curve + ACC_DATA);
+    let cfg = Config::at(config + ACC_DATA);
+    if !key_eq(cur.config.as_ptr(), config + ACC_KEY) {
+        return WRONG_CONFIG;
+    }
+    cpi_seed(0, "authority".as_ptr(), 9);
+    cpi_seed(1, curve + ACC_KEY, 32);
+    cpi_seed(2, curve + ACC_DATA + 216, 1);
+    if !is_address(curve_authority, 3, launchpad) {
+        return WRONG_ADDRESS;
+    }
+    if !signer(curve_authority) || !signer(payer) {
+        return NOT_SIGNER;
+    }
+    if !key_eq(base_mint + ACC_KEY, cur.mint.as_ptr()) || !key_eq(quote_mint + ACC_KEY, cfg.quote_mint.as_ptr()) {
+        return WRONG_MINT;
+    }
+    if !key_eq(system + ACC_KEY, system_program_id()) || !key_eq(token + ACC_KEY, token_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    if !writable(pool) || !writable(payer) || !writable(creator_position) || !writable(platform_position) {
+        return NOT_WRITABLE;
+    }
+    let quote = load_u64(data + 8);
+    let base = load_u64(data + 16);
+    if quote == 0 || base == 0 {
+        return ZERO_AMOUNT;
+    }
+
+    // The pool, ("pool", base mint).
+    cpi_seed(0, "pool".as_ptr(), 4);
+    cpi_seed(1, base_mint + ACC_KEY, 32);
+    cpi_find_address(2, program_id);
+    if !key_eq(CPI_ADDRESS, pool + ACC_KEY) {
+        return WRONG_ADDRESS;
+    }
+    let bump = load_u8(CPI_BUMP) as u64;
+    let e = create_at_address(payer, pool, system, program_id, POOL_SIZE, 3);
+    if e != 0 {
+        return e;
+    }
+    let d = pool + ACC_DATA;
+    let p = Pool::at(d);
+    p.bump = bump;
+    if find_pool_address(pool, authority, "authority".as_ptr(), 9, POOL_AUTHORITY_BUMP, program_id) != 0 {
+        return WRONG_ADDRESS;
+    }
+    let e = create_vault(pool, base_vault, base_mint, authority, payer, system, token, "base".as_ptr(), 4, POOL_BASE_BUMP, program_id);
+    if e != 0 {
+        return e;
+    }
+    let e = create_vault(pool, quote_vault, quote_mint, authority, payer, system, token, "quote".as_ptr(), 5, POOL_QUOTE_BUMP, program_id);
+    if e != 0 {
+        return e;
+    }
+    // The locked positions: ("locked-creator", pool) and ("locked-platform", pool).
+    cpi_seed(0, "locked-creator".as_ptr(), 14);
+    cpi_seed(1, pool + ACC_KEY, 32);
+    cpi_find_address(2, program_id);
+    if !key_eq(CPI_ADDRESS, creator_position + ACC_KEY) {
+        return WRONG_ADDRESS;
+    }
+    let e = create_position(pool, creator_position, cur.creator.as_ptr(), 1, payer, system, 3, program_id);
+    if e != 0 {
+        return e;
+    }
+    cpi_seed(0, "locked-platform".as_ptr(), 15);
+    cpi_seed(1, pool + ACC_KEY, 32);
+    cpi_find_address(2, program_id);
+    if !key_eq(CPI_ADDRESS, platform_position + ACC_KEY) {
+        return WRONG_ADDRESS;
+    }
+    let e = create_position(pool, platform_position, cfg.fee_recipient.as_ptr(), 1, payer, system, 3, program_id);
+    if e != 0 {
+        return e;
+    }
+    // The liquidity, from the curve's vaults (its authority signed this call).
+    if token_transfer(token, curve_quote, quote_vault, curve_authority, quote, 0) != 0 {
+        return CALL_FAILED;
+    }
+    if token_transfer(token, curve_base, base_vault, curve_authority, base, 0) != 0 {
+        return CALL_FAILED;
+    }
+    let l = isqrt(quote as u128 * base as u128) as u64;
+    let creator_shares = (l as u128 * cfg.lp_creator_bps as u128 / 10_000) as u64;
+    Position::at(creator_position + ACC_DATA).shares = creator_shares;
+    Position::at(platform_position + ACC_DATA).shares = l - creator_shares;
+    copy32(p.curve.as_ptr(), curve + ACC_KEY);
+    copy32(p.base_mint.as_ptr(), base_mint + ACC_KEY);
+    copy32(p.quote_mint.as_ptr(), quote_mint + ACC_KEY);
+    copy32(p.creator.as_ptr(), cur.creator.as_ptr());
+    copy32(p.fee_recipient.as_ptr(), cfg.fee_recipient.as_ptr());
+    p.quote = quote;
+    p.base = base;
+    p.shares = l;
+    p.fee_bps = cfg.pool_fee_bps;
+    p.magic = POOL_MAGIC;
+    if token_amount(quote_vault) != quote || token_amount(base_vault) != base {
+        return ACCOUNTING;
+    }
+    log("pool opened");
+    0
+}
+
+// ------------------------------------------------------------------- swap
+
+fn swap(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
+    if load_u64(input) != 8 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    if data_len != 32 {
+        return BAD_DATA;
+    }
+    let pool = account(input, 0);
+    let authority = account(input, 1);
+    let base_vault = account(input, 2);
+    let quote_vault = account(input, 3);
+    let trader = account(input, 4);
+    let trader_quote = account(input, 5);
+    let trader_base = account(input, 6);
+    let token = account(input, 7);
+    let e = check_pool(pool, authority, base_vault, quote_vault, token, program_id);
+    if e != 0 {
+        return e;
+    }
+    if !signer(trader) {
+        return NOT_SIGNER;
+    }
+    let d = pool + ACC_DATA;
+    let p = Pool::at(d);
+    if !writable(trader_quote) || !writable(trader_base) {
+        return NOT_WRITABLE;
+    }
+    let e = token_account_of(trader_quote, p.quote_mint.as_ptr(), token_program_id());
+    if e != 0 {
+        return e;
+    }
+    let e = token_account_of(trader_base, p.base_mint.as_ptr(), token_program_id());
+    if e != 0 {
+        return e;
+    }
+    let side = load_u64(data + 8);
+    let amount = load_u64(data + 16);
+    let min_out = load_u64(data + 24);
+    if side > 1 {
+        return BAD_PARAMS;
+    }
+    let before = surplus(pool, base_vault, quote_vault);
+    let mut out: u64 = 0;
+    if side == BUY {
+        let fee = ((amount as u128 * p.fee_bps as u128 + 9_999) / 10_000) as u64;
+        let net = amount - fee;
+        out = (p.base as u128 * net as u128 / (p.quote as u128 + net as u128)) as u64;
+        if out == 0 || net == 0 {
+            return ZERO_AMOUNT;
+        }
+        if out < min_out {
+            return SLIPPAGE;
+        }
+        p.quote = p.quote + net;
+        p.base = p.base - out;
+        take_fee(d, fee);
+        if token_transfer(token, trader_quote, quote_vault, trader, amount, 0) != 0 {
+            return CALL_FAILED;
+        }
+        authority_seeds(pool);
+        if token_transfer(token, base_vault, trader_base, authority, out, 3) != 0 {
+            return CALL_FAILED;
+        }
+    } else {
+        let gross = (p.quote as u128 * amount as u128 / (p.base as u128 + amount as u128)) as u64;
+        let fee = ((gross as u128 * p.fee_bps as u128 + 9_999) / 10_000) as u64;
+        out = gross - fee;
+        if out == 0 {
+            return ZERO_AMOUNT;
+        }
+        if out < min_out {
+            return SLIPPAGE;
+        }
+        p.quote = p.quote - gross;
+        p.base = p.base + amount;
+        take_fee(d, fee);
+        if token_transfer(token, trader_base, base_vault, trader, amount, 0) != 0 {
+            return CALL_FAILED;
+        }
+        authority_seeds(pool);
+        if token_transfer(token, quote_vault, trader_quote, authority, out, 3) != 0 {
+            return CALL_FAILED;
+        }
+    }
+    if surplus(pool, base_vault, quote_vault) != before {
+        return ACCOUNTING;
+    }
+    log_u64(side, amount, out, p.quote, p.base);
+    0
+}
+
+// -------------------------------------------------------------- liquidity
+
+fn add_liquidity(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
+    if load_u64(input) != 9 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    if data_len != 32 {
+        return BAD_DATA;
+    }
+    let pool = account(input, 0);
+    let position = account(input, 1);
+    let owner = account(input, 2);
+    let owner_quote = account(input, 3);
+    let owner_base = account(input, 4);
+    let base_vault = account(input, 5);
+    let quote_vault = account(input, 6);
+    let system = account(input, 7);
+    let token = account(input, 8);
+    let e = check_pool(pool, 0, base_vault, quote_vault, token, program_id);
+    if e != 0 {
+        return e;
+    }
+    if !signer(owner) {
+        return NOT_SIGNER;
+    }
+    if !writable(owner) || !writable(position) || !writable(owner_quote) || !writable(owner_base) {
+        return NOT_WRITABLE;
+    }
+    let d = pool + ACC_DATA;
+    let p = Pool::at(d);
+    let e = token_account_of(owner_quote, p.quote_mint.as_ptr(), token_program_id());
+    if e != 0 {
+        return e;
+    }
+    let e = token_account_of(owner_base, p.base_mint.as_ptr(), token_program_id());
+    if e != 0 {
+        return e;
+    }
+    // The position, ("position", pool, owner): created on first use.
+    if load_u64(position + ACC_DATA_LEN) == 0 || !key_eq(position + ACC_OWNER, program_id) {
+        if !key_eq(system + ACC_KEY, system_program_id()) {
+            return WRONG_PROGRAM;
+        }
+        cpi_seed(0, "position".as_ptr(), 8);
+        cpi_seed(1, pool + ACC_KEY, 32);
+        cpi_seed(2, owner + ACC_KEY, 32);
+        cpi_find_address(3, program_id);
+        if !key_eq(CPI_ADDRESS, position + ACC_KEY) {
+            return WRONG_ADDRESS;
+        }
+        let e = create_position(pool, position, owner + ACC_KEY, 0, owner, system, 4, program_id);
+    if e != 0 {
+        return e;
+    }
+        let pos = Position::at(position + ACC_DATA);
+        let a = acc(d);
+        pos.snap_hi = (a >> 64) as u64;
+        pos.snap_lo = a as u64;
+    }
+    let e = check_position(pool, position, owner, program_id);
+    if e != 0 {
+        return e;
+    }
+    let pos_at = position + ACC_DATA;
+    let max_quote = load_u64(data + 8);
+    let max_base = load_u64(data + 16);
+    let min_shares = load_u64(data + 24);
+    let before = surplus(pool, base_vault, quote_vault);
+    let s = p.shares as u128;
+    let mut shares = max_quote as u128 * s / p.quote as u128;
+    let by_base = max_base as u128 * s / p.base as u128;
+    if by_base < shares {
+        shares = by_base;
+    }
+    if shares == 0 {
+        return ZERO_AMOUNT;
+    }
+    if shares < min_shares as u128 || shares >= 1 << 63 {
+        return SLIPPAGE;
+    }
+    let q = ((shares * p.quote as u128 + s - 1) / s) as u64;
+    let b = ((shares * p.base as u128 + s - 1) / s) as u64;
+    settle(d, pos_at);
+    let pos = Position::at(pos_at);
+    pos.shares = pos.shares + shares as u64;
+    p.shares = p.shares + shares as u64;
+    p.quote = p.quote + q;
+    p.base = p.base + b;
+    if token_transfer(token, owner_quote, quote_vault, owner, q, 0) != 0 {
+        return CALL_FAILED;
+    }
+    if token_transfer(token, owner_base, base_vault, owner, b, 0) != 0 {
+        return CALL_FAILED;
+    }
+    if surplus(pool, base_vault, quote_vault) != before {
+        return ACCOUNTING;
+    }
+    log_u64(shares as u64, q, b, 0, 0);
+    0
+}
+
+fn remove_liquidity(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
+    if load_u64(input) != 9 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    if data_len != 32 {
+        return BAD_DATA;
+    }
+    let pool = account(input, 0);
+    let position = account(input, 1);
+    let owner = account(input, 2);
+    let owner_quote = account(input, 3);
+    let owner_base = account(input, 4);
+    let base_vault = account(input, 5);
+    let quote_vault = account(input, 6);
+    let authority = account(input, 7);
+    let token = account(input, 8);
+    let e = check_pool(pool, authority, base_vault, quote_vault, token, program_id);
+    if e != 0 {
+        return e;
+    }
+    let e = check_position(pool, position, owner, program_id);
+    if e != 0 {
+        return e;
+    }
+    let d = pool + ACC_DATA;
+    let p = Pool::at(d);
+    if !writable(owner_quote) || !writable(owner_base) {
+        return NOT_WRITABLE;
+    }
+    let e = token_account_of(owner_quote, p.quote_mint.as_ptr(), token_program_id());
+    if e != 0 {
+        return e;
+    }
+    let e = token_account_of(owner_base, p.base_mint.as_ptr(), token_program_id());
+    if e != 0 {
+        return e;
+    }
+    let pos_at = position + ACC_DATA;
+    let pos = Position::at(pos_at);
+    if pos.locked != 0 {
+        return LOCKED;
+    }
+    let shares = load_u64(data + 8);
+    if shares == 0 || shares > pos.shares {
+        return ZERO_AMOUNT;
+    }
+    let before = surplus(pool, base_vault, quote_vault);
+    let s = p.shares as u128;
+    let q = (shares as u128 * p.quote as u128 / s) as u64;
+    let b = (shares as u128 * p.base as u128 / s) as u64;
+    if q < load_u64(data + 16) || b < load_u64(data + 24) {
+        return SLIPPAGE;
+    }
+    settle(d, pos_at);
+    pos.shares = pos.shares - shares;
+    p.shares = p.shares - shares;
+    p.quote = p.quote - q;
+    p.base = p.base - b;
+    authority_seeds(pool);
+    if token_transfer(token, quote_vault, owner_quote, authority, q, 3) != 0 {
+        return CALL_FAILED;
+    }
+    authority_seeds(pool);
+    if token_transfer(token, base_vault, owner_base, authority, b, 3) != 0 {
+        return CALL_FAILED;
+    }
+    if surplus(pool, base_vault, quote_vault) != before {
+        return ACCOUNTING;
+    }
+    log_u64(shares, q, b, 0, 0);
+    0
+}
+
+fn claim_fees(input: u64, data_len: u64, program_id: u64) -> u64 {
+    if load_u64(input) != 7 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    if data_len != 8 {
+        return BAD_DATA;
+    }
+    let pool = account(input, 0);
+    let position = account(input, 1);
+    let owner = account(input, 2);
+    let owner_quote = account(input, 3);
+    let quote_vault = account(input, 4);
+    let authority = account(input, 5);
+    let token = account(input, 6);
+    let e = check_pool(pool, authority, 0, quote_vault, token, program_id);
+    if e != 0 {
+        return e;
+    }
+    let e = check_position(pool, position, owner, program_id);
+    if e != 0 {
+        return e;
+    }
+    let d = pool + ACC_DATA;
+    let p = Pool::at(d);
+    if !writable(owner_quote) {
+        return NOT_WRITABLE;
+    }
+    let e = token_account_of(owner_quote, p.quote_mint.as_ptr(), token_program_id());
+    if e != 0 {
+        return e;
+    }
+    let pos_at = position + ACC_DATA;
+    settle(d, pos_at);
+    let pos = Position::at(pos_at);
+    let paid = pos.pending;
+    if paid == 0 {
+        return NOTHING_TO_CLAIM;
+    }
+    pos.pending = 0;
+    p.fees_owed = p.fees_owed - paid;
+    let held = token_amount(quote_vault);
+    authority_seeds(pool);
+    if token_transfer(token, quote_vault, owner_quote, authority, paid, 3) != 0 {
+        return CALL_FAILED;
+    }
+    if token_amount(quote_vault) != held - paid || held - paid < p.quote + p.fees_owed {
+        return ACCOUNTING;
+    }
+    log_u64(paid, 0, 0, 0, 0);
+    0
+}
+
+// ------------------------------------------------------------- entrypoint
+
+#[entrypoint]
+fn entrypoint(input: u64) -> u64 {
+    let n = load_u64(input);
+    if n == 0 || n > 16 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    let e = check_accounts(input, n);
+    if e != 0 {
+        return e;
+    }
+    let len_at = account(input, n);
+    let data_len = load_u64(len_at);
+    if data_len < 8 {
+        return BAD_DATA;
+    }
+    let data = len_at + 8;
+    let program_id = data + data_len;
+    let tag = load_u64(data);
+    if tag == 0 {
+        return open(input, data, data_len, program_id);
+    }
+    if tag == 1 {
+        return swap(input, data, data_len, program_id);
+    }
+    if tag == 2 {
+        return add_liquidity(input, data, data_len, program_id);
+    }
+    if tag == 3 {
+        return remove_liquidity(input, data, data_len, program_id);
+    }
+    if tag == 4 {
+        return claim_fees(input, data_len, program_id);
+    }
+    UNKNOWN_INSTRUCTION
+}

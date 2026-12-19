@@ -1,0 +1,1355 @@
+//! Launchpad v3 and its pool in Solana's VM (litesvm, mainnet features),
+//! with the real SPL Token and Token Metadata programs: every instruction
+//! is checked against the reference model in src/model.rs, over random
+//! configs and random trading, and then attacked.
+//!
+//! The Token Metadata program isn't in this repository: fetch it from devnet
+//! first with `./fetch-fixtures.sh` (needs the Solana CLI). `V3_VM_CASES`
+//! sets the number of random launches (default 12).
+
+use litesvm::LiteSVM;
+use rattle_launchpad_tests::gen::*;
+use rattle_launchpad_tests::model::{self, Config, ConfigParams, FeeMode, Kind};
+use solana_account::Account;
+use solana_address::Address;
+use solana_instruction::{AccountMeta, Instruction};
+use solana_keypair::Keypair;
+use solana_message::Message;
+use solana_signer::Signer;
+use solana_transaction::Transaction;
+use std::str::FromStr;
+use std::sync::OnceLock;
+
+const SOL: u64 = 1_000_000_000;
+const CURVE_SIZE: usize = 384;
+const SOURCE_HASH: [u8; 32] = *b"0123456789abcdef0123456789abcdef";
+
+// Error codes (programs/v3/cpi.rt).
+const NOT_OWNED: u32 = 4;
+const NOT_SIGNER: u32 = 5;
+const ALREADY_INITIALIZED: u32 = 8;
+const WRONG_OWNER: u32 = 11;
+const NOT_SOLD_OUT: u32 = 24;
+const ALREADY_GRADUATED: u32 = 25;
+const NOT_GRADUATED: u32 = 27;
+const NOTHING_TO_CLAIM: u32 = 28;
+const LOCKED: u32 = 29;
+const BAD_PARAMS: u32 = 18;
+
+fn cases() -> u64 {
+    std::env::var("V3_VM_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
+}
+
+// --------------------------------------------------------------- programs
+
+fn launchpad_id() -> Address {
+    Address::from_str("GBARroSGbupfg37Yki5Y2YXDJ8K56M5hXSgi38UtdEdz").unwrap()
+}
+
+fn pool_id() -> Address {
+    Address::from_str("9e4pUNHTJHri4kkawoZugvLTTTpkuwT8x5Hn4CL61NUg").unwrap()
+}
+
+fn system_program() -> Address {
+    Address::from_str("11111111111111111111111111111111").unwrap()
+}
+
+fn token_program() -> Address {
+    Address::from_str("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA").unwrap()
+}
+
+fn token_2022() -> Address {
+    Address::from_str("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb").unwrap()
+}
+
+fn metadata_program() -> Address {
+    Address::from_str("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s").unwrap()
+}
+
+fn byte_literal(b: &[u8]) -> String {
+    b.iter().map(|b| format!("\\x{b:02x}")).collect()
+}
+
+/// A v3 program, compiled with `hash` as its source hash.
+fn compile(root: &str, hash: &[u8; 32]) -> Vec<u8> {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../programs/v3");
+    let zero = byte_literal(&[0u8; 32]);
+    let mut read = |name: &str| {
+        let src = std::fs::read_to_string(format!("{dir}/{name}")).ok()?;
+        if name == "ids.rt" {
+            let marker = format!("pub fn source_hash() -> u64 {{\n    b\"{zero}\"");
+            assert_eq!(src.matches(&marker).count(), 1, "the source hash literal");
+            return Some(src.replace(&marker, &format!("pub fn source_hash() -> u64 {{\n    b\"{}\"", byte_literal(hash))));
+        }
+        Some(src)
+    };
+    let src = read(root).unwrap();
+    let out = rattle_svm_v3::compile_files(root, &src, &mut read, rattle_svm_v3::Options::default())
+        .unwrap_or_else(|e| panic!("{}", e.render()));
+    rattle_svm_v3::elf::write(&out)
+}
+
+fn programs() -> &'static (Vec<u8>, Vec<u8>) {
+    static P: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
+    P.get_or_init(|| (compile("launchpad.rt", &SOURCE_HASH), compile("pool.rt", &SOURCE_HASH)))
+}
+
+// -------------------------------------------------------------- addresses
+
+fn pda(seeds: &[&[u8]], program: &Address) -> Address {
+    Address::find_program_address(seeds, program).0
+}
+
+fn config_address(partner: &Address, id: u64) -> Address {
+    pda(&[b"config", partner.as_ref(), &id.to_le_bytes()], &launchpad_id())
+}
+
+fn metadata_address(mint: &Address) -> Address {
+    pda(&[b"metadata", metadata_program().as_ref(), mint.as_ref()], &metadata_program())
+}
+
+/// A launch's accounts.
+#[derive(Clone, Copy, Debug)]
+struct Launch {
+    curve: Address,
+    config: Address,
+    creator: Address,
+    mint: Address,
+    authority: Address,
+    base_vault: Address,
+    quote_vault: Address,
+}
+
+impl Launch {
+    fn new(curve: Address, config: Address, creator: Address) -> Launch {
+        let p = launchpad_id();
+        Launch {
+            curve,
+            config,
+            creator,
+            mint: pda(&[b"mint", curve.as_ref()], &p),
+            authority: pda(&[b"authority", curve.as_ref()], &p),
+            base_vault: pda(&[b"base", curve.as_ref()], &p),
+            quote_vault: pda(&[b"quote", curve.as_ref()], &p),
+        }
+    }
+
+    fn pool(&self) -> PoolKeys {
+        let p = pool_id();
+        let pool = pda(&[b"pool", self.mint.as_ref()], &p);
+        PoolKeys {
+            pool,
+            authority: pda(&[b"authority", pool.as_ref()], &p),
+            base_vault: pda(&[b"base", pool.as_ref()], &p),
+            quote_vault: pda(&[b"quote", pool.as_ref()], &p),
+            creator_position: pda(&[b"locked-creator", pool.as_ref()], &p),
+            platform_position: pda(&[b"locked-platform", pool.as_ref()], &p),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PoolKeys {
+    pool: Address,
+    authority: Address,
+    base_vault: Address,
+    quote_vault: Address,
+    creator_position: Address,
+    platform_position: Address,
+}
+
+fn position_address(pool: &Address, owner: &Address) -> Address {
+    pda(&[b"position", pool.as_ref(), owner.as_ref()], &pool_id())
+}
+
+// ------------------------------------------------------------ data layout
+
+fn words(tag: u64, rest: &[u64]) -> Vec<u8> {
+    let mut d = tag.to_le_bytes().to_vec();
+    for w in rest {
+        d.extend_from_slice(&w.to_le_bytes());
+    }
+    d
+}
+
+fn config_data(id: u64, recipient: &Address, leftover: &Address, p: &ConfigParams) -> Vec<u8> {
+    let mut d = words(0, &[id]);
+    d.extend_from_slice(recipient.as_ref());
+    d.extend_from_slice(leftover.as_ref());
+    for w in p.numbers() {
+        d.extend_from_slice(&w.to_le_bytes());
+    }
+    d.extend_from_slice(&(p.segments.len() as u64).to_le_bytes());
+    for &(end, vq, vt) in &p.segments {
+        for w in [end, vq, vt] {
+            d.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    d
+}
+
+fn field(v: &[u8], n: usize) -> Vec<u8> {
+    let mut f = vec![0u8; n];
+    f[..v.len()].copy_from_slice(v);
+    f
+}
+
+fn launch_data(name: &str, symbol: &str, uri: &str) -> Vec<u8> {
+    let mut d = words(1, &[name.len() as u64, symbol.len() as u64, uri.len() as u64]);
+    d.extend_from_slice(&field(name.as_bytes(), 32));
+    d.extend_from_slice(&field(symbol.as_bytes(), 16));
+    d.extend_from_slice(&field(uri.as_bytes(), 200));
+    assert_eq!(d.len(), 280);
+    d
+}
+
+fn u64_at(d: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(d[at..at + 8].try_into().unwrap())
+}
+
+/// A curve as read back from chain, in the model's terms.
+fn read_curve(d: &[u8]) -> model::Curve {
+    model::Curve {
+        sold: u64_at(d, 136),
+        reserve: u64_at(d, 144),
+        creator_fees: u64_at(d, 152),
+        platform_fees: u64_at(d, 160),
+        state: u64_at(d, 168),
+        launch_slot: u64_at(d, 176),
+        vol: u64_at(d, 184),
+        vol_slot: u64_at(d, 192),
+        graduation_slot: u64_at(d, 200),
+        vest_claimed: u64_at(d, 208),
+    }
+}
+
+fn read_pool(d: &[u8]) -> model::Pool {
+    model::Pool {
+        quote: u64_at(d, 168),
+        base: u64_at(d, 176),
+        shares: u64_at(d, 184),
+        fee_bps: u64_at(d, 192),
+        acc: (u64_at(d, 208) as u128) << 64 | u64_at(d, 200) as u128,
+        fees_owed: u64_at(d, 216),
+    }
+}
+
+fn read_position(d: &[u8]) -> model::Position {
+    model::Position {
+        shares: u64_at(d, 72),
+        snapshot: (u64_at(d, 88) as u128) << 64 | u64_at(d, 80) as u128,
+        pending: u64_at(d, 96),
+        locked: u64_at(d, 104) != 0,
+    }
+}
+
+/// The custom error code a failed transaction returned, if any.
+fn code(r: &Result<Vec<String>, String>) -> Option<u32> {
+    let e = r.as_ref().err()?;
+    let at = e.find("Custom(")? + 7;
+    e[at..].split(')').next()?.parse().ok()
+}
+
+fn expect_code(r: Result<Vec<String>, String>, want: u32, what: &str) {
+    assert_eq!(code(&r), Some(want), "{what}: {r:?}");
+}
+
+// ------------------------------------------------------------ environment
+
+struct Env {
+    svm: LiteSVM,
+    partner: Keypair,
+    recipient: Keypair,
+    leftover: Keypair,
+    quote_mint: Address,
+    next_id: u64,
+}
+
+impl Env {
+    fn new() -> Env {
+        let mut svm = LiteSVM::new().with_mainnet_features();
+        let (launchpad, pool) = programs();
+        svm.add_program(launchpad_id(), launchpad).unwrap();
+        svm.add_program(pool_id(), pool).unwrap();
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/mpl_token_metadata.so");
+        assert!(std::path::Path::new(fixture).exists(), "missing {fixture}: run tests/fetch-fixtures.sh");
+        svm.add_program_from_file(metadata_program(), fixture).unwrap();
+        let partner = Keypair::new();
+        let recipient = Keypair::new();
+        let leftover = Keypair::new();
+        for k in [&partner, &recipient, &leftover] {
+            svm.airdrop(&k.pubkey(), 100 * SOL).unwrap();
+        }
+        let mut env = Env { svm, partner, recipient, leftover, quote_mint: Address::new_unique(), next_id: 0 };
+        let q = env.quote_mint;
+        env.set_mint(&q, 6, token_program());
+        env
+    }
+
+    fn set_mint(&mut self, key: &Address, decimals: u8, owner: Address) {
+        let mut d = vec![0u8; 82];
+        d[36..44].copy_from_slice(&u64::MAX.to_le_bytes());
+        d[44] = decimals;
+        d[45] = 1;
+        let lamports = self.svm.minimum_balance_for_rent_exemption(82);
+        self.svm.set_account(*key, Account { lamports, data: d, owner, executable: false, rent_epoch: 0 }).unwrap();
+    }
+
+    /// A token account of `mint` for `owner` holding `amount`, at a new address.
+    fn token_account(&mut self, mint: &Address, owner: &Address, amount: u64) -> Address {
+        let key = Address::new_unique();
+        self.set_token(&key, mint, owner, amount);
+        key
+    }
+
+    fn set_token(&mut self, key: &Address, mint: &Address, owner: &Address, amount: u64) {
+        let mut d = vec![0u8; 165];
+        d[0..32].copy_from_slice(mint.as_ref());
+        d[32..64].copy_from_slice(owner.as_ref());
+        d[64..72].copy_from_slice(&amount.to_le_bytes());
+        d[108] = 1;
+        let lamports = self.svm.minimum_balance_for_rent_exemption(165);
+        self.svm.set_account(*key, Account { lamports, data: d, owner: token_program(), executable: false, rent_epoch: 0 }).unwrap();
+    }
+
+    fn amount(&self, key: &Address) -> u64 {
+        self.svm.get_account(key).map(|a| u64_at(&a.data, 64)).unwrap_or(0)
+    }
+
+    fn data(&self, key: &Address) -> Vec<u8> {
+        self.svm.get_account(key).map(|a| a.data).unwrap_or_default()
+    }
+
+    fn slot(&self) -> u64 {
+        self.svm.get_sysvar::<solana_clock::Clock>().slot
+    }
+
+    fn warp(&mut self, slots: u64) {
+        let s = self.slot();
+        self.svm.warp_to_slot(s + slots);
+    }
+
+    fn user(&mut self) -> Keypair {
+        let kp = Keypair::new();
+        self.svm.airdrop(&kp.pubkey(), 100 * SOL).unwrap();
+        kp
+    }
+
+    fn send(&mut self, ixs: &[Instruction], signers: &[&Keypair]) -> Result<Vec<String>, String> {
+        self.svm.expire_blockhash();
+        let mut all = vec![compute_limit(1_400_000)];
+        all.extend_from_slice(ixs);
+        let tx = Transaction::new(signers, Message::new(&all, Some(&signers[0].pubkey())), self.svm.latest_blockhash());
+        self.svm.send_transaction(tx).map(|m| m.logs).map_err(|e| format!("{:?} {:#?}", e.err, e.meta.logs))
+    }
+
+    // ------------------------------------------------------- launchpad
+
+    fn config_ix(&self, partner: &Address, id: u64, p: &ConfigParams, quote_mint: &Address) -> Instruction {
+        ix(launchpad_id(), config_data(id, &self.recipient.pubkey(), &self.leftover.pubkey(), p), vec![
+            AccountMeta::new(config_address(partner, id), false),
+            AccountMeta::new(*partner, true),
+            AccountMeta::new_readonly(*quote_mint, false),
+            AccountMeta::new_readonly(system_program(), false),
+        ])
+    }
+
+    fn try_config(&mut self, p: &ConfigParams) -> (Address, Result<Vec<String>, String>) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let partner = self.partner.insecure_clone();
+        let ix = self.config_ix(&partner.pubkey(), id, p, &self.quote_mint.clone());
+        (config_address(&partner.pubkey(), id), self.send(&[ix], &[&partner]))
+    }
+
+    fn config(&mut self, p: &ConfigParams) -> Address {
+        let (c, r) = self.try_config(p);
+        r.unwrap();
+        c
+    }
+
+    fn launch_ix(&self, l: &Launch, policy: u64) -> Instruction {
+        let mut accounts = vec![
+            AccountMeta::new(l.curve, true),
+            AccountMeta::new_readonly(l.config, false),
+            AccountMeta::new(l.creator, true),
+            AccountMeta::new(l.mint, false),
+            AccountMeta::new_readonly(l.authority, false),
+            AccountMeta::new(l.base_vault, false),
+            AccountMeta::new(l.quote_vault, false),
+            AccountMeta::new_readonly(self.quote_mint, false),
+            AccountMeta::new(metadata_address(&l.mint), false),
+            AccountMeta::new_readonly(system_program(), false),
+            AccountMeta::new_readonly(token_program(), false),
+            AccountMeta::new_readonly(metadata_program(), false),
+        ];
+        if policy == 2 {
+            accounts.push(AccountMeta::new_readonly(self.partner.pubkey(), false));
+        }
+        ix(launchpad_id(), launch_data("Rattle Test", "RTEST", "https://example.com/t.json"), accounts)
+    }
+
+    /// A blank curve account of the launchpad's, as a client's
+    /// CreateAccount would make it.
+    fn blank_curve(&mut self) -> Keypair {
+        let curve = Keypair::new();
+        let lamports = self.svm.minimum_balance_for_rent_exemption(CURVE_SIZE);
+        self.svm
+            .set_account(curve.pubkey(), Account { lamports, data: vec![0; CURVE_SIZE], owner: launchpad_id(), executable: false, rent_epoch: 0 })
+            .unwrap();
+        curve
+    }
+
+    fn try_launch(&mut self, config: &Address, creator: &Keypair, policy: u64) -> (Launch, Result<Vec<String>, String>) {
+        let curve = self.blank_curve();
+        let l = Launch::new(curve.pubkey(), *config, creator.pubkey());
+        let ix = self.launch_ix(&l, policy);
+        let r = self.send(&[ix], &[creator, &curve]);
+        (l, r)
+    }
+
+    fn launch(&mut self, config: &Address, creator: &Keypair, policy: u64) -> Launch {
+        let (l, r) = self.try_launch(config, creator, policy);
+        r.unwrap();
+        l
+    }
+
+    fn trade_ix(&self, l: &Launch, kind: Kind, trader: &Trader, a: u64, b: u64, referrer: Option<Address>) -> Instruction {
+        let tag = match kind {
+            Kind::BuyExactIn => 2,
+            Kind::BuyExactOut => 3,
+            Kind::SellExactIn => 4,
+            Kind::SellExactOut => 5,
+        };
+        let mut accounts = vec![
+            AccountMeta::new(l.curve, false),
+            AccountMeta::new_readonly(l.config, false),
+            AccountMeta::new_readonly(trader.kp.pubkey(), true),
+            AccountMeta::new(trader.quote, false),
+            AccountMeta::new(trader.base, false),
+            AccountMeta::new(l.base_vault, false),
+            AccountMeta::new(l.quote_vault, false),
+            AccountMeta::new_readonly(l.authority, false),
+            AccountMeta::new_readonly(token_program(), false),
+        ];
+        if let Some(r) = referrer {
+            accounts.push(AccountMeta::new(r, false));
+        }
+        ix(launchpad_id(), words(tag, &[a, b]), accounts)
+    }
+
+    fn trader(&mut self, l: &Launch, quote: u64) -> Trader {
+        let kp = self.user();
+        let q = self.quote_mint;
+        let quote = self.token_account(&q, &kp.pubkey(), quote);
+        let base = self.token_account(&l.mint, &kp.pubkey(), 0);
+        Trader { kp, quote, base }
+    }
+
+    fn trade(&mut self, l: &Launch, kind: Kind, t: &Trader, a: u64, b: u64, referrer: Option<Address>) -> Result<Vec<String>, String> {
+        let ix = self.trade_ix(l, kind, t, a, b, referrer);
+        let kp = t.kp.insecure_clone();
+        self.send(&[ix], &[&kp])
+    }
+
+    fn claim_ix(&self, l: &Launch, tag: u64, who: &Address, to: &Address) -> Instruction {
+        ix(launchpad_id(), words(tag, &[]), vec![
+            AccountMeta::new(l.curve, false),
+            AccountMeta::new_readonly(l.config, false),
+            AccountMeta::new_readonly(*who, true),
+            AccountMeta::new(*to, false),
+            AccountMeta::new(l.quote_vault, false),
+            AccountMeta::new_readonly(l.authority, false),
+            AccountMeta::new_readonly(token_program(), false),
+        ])
+    }
+
+    fn vest_ix(&self, l: &Launch, who: &Address, to: &Address) -> Instruction {
+        ix(launchpad_id(), words(9, &[]), vec![
+            AccountMeta::new(l.curve, false),
+            AccountMeta::new_readonly(l.config, false),
+            AccountMeta::new_readonly(*who, true),
+            AccountMeta::new(*to, false),
+            AccountMeta::new(l.base_vault, false),
+            AccountMeta::new_readonly(l.authority, false),
+            AccountMeta::new_readonly(token_program(), false),
+        ])
+    }
+
+    fn graduate_ix(&self, l: &Launch, payer: &Address, leftover_account: &Address) -> Instruction {
+        let p = l.pool();
+        ix(launchpad_id(), words(8, &[]), vec![
+            AccountMeta::new(l.curve, false),
+            AccountMeta::new_readonly(l.config, false),
+            AccountMeta::new(*payer, true),
+            AccountMeta::new_readonly(l.mint, false),
+            AccountMeta::new_readonly(l.authority, false),
+            AccountMeta::new(l.base_vault, false),
+            AccountMeta::new(l.quote_vault, false),
+            AccountMeta::new_readonly(self.quote_mint, false),
+            AccountMeta::new(*leftover_account, false),
+            AccountMeta::new_readonly(token_program(), false),
+            AccountMeta::new_readonly(system_program(), false),
+            AccountMeta::new_readonly(pool_id(), false),
+            AccountMeta::new(p.pool, false),
+            AccountMeta::new_readonly(p.authority, false),
+            AccountMeta::new(p.base_vault, false),
+            AccountMeta::new(p.quote_vault, false),
+            AccountMeta::new(p.creator_position, false),
+            AccountMeta::new(p.platform_position, false),
+        ])
+    }
+
+    fn curve(&self, l: &Launch) -> model::Curve {
+        read_curve(&self.data(&l.curve))
+    }
+
+    // ------------------------------------------------------------ pool
+
+    fn swap_ix(&self, l: &Launch, t: &Trader, side: u64, amount: u64, min_out: u64) -> Instruction {
+        let p = l.pool();
+        ix(pool_id(), words(1, &[side, amount, min_out]), vec![
+            AccountMeta::new(p.pool, false),
+            AccountMeta::new_readonly(p.authority, false),
+            AccountMeta::new(p.base_vault, false),
+            AccountMeta::new(p.quote_vault, false),
+            AccountMeta::new_readonly(t.kp.pubkey(), true),
+            AccountMeta::new(t.quote, false),
+            AccountMeta::new(t.base, false),
+            AccountMeta::new_readonly(token_program(), false),
+        ])
+    }
+
+    fn add_ix(&self, l: &Launch, t: &Trader, max_quote: u64, max_base: u64, min_shares: u64) -> Instruction {
+        let p = l.pool();
+        ix(pool_id(), words(2, &[max_quote, max_base, min_shares]), vec![
+            AccountMeta::new(p.pool, false),
+            AccountMeta::new(position_address(&p.pool, &t.kp.pubkey()), false),
+            AccountMeta::new(t.kp.pubkey(), true),
+            AccountMeta::new(t.quote, false),
+            AccountMeta::new(t.base, false),
+            AccountMeta::new(p.base_vault, false),
+            AccountMeta::new(p.quote_vault, false),
+            AccountMeta::new_readonly(system_program(), false),
+            AccountMeta::new_readonly(token_program(), false),
+        ])
+    }
+
+    fn remove_ix(&self, l: &Launch, position: &Address, t: &Trader, shares: u64, min_quote: u64, min_base: u64) -> Instruction {
+        let p = l.pool();
+        ix(pool_id(), words(3, &[shares, min_quote, min_base]), vec![
+            AccountMeta::new(p.pool, false),
+            AccountMeta::new(*position, false),
+            AccountMeta::new_readonly(t.kp.pubkey(), true),
+            AccountMeta::new(t.quote, false),
+            AccountMeta::new(t.base, false),
+            AccountMeta::new(p.base_vault, false),
+            AccountMeta::new(p.quote_vault, false),
+            AccountMeta::new_readonly(p.authority, false),
+            AccountMeta::new_readonly(token_program(), false),
+        ])
+    }
+
+    fn pool_claim_ix(&self, l: &Launch, position: &Address, owner: &Address, to: &Address) -> Instruction {
+        let p = l.pool();
+        ix(pool_id(), words(4, &[]), vec![
+            AccountMeta::new(p.pool, false),
+            AccountMeta::new(*position, false),
+            AccountMeta::new_readonly(*owner, true),
+            AccountMeta::new(*to, false),
+            AccountMeta::new(p.quote_vault, false),
+            AccountMeta::new_readonly(p.authority, false),
+            AccountMeta::new_readonly(token_program(), false),
+        ])
+    }
+}
+
+struct Trader {
+    kp: Keypair,
+    quote: Address,
+    base: Address,
+}
+
+fn ix(program_id: Address, data: Vec<u8>, accounts: Vec<AccountMeta>) -> Instruction {
+    Instruction { program_id, accounts, data }
+}
+
+fn compute_limit(units: u32) -> Instruction {
+    let mut data = vec![2u8];
+    data.extend_from_slice(&units.to_le_bytes());
+    ix(Address::from_str("ComputeBudget111111111111111111111111111111").unwrap(), data, vec![])
+}
+
+/// A simple config: two segments, a linear anti-sniper fee, a dynamic fee,
+/// creator and referral shares, vesting and a leftover.
+fn simple_params() -> ConfigParams {
+    let segments = vec![(400_000_000_000_000, 20_000_000_000, 1_000_000_000_000_000), (700_000_000_000_000, 60_000_000_000, 1_200_000_000_000_000)];
+    let mut p = ConfigParams {
+        token_decimals: 6,
+        total_supply: 0,
+        vest_amount: 50_000_000_000_000,
+        vest_cliff: 100,
+        vest_duration: 1_000,
+        migration_fee_bps: 200,
+        migration_creator_bps: 5_000,
+        lp_creator_bps: 4_000,
+        pool_fee_bps: 30,
+        metadata_policy: 0,
+        fee_mode: FeeMode::Linear,
+        fee_start_bps: 2_000,
+        fee_end_bps: 100,
+        fee_period: 50,
+        fee_reduction_bps: 0,
+        dyn_max_bps: 300,
+        dyn_factor: 5_000,
+        dyn_half_life: 20,
+        creator_share_bps: 3_000,
+        referral_share_bps: 2_000,
+        segments,
+    };
+    p.total_supply = 1 << 62;
+    let c = Config::new(p.clone()).unwrap();
+    p.total_supply = c.sale_amount + c.pool_tokens + p.vest_amount + 12_345;
+    p
+}
+
+// ------------------------------------------------------------------ tests
+
+#[test]
+fn configs_match_the_model() {
+    let mut env = Env::new();
+    let mut rng = Rng(0x7633_0001);
+    let mut created = 0;
+    for i in 0..150 {
+        let mut p = random_config(&mut rng).p;
+        // Break some: an invalid field, or a supply one short.
+        match i % 5 {
+            1 => p.total_supply -= 1,
+            2 => p.fee_start_bps = 5_001,
+            3 => p.segments[0].2 = p.segments[0].0,
+            _ => {}
+        }
+        let want = Config::new(p.clone());
+        let (key, r) = env.try_config(&p);
+        match want {
+            Err(_) => expect_code(r, BAD_PARAMS, "an invalid config"),
+            Ok(c) => {
+                r.unwrap();
+                created += 1;
+                let d = env.data(&key);
+                assert_eq!(d.len(), 856);
+                assert_eq!(u64_at(&d, 168), c.sale_amount);
+                assert_eq!(u64_at(&d, 176), c.pool_tokens);
+                assert_eq!(u64_at(&d, 208), c.threshold);
+                assert_eq!(u64_at(&d, 336), c.seg.len() as u64);
+                for (k, s) in c.seg.iter().enumerate() {
+                    let at = 344 + 32 * k;
+                    assert_eq!((u64_at(&d, at), u64_at(&d, at + 8), u64_at(&d, at + 16), u64_at(&d, at + 24)), (s.end, s.vq, s.vt, s.q0));
+                }
+                assert_eq!(&d[8..40], env.partner.pubkey().as_ref());
+                assert_eq!(&d[72..104], env.quote_mint.as_ref());
+            }
+        }
+    }
+    assert!(created > 50, "{created} configs created");
+}
+
+#[test]
+fn config_creation_is_guarded() {
+    let mut env = Env::new();
+    let p = simple_params();
+    let partner = env.partner.insecure_clone();
+    // Only the partner can create configs under its key.
+    let mallory = env.user();
+    let mut ix = env.config_ix(&partner.pubkey(), 7, &p, &env.quote_mint.clone());
+    ix.accounts[1] = AccountMeta::new(partner.pubkey(), false);
+    ix.accounts.push(AccountMeta::new(mallory.pubkey(), true));
+    assert!(env.send(&[ix], &[&mallory]).is_err(), "a partner who didn't sign");
+    // Re-creating a config fails; a pre-funded address doesn't block it.
+    let key = config_address(&partner.pubkey(), 3);
+    let tx = transfer(&mallory.pubkey(), &key, 1_000_000);
+    env.send(&[tx], &[&mallory]).unwrap();
+    let ix = env.config_ix(&partner.pubkey(), 3, &p, &env.quote_mint.clone());
+    env.send(&[ix.clone()], &[&partner]).unwrap();
+    expect_code(env.send(&[ix], &[&partner]), ALREADY_INITIALIZED, "a second create_config");
+    // The quote mint must be an SPL Token mint: not Token-2022, not a fake.
+    let t22 = Address::new_unique();
+    env.set_mint(&t22, 6, token_2022());
+    let ix = env.config_ix(&partner.pubkey(), 4, &p, &t22);
+    expect_code(env.send(&[ix], &[&partner]), NOT_OWNED, "a Token-2022 quote mint");
+    let fake = Address::new_unique();
+    env.set_mint(&fake, 6, mallory.pubkey());
+    let ix = env.config_ix(&partner.pubkey(), 5, &p, &fake);
+    expect_code(env.send(&[ix], &[&partner]), NOT_OWNED, "a fake quote mint");
+}
+
+fn transfer(from: &Address, to: &Address, lamports: u64) -> Instruction {
+    let mut data = 2u32.to_le_bytes().to_vec();
+    data.extend_from_slice(&lamports.to_le_bytes());
+    ix(system_program(), data, vec![AccountMeta::new(*from, true), AccountMeta::new(*to, false)])
+}
+
+#[test]
+fn launch_mints_the_fixed_supply_and_records_the_source() {
+    let mut env = Env::new();
+    for policy in 0..3 {
+        let mut p = simple_params();
+        p.metadata_policy = policy;
+        let config = env.config(&p);
+        let creator = env.user();
+        // Someone pre-funds the launch's mint and vaults: launch still works.
+        let curve = env.blank_curve();
+        let l = Launch::new(curve.pubkey(), config, creator.pubkey());
+        let grief = env.user();
+        let ixs: Vec<_> = [l.mint, l.base_vault, l.quote_vault].iter().map(|k| transfer(&grief.pubkey(), k, 1_000_000)).collect();
+        env.send(&ixs, &[&grief]).unwrap();
+        let ix = env.launch_ix(&l, policy);
+        env.send(&[ix.clone()], &[&creator, &curve]).unwrap();
+
+        let mint = env.data(&l.mint);
+        assert_eq!(&mint[0..4], &[0, 0, 0, 0], "no mint authority");
+        assert_eq!(u64_at(&mint, 36), p.total_supply);
+        assert_eq!(mint[44] as u64, p.token_decimals);
+        assert_eq!(&mint[46..50], &[0, 0, 0, 0], "no freeze authority");
+        assert_eq!(env.amount(&l.base_vault), p.total_supply);
+        assert_eq!(env.amount(&l.quote_vault), 0);
+        let d = env.data(&l.curve);
+        assert_eq!(&d[104..136], &SOURCE_HASH, "the source hash");
+        assert_eq!(&d[40..72], creator.pubkey().as_ref());
+        let c = env.curve(&l);
+        assert_eq!(c, model::Curve::launch(c.launch_slot));
+        // Metadata: update authority and mutability by policy.
+        let m = env.data(&metadata_address(&l.mint));
+        let update = [l.authority, creator.pubkey(), env.partner.pubkey()][policy as usize];
+        assert_eq!(&m[1..33], update.as_ref(), "update authority, policy {policy}");
+        assert!(String::from_utf8_lossy(&m).contains("Rattle Test"));
+        // Launching again on the same curve fails.
+        expect_code(env.send(&[ix], &[&creator, &curve]), ALREADY_INITIALIZED, "a second launch");
+    }
+}
+
+#[test]
+fn launch_is_guarded() {
+    let mut env = Env::new();
+    let config = env.config(&simple_params());
+    let creator = env.user();
+    // The curve must sign: nobody can launch on someone else's account.
+    let curve = env.blank_curve();
+    let l = Launch::new(curve.pubkey(), config, creator.pubkey());
+    let mut ix = env.launch_ix(&l, 0);
+    ix.accounts[0].is_signer = false;
+    expect_code(env.send(&[ix], &[&creator]), NOT_SIGNER, "an unsigned curve");
+    // A curve account owned by another program.
+    let other = Keypair::new();
+    env.svm.set_account(other.pubkey(), Account { lamports: SOL, data: vec![0; CURVE_SIZE], owner: system_program(), executable: false, rent_epoch: 0 }).unwrap();
+    let l = Launch::new(other.pubkey(), config, creator.pubkey());
+    let ix = env.launch_ix(&l, 0);
+    expect_code(env.send(&[ix], &[&creator, &other]), NOT_OWNED, "a curve not owned by the launchpad");
+    // A quote mint that isn't the config's.
+    let curve = env.blank_curve();
+    let l = Launch::new(curve.pubkey(), config, creator.pubkey());
+    let mut ix = env.launch_ix(&l, 0);
+    let other_mint = Address::new_unique();
+    env.set_mint(&other_mint, 6, token_program());
+    ix.accounts[7] = AccountMeta::new_readonly(other_mint, false);
+    assert_eq!(code(&env.send(&[ix], &[&creator, &curve])), Some(22));
+    // Every other account substituted.
+    let curve = env.blank_curve();
+    let l = Launch::new(curve.pubkey(), config, creator.pubkey());
+    let ix = env.launch_ix(&l, 0);
+    let fresh = env.blank_curve();
+    let alt = Launch::new(fresh.pubkey(), config, creator.pubkey());
+    let alt_ix = env.launch_ix(&alt, 0);
+    for i in 3..ix.accounts.len() {
+        for sub in [alt_ix.accounts[i].pubkey, Address::new_unique()] {
+            if sub == ix.accounts[i].pubkey {
+                continue;
+            }
+            let mut bad = ix.clone();
+            bad.accounts[i].pubkey = sub;
+            assert!(env.send(&[bad], &[&creator, &curve]).is_err(), "launch with account {i} substituted");
+        }
+    }
+    env.send(&[ix], &[&creator, &curve]).unwrap();
+}
+
+/// Random trading against the model, then sell-out, graduation, vesting
+/// and the pool, all checked step by step.
+#[test]
+fn random_launches_match_the_model() {
+    let mut rng = Rng(0x7633_0002);
+    for case in 0..cases() {
+        let mut env = Env::new();
+        let c = loop {
+            let c = random_config(&mut rng);
+            // Keep amounts a trader can hold.
+            if c.threshold < 1 << 61 {
+                break c;
+            }
+        };
+        let policy = c.p.metadata_policy;
+        let config = env.config(&c.p);
+        let creator = env.user();
+        let l = env.launch(&config, &creator, policy);
+        let mut m = env.curve(&l);
+        let traders: Vec<Trader> = (0..3).map(|_| env.trader(&l, 1 << 62)).collect();
+        let q = env.quote_mint;
+        let referrer = env.token_account(&q, &Address::new_unique(), 0);
+        let mut held = [0u64; 3];
+        let mut referral_paid = 0;
+        let (mut accepted, mut refused, mut pool_ops) = (0, 0, 0);
+        for step in 0..40 {
+            if rng.below(3) == 0 {
+                env.warp(rng.range(1, 60));
+            }
+            let now = env.slot();
+            let who = rng.below(3) as usize;
+            let t = &traders[who];
+            let kind = [Kind::BuyExactIn, Kind::BuyExactOut, Kind::SellExactIn, Kind::SellExactOut][rng.below(4) as usize];
+            let left = c.sale_amount - m.sold;
+            let (a, b) = match kind {
+                Kind::BuyExactIn => (rng.wide(c.threshold.max(2) / 2 + 1), 0),
+                Kind::BuyExactOut => (rng.wide(left.max(2) / 3 + 1), u64::MAX),
+                Kind::SellExactIn => (rng.wide(held[who].max(1)), 0),
+                Kind::SellExactOut => (rng.wide(m.reserve.max(2) / 2 + 1), held[who]),
+            };
+            let with_ref = rng.below(2) == 0;
+            let mut want = m;
+            let res = want.trade(&c, kind, a, b, now, with_ref);
+            // The model can't know balances: skip sells the trader can't cover.
+            if let Ok(tr) = res {
+                if matches!(kind, Kind::SellExactIn | Kind::SellExactOut) && tr.tokens > held[who] {
+                    continue;
+                }
+                if matches!(kind, Kind::BuyExactIn | Kind::BuyExactOut) && tr.quote + tr.fee > env.amount(&t.quote) {
+                    continue;
+                }
+            }
+            let before = (env.amount(&t.quote), env.amount(&t.base), env.amount(&referrer));
+            let r = env.trade(&l, kind, t, a, b, with_ref.then_some(referrer));
+            match res {
+                Ok(tr) => {
+                    r.unwrap_or_else(|e| panic!("case {case} step {step}: {kind:?}({a}, {b}) {tr:?}: {e}"));
+                    let after = (env.amount(&t.quote), env.amount(&t.base), env.amount(&referrer));
+                    if matches!(kind, Kind::BuyExactIn | Kind::BuyExactOut) {
+                        assert_eq!(before.0 - after.0, tr.quote + tr.fee);
+                        assert_eq!(after.1 - before.1, tr.tokens);
+                        held[who] += tr.tokens;
+                    } else {
+                        assert_eq!(after.0 - before.0, tr.quote - tr.fee);
+                        assert_eq!(before.1 - after.1, tr.tokens);
+                        held[who] -= tr.tokens;
+                    }
+                    assert_eq!(after.2 - before.2, tr.referral);
+                    referral_paid += tr.referral;
+                    m = want;
+                    accepted += 1;
+                }
+                Err(e) => {
+                    refused += 1;
+                    let got = code(&r);
+                    if e == model::Error::Overflow {
+                        assert!(r.is_err() && got.is_none(), "case {case} step {step}: want an abort, got {r:?}");
+                    } else {
+                        assert_eq!(got, Some(e as u32), "case {case} step {step}: {kind:?}({a}, {b}): {r:?}");
+                    }
+                }
+            }
+            assert_eq!(env.curve(&l), m, "case {case} step {step}");
+            assert_eq!(env.amount(&l.quote_vault), m.reserve + m.creator_fees + m.platform_fees);
+            assert_eq!(env.amount(&l.base_vault), c.p.total_supply - m.sold);
+        }
+        assert_eq!(env.amount(&referrer), referral_paid);
+
+        // Fees, claimable any time.
+        let creator_quote = env.token_account(&q, &creator.pubkey(), 0);
+        let recipient = env.recipient.insecure_clone();
+        let recipient_quote = env.token_account(&q, &recipient.pubkey(), 0);
+        if m.creator_fees > 0 {
+            let ix = env.claim_ix(&l, 6, &creator.pubkey(), &creator_quote);
+            env.send(&[ix], &[&creator]).unwrap();
+            assert_eq!(env.amount(&creator_quote), m.creator_fees);
+            m.creator_fees = 0;
+        }
+        let ix = env.claim_ix(&l, 6, &creator.pubkey(), &creator_quote);
+        expect_code(env.send(&[ix], &[&creator]), NOTHING_TO_CLAIM, "a second creator claim");
+
+        // Graduation before sell-out fails.
+        let payer = env.user();
+        let leftover_account = env.token_account(&l.mint, &env.leftover.pubkey(), 0);
+        let ix = env.graduate_ix(&l, &payer.pubkey(), &leftover_account);
+        if m.state == 0 {
+            expect_code(env.send(&[ix.clone()], &[&payer]), NOT_SOLD_OUT, "graduating early");
+            // Buy out the rest.
+            let t = &traders[0];
+            let have = env.amount(&t.base);
+            env.set_token(&t.quote, &q, &t.kp.pubkey(), 1 << 63);
+            assert_eq!(env.amount(&t.base), have);
+            let rest = c.sale_amount - m.sold;
+            let tr = m.trade(&c, Kind::BuyExactOut, rest, u64::MAX, env.slot(), false).unwrap();
+            env.trade(&l, Kind::BuyExactOut, t, rest, u64::MAX, None).unwrap();
+            held[0] += tr.tokens;
+        }
+        assert_eq!(env.curve(&l), m);
+        assert_eq!(m.state, 1);
+        // Sold out: no more trading.
+        let r = env.trade(&l, Kind::SellExactIn, &traders[0], 1, 0, None);
+        assert_eq!(code(&r), Some(14), "selling after sell-out");
+        // Vesting waits for graduation.
+        let creator_base = env.token_account(&l.mint, &creator.pubkey(), 0);
+        if c.p.vest_amount > 0 {
+            let ix = env.vest_ix(&l, &creator.pubkey(), &creator_base);
+            expect_code(env.send(&[ix], &[&creator]), NOT_GRADUATED, "vesting before graduation");
+        }
+
+        let now = env.slot();
+        let g = m.graduate(&c, now).unwrap();
+        env.send(&[ix], &[&payer]).unwrap_or_else(|e| panic!("case {case}: graduate: {e}"));
+        assert_eq!(env.curve(&l), m, "case {case} after graduation");
+        expect_code(env.send(&[env.graduate_ix(&l, &payer.pubkey(), &leftover_account)], &[&payer]), ALREADY_GRADUATED, "graduating twice");
+        assert_eq!(env.amount(&leftover_account), g.leftover);
+        assert_eq!(env.amount(&l.base_vault), c.p.vest_amount);
+        assert_eq!(env.amount(&l.quote_vault), m.creator_fees + m.platform_fees);
+        let keys = l.pool();
+        let (mut pool, creator_shares, platform_shares) = model::Pool::open(g.pool_quote, g.pool_tokens, c.p.pool_fee_bps, c.p.lp_creator_bps);
+        assert_eq!(read_pool(&env.data(&keys.pool)), pool);
+        assert_eq!(env.amount(&keys.quote_vault), g.pool_quote);
+        assert_eq!(env.amount(&keys.base_vault), g.pool_tokens);
+        let mut creator_pos = read_position(&env.data(&keys.creator_position));
+        let mut platform_pos = read_position(&env.data(&keys.platform_position));
+        assert_eq!((creator_pos.shares, creator_pos.locked), (creator_shares, true));
+        assert_eq!((platform_pos.shares, platform_pos.locked), (platform_shares, true));
+        assert_eq!(&env.data(&keys.creator_position)[40..72], creator.pubkey().as_ref());
+        assert_eq!(&env.data(&keys.platform_position)[40..72], recipient.pubkey().as_ref());
+        // The pool opens no cheaper than the curve closed.
+        let last = c.seg.last().unwrap();
+        let len = last.end - if c.seg.len() > 1 { c.seg[c.seg.len() - 2].end } else { 0 };
+        let rest = (last.vt - len) as u128;
+        assert!(g.pool_quote as u128 * rest * rest >= g.pool_tokens as u128 * last.vq as u128 * last.vt as u128);
+
+        // Platform fees, including the migration fee.
+        if m.platform_fees > 0 {
+            let ix = env.claim_ix(&l, 7, &recipient.pubkey(), &recipient_quote);
+            env.send(&[ix], &[&recipient]).unwrap();
+            assert_eq!(env.amount(&recipient_quote), m.platform_fees);
+        }
+
+        // Vesting: nothing before the cliff, linear after, all at the end.
+        if c.p.vest_amount > 0 {
+            let mut claimed = 0;
+            for _ in 0..4 {
+                let now = env.slot();
+                let due = m.vested(&c, now);
+                let ix = env.vest_ix(&l, &creator.pubkey(), &creator_base);
+                let r = env.send(&[ix], &[&creator]);
+                if due == 0 {
+                    expect_code(r, NOTHING_TO_CLAIM, "vesting with nothing due");
+                } else {
+                    r.unwrap();
+                    claimed += due;
+                    m.vest_claimed += due;
+                }
+                assert_eq!(env.amount(&creator_base), claimed);
+                env.warp(c.p.vest_cliff / 2 + c.p.vest_duration / 3 + 1);
+            }
+            env.warp(c.p.vest_cliff + c.p.vest_duration + 1);
+            let due = m.vested(&c, env.slot());
+            if due > 0 {
+                let ix = env.vest_ix(&l, &creator.pubkey(), &creator_base);
+                env.send(&[ix], &[&creator]).unwrap();
+            }
+            assert_eq!(env.amount(&creator_base), c.p.vest_amount);
+            assert_eq!(env.amount(&l.base_vault), 0);
+        }
+
+        // Pool trading, liquidity and fee claims against the model.
+        let lp = env.trader(&l, 1 << 62);
+        env.set_token(&lp.base, &l.mint, &lp.kp.pubkey(), g.pool_tokens);
+        let mut lp_pos = model::Position::default();
+        let mut lp_quote = 1u64 << 62;
+        let mut lp_base = g.pool_tokens;
+        for _ in 0..30 {
+            match rng.below(5) {
+                0 | 1 => {
+                    let side = rng.below(2);
+                    let t = &traders[rng.below(3) as usize];
+                    let who = traders.iter().position(|x| x.kp.pubkey() == t.kp.pubkey()).unwrap();
+                    let amount = if side == 0 { rng.wide(pool.quote) } else { rng.wide(held[who].max(1)) };
+                    let mut want = pool.clone();
+                    let res = if side == 0 { want.buy(amount, 0) } else { want.sell(amount, 0) };
+                    if side == 1 && amount > held[who] {
+                        continue;
+                    }
+                    let r = env.send(&[env.swap_ix(&l, t, side, amount, 0)], &[&t.kp]);
+                    match res {
+                        Ok(out) => {
+                            r.unwrap();
+                            if side == 0 {
+                                held[who] += out;
+                            } else {
+                                held[who] -= amount;
+                            }
+                            pool = want;
+                        }
+                        Err(e) => assert_eq!(code(&r), Some(e as u32), "pool swap: {r:?}"),
+                    }
+                }
+                2 => {
+                    let mut want = pool.clone();
+                    let mut pos = lp_pos.clone();
+                    let (mq, mb) = (rng.wide(lp_quote.min(pool.quote)), rng.wide(lp_base.max(1)));
+                    let res = want.add(&mut pos, mq, mb, 0);
+                    let r = env.send(&[env.add_ix(&l, &lp, mq, mb, 0)], &[&lp.kp]);
+                    match res {
+                        Ok((_, q, b)) => {
+                            r.unwrap();
+                            lp_quote -= q;
+                            lp_base -= b;
+                            pool = want;
+                            lp_pos = pos;
+                        }
+                        Err(e) => assert_eq!(code(&r), Some(e as u32), "add: {r:?}"),
+                    }
+                }
+                3 if lp_pos.shares > 0 => {
+                    let shares = rng.range(1, lp_pos.shares);
+                    let mut want = pool.clone();
+                    let mut pos = lp_pos.clone();
+                    let (q, b) = want.remove(&mut pos, shares, 0, 0).unwrap();
+                    let position = position_address(&keys.pool, &lp.kp.pubkey());
+                    env.send(&[env.remove_ix(&l, &position, &lp, shares, 0, 0)], &[&lp.kp]).unwrap();
+                    lp_quote += q;
+                    lp_base += b;
+                    pool = want;
+                    lp_pos = pos;
+                }
+                _ => {
+                    // A locked position claims its fees.
+                    let (owner, key, pos) = if rng.below(2) == 0 {
+                        (&creator, keys.creator_position, &mut creator_pos)
+                    } else {
+                        (&recipient, keys.platform_position, &mut platform_pos)
+                    };
+                    let to = env.token_account(&q, &owner.pubkey(), 0);
+                    let res = pool.claim(pos);
+                    let r = env.send(&[env.pool_claim_ix(&l, &key, &owner.pubkey(), &to)], &[owner]);
+                    match res {
+                        Ok(paid) => {
+                            r.unwrap();
+                            assert_eq!(env.amount(&to), paid);
+                        }
+                        Err(e) => assert_eq!(code(&r), Some(e as u32), "claim: {r:?}"),
+                    }
+                }
+            }
+            pool_ops += 1;
+            assert_eq!(read_pool(&env.data(&keys.pool)), pool, "case {case}");
+            assert_eq!(env.amount(&keys.quote_vault), pool.quote + pool.fees_owed);
+            assert_eq!(env.amount(&keys.base_vault), pool.base);
+        }
+        eprintln!("case {case}: {} segments, {accepted} trades, {refused} refused, {pool_ops} pool steps, {} quote in pool fees owed", c.seg.len(), pool.fees_owed);
+        // Locked positions can't be withdrawn.
+        let creator_trader = Trader { kp: creator.insecure_clone(), quote: creator_quote, base: creator_base };
+        let ix = env.remove_ix(&l, &keys.creator_position, &creator_trader, 1, 0, 0);
+        let r = env.send(&[ix], &[&creator]);
+        if creator_pos.shares > 0 {
+            expect_code(r, LOCKED, "removing locked liquidity");
+        } else {
+            assert!(r.is_err());
+        }
+    }
+}
+
+// ------------------------------------------------------------- attacks
+
+/// What substitutes for an account in the matrix: a fresh key, a copy of
+/// the account at another address, the same copy owned by another program,
+/// and the matching account of a second launch.
+fn substitutes(env: &mut Env, key: &Address, alt: &Address) -> Vec<Address> {
+    let mut out = vec![Address::new_unique()];
+    if let Some(a) = env.svm.get_account(key) {
+        if !a.executable {
+            let copy = Address::new_unique();
+            env.svm.set_account(copy, a.clone()).unwrap();
+            out.push(copy);
+            let foreign = Address::new_unique();
+            env.svm.set_account(foreign, Account { owner: Address::new_unique(), ..a }).unwrap();
+            out.push(foreign);
+        }
+    }
+    if alt != key {
+        out.push(*alt);
+    }
+    out
+}
+
+/// Every account of `ix` but the signers and `free` (accounts the caller
+/// may choose, such as their own token accounts) replaced by each
+/// substitute must fail, as must every signer or writable flag removed;
+/// then the instruction itself succeeds.
+fn matrix(env: &mut Env, ix: &Instruction, alt: &Instruction, signers: &[&Keypair], free: &[usize], what: &str) {
+    let payer = signers[0].pubkey();
+    for i in 0..ix.accounts.len() {
+        let meta = ix.accounts[i].clone();
+        if meta.is_signer || free.contains(&i) {
+            continue;
+        }
+        for sub in substitutes(env, &meta.pubkey, &alt.accounts[i].pubkey) {
+            let mut bad = ix.clone();
+            bad.accounts[i].pubkey = sub;
+            let r = env.send(&[bad], signers);
+            assert!(r.is_err(), "{what}: account {i} replaced by a substitute succeeded");
+        }
+        if meta.is_writable {
+            let mut bad = ix.clone();
+            bad.accounts[i].is_writable = false;
+            assert!(env.send(&[bad], signers).is_err(), "{what}: account {i} not writable succeeded");
+        }
+    }
+    for i in 0..ix.accounts.len() {
+        let meta = &ix.accounts[i];
+        if meta.is_signer && meta.pubkey != payer {
+            let mut bad = ix.clone();
+            bad.accounts[i].is_signer = false;
+            let rest: Vec<&Keypair> = signers.iter().copied().filter(|k| k.pubkey() != meta.pubkey).collect();
+            expect_code(env.send(&[bad], &rest), NOT_SIGNER, &format!("{what}: account {i} unsigned"));
+        }
+    }
+    // Duplicates: each account given twice in place of another.
+    for i in 1..ix.accounts.len() {
+        let mut bad = ix.clone();
+        bad.accounts[i] = AccountMeta { pubkey: ix.accounts[i - 1].pubkey, ..ix.accounts[i - 1].clone() };
+        if bad.accounts[i].pubkey == ix.accounts[i].pubkey {
+            continue;
+        }
+        assert!(env.send(&[bad], signers).is_err(), "{what}: account {i} duplicated");
+    }
+    env.send(&[ix.clone()], signers).unwrap_or_else(|e| panic!("{what}: the real instruction: {e}"));
+}
+
+/// Two launches on the same config, with fees to claim on both.
+fn two_launches(env: &mut Env) -> (Launch, Launch, Keypair, Trader, Trader) {
+    let config = env.config(&simple_params());
+    let creator = env.user();
+    let l = env.launch(&config, &creator, 0);
+    let l2 = env.launch(&config, &creator, 0);
+    let t = env.trader(&l, 1 << 62);
+    let t2 = env.trader(&l2, 1 << 62);
+    for (l, t) in [(&l, &t), (&l2, &t2)] {
+        env.trade(l, Kind::BuyExactIn, t, 1_000_000_000, 0, None).unwrap();
+    }
+    (l, l2, creator, t, t2)
+}
+
+#[test]
+fn trades_refuse_every_substitution() {
+    let mut env = Env::new();
+    let (l, l2, _, t, t2) = two_launches(&mut env);
+    let q = env.quote_mint;
+    let referrer = env.token_account(&q, &Address::new_unique(), 0);
+    let referrer2 = env.token_account(&q, &Address::new_unique(), 0);
+    for kind in [Kind::BuyExactIn, Kind::BuyExactOut, Kind::SellExactIn, Kind::SellExactOut] {
+        let (a, b) = match kind {
+            Kind::BuyExactIn => (1_000_000_000, 0),
+            Kind::BuyExactOut => (1_000_000, u64::MAX),
+            Kind::SellExactIn => (1_000_000, 0),
+            Kind::SellExactOut => (1_000, u64::MAX),
+        };
+        let ix = env.trade_ix(&l, kind, &t, a, b, Some(referrer));
+        let alt = env.trade_ix(&l2, kind, &t2, a, b, Some(referrer2));
+        let kp = t.kp.insecure_clone();
+        // The trader's own token accounts and the referrer are theirs to choose.
+        matrix(&mut env, &ix, &alt, &[&kp], &[3, 4, 9], &format!("{kind:?}"));
+        // ...but must be of the right mints.
+        let other_quote = env.token_account(&q, &kp.pubkey(), 1 << 40);
+        let other_base = env.token_account(&l2.mint, &kp.pubkey(), 1 << 40);
+        for (i, wrong) in [(3usize, t2.base), (4, other_quote), (4, other_base), (9, other_base)] {
+            let mut bad = ix.clone();
+            bad.accounts[i].pubkey = wrong;
+            assert_eq!(code(&env.send(&[bad], &[&kp])), Some(22), "{kind:?}: account {i} of the wrong mint");
+        }
+    }
+}
+
+#[test]
+fn claims_and_vesting_refuse_every_substitution() {
+    let mut env = Env::new();
+    let (l, l2, creator, _, _) = two_launches(&mut env);
+    let q = env.quote_mint;
+    let to = env.token_account(&q, &creator.pubkey(), 0);
+    let ix = env.claim_ix(&l, 6, &creator.pubkey(), &to);
+    let alt = env.claim_ix(&l2, 6, &creator.pubkey(), &to);
+    matrix(&mut env, &ix, &alt, &[&creator], &[3], "claim_creator_fees");
+    // Only the creator.
+    let mallory = env.user();
+    let mto = env.token_account(&q, &mallory.pubkey(), 0);
+    expect_code(env.send(&[env.claim_ix(&l2, 6, &mallory.pubkey(), &mto)], &[&mallory]), WRONG_OWNER, "someone else claiming creator fees");
+    expect_code(env.send(&[env.claim_ix(&l2, 7, &mallory.pubkey(), &mto)], &[&mallory]), WRONG_OWNER, "someone else claiming platform fees");
+    let recipient = env.recipient.insecure_clone();
+    let rto = env.token_account(&q, &recipient.pubkey(), 0);
+    let ix = env.claim_ix(&l, 7, &recipient.pubkey(), &rto);
+    let alt = env.claim_ix(&l2, 7, &recipient.pubkey(), &rto);
+    matrix(&mut env, &ix, &alt, &[&recipient], &[3], "claim_platform_fees");
+}
+
+/// Sells out `l` with trader `t`.
+fn sell_out(env: &mut Env, l: &Launch, t: &Trader) {
+    let rest = Config::new(simple_params()).unwrap().sale_amount - env.curve(l).sold;
+    env.trade(l, Kind::BuyExactOut, t, rest, u64::MAX, None).unwrap();
+}
+
+#[test]
+fn graduation_refuses_every_substitution() {
+    let mut env = Env::new();
+    let (l, l2, creator, t, t2) = two_launches(&mut env);
+    sell_out(&mut env, &l, &t);
+    sell_out(&mut env, &l2, &t2);
+    let payer = env.user();
+    let left = env.token_account(&l.mint, &env.leftover.pubkey(), 0);
+    let left2 = env.token_account(&l2.mint, &env.leftover.pubkey(), 0);
+    // Pre-fund the pool's addresses: graduation still works.
+    let p = l.pool();
+    let ixs: Vec<_> = [p.pool, p.base_vault, p.quote_vault, p.creator_position, p.platform_position].iter().map(|k| transfer(&payer.pubkey(), k, 1_000_000)).collect();
+    env.send(&ixs, &[&payer]).unwrap();
+    let ix = env.graduate_ix(&l, &payer.pubkey(), &left);
+    let alt = env.graduate_ix(&l2, &payer.pubkey(), &left2);
+    // Any token account of the leftover receiver's for the mint will do.
+    matrix(&mut env, &ix, &alt, &[&payer], &[8], "graduate");
+    // The leftover goes only to the configured receiver.
+    let _ = creator;
+    // Vesting.
+    let creator_base = env.token_account(&l.mint, &creator.pubkey(), 0);
+    let creator_base2 = env.token_account(&l2.mint, &creator.pubkey(), 0);
+    env.warp(10_000);
+    let ix = env.vest_ix(&l, &creator.pubkey(), &creator_base);
+    let alt = env.vest_ix(&l2, &creator.pubkey(), &creator_base2);
+    matrix(&mut env, &ix, &alt, &[&creator], &[3], "claim_vesting");
+    let mallory = env.user();
+    let mb = env.token_account(&l.mint, &mallory.pubkey(), 0);
+    expect_code(env.send(&[env.vest_ix(&l, &mallory.pubkey(), &mb)], &[&mallory]), WRONG_OWNER, "someone else's vesting");
+}
+
+#[test]
+fn the_leftover_goes_only_to_the_receiver() {
+    let mut env = Env::new();
+    let (l, _, _, t, _) = two_launches(&mut env);
+    sell_out(&mut env, &l, &t);
+    let payer = env.user();
+    let mine = env.token_account(&l.mint, &payer.pubkey(), 0);
+    let ix = env.graduate_ix(&l, &payer.pubkey(), &mine);
+    expect_code(env.send(&[ix], &[&payer]), WRONG_OWNER, "the leftover to someone else");
+}
+
+#[test]
+fn the_pool_refuses_every_substitution() {
+    let mut env = Env::new();
+    let (l, l2, creator, t, t2) = two_launches(&mut env);
+    sell_out(&mut env, &l, &t);
+    sell_out(&mut env, &l2, &t2);
+    let payer = env.user();
+    for (l, t) in [(&l, &t), (&l2, &t2)] {
+        let left = env.token_account(&l.mint, &env.leftover.pubkey(), 0);
+        let ix = env.graduate_ix(l, &payer.pubkey(), &left);
+        env.send(&[ix], &[&payer]).unwrap();
+        let _ = t;
+    }
+    let ix = env.swap_ix(&l, &t, 0, 1_000_000_000, 0);
+    let alt = env.swap_ix(&l2, &t2, 0, 1_000_000_000, 0);
+    matrix(&mut env, &ix, &alt, &[&t.kp], &[5, 6], "swap buy");
+    let ix = env.swap_ix(&l, &t, 1, 1_000_000_000, 0);
+    let alt = env.swap_ix(&l2, &t2, 1, 1_000_000_000, 0);
+    matrix(&mut env, &ix, &alt, &[&t.kp], &[5, 6], "swap sell");
+    let ix = env.add_ix(&l, &t, 1_000_000_000, 1 << 50, 0);
+    let alt = env.add_ix(&l2, &t2, 1_000_000_000, 1 << 50, 0);
+    matrix(&mut env, &ix, &alt, &[&t.kp], &[3, 4], "add_liquidity");
+    let pos = position_address(&l.pool().pool, &t.kp.pubkey());
+    let pos2 = position_address(&l2.pool().pool, &t2.kp.pubkey());
+    env.send(&[env.add_ix(&l2, &t2, 1_000_000_000, 1 << 50, 0)], &[&t2.kp]).unwrap();
+    let ix = env.remove_ix(&l, &pos, &t, 1_000, 0, 0);
+    let alt = env.remove_ix(&l2, &pos2, &t2, 1_000, 0, 0);
+    matrix(&mut env, &ix, &alt, &[&t.kp], &[3, 4], "remove_liquidity");
+    // Someone else's position.
+    let r = env.send(&[env.remove_ix(&l, &pos, &t2, 1, 0, 0)], &[&t2.kp]);
+    assert!(r.is_err(), "removing someone else's liquidity");
+    // Locked fees, by their owner only.
+    env.send(&[env.swap_ix(&l, &t, 0, 1_000_000_000_000, 0)], &[&t.kp]).unwrap();
+    env.send(&[env.swap_ix(&l2, &t2, 0, 1_000_000_000_000, 0)], &[&t2.kp]).unwrap();
+    let q = env.quote_mint;
+    let to = env.token_account(&q, &creator.pubkey(), 0);
+    let ix = env.pool_claim_ix(&l, &l.pool().creator_position, &creator.pubkey(), &to);
+    let alt = env.pool_claim_ix(&l2, &l2.pool().creator_position, &creator.pubkey(), &to);
+    matrix(&mut env, &ix, &alt, &[&creator], &[3], "pool claim_fees");
+    let mto = env.token_account(&q, &t.kp.pubkey(), 0);
+    let ix = env.pool_claim_ix(&l, &l.pool().platform_position, &t.kp.pubkey(), &mto);
+    expect_code(env.send(&[ix], &[&t.kp]), WRONG_OWNER, "someone else's locked fees");
+    // Nobody can open a pool directly.
+    let p = Launch::new(Address::new_unique(), l.config, creator.pubkey()).pool();
+    let fake = ix_open(&l, &p, &payer.pubkey());
+    assert!(env.send(&[fake], &[&payer]).is_err(), "opening a pool without the curve's authority");
+}
+
+/// A pool open that tries to take a graduated curve's vaults without its authority signing.
+fn ix_open(l: &Launch, p: &PoolKeys, payer: &Address) -> Instruction {
+    ix(pool_id(), words(0, &[1_000, 1_000]), vec![
+        AccountMeta::new(p.pool, false),
+        AccountMeta::new_readonly(p.authority, false),
+        AccountMeta::new(p.base_vault, false),
+        AccountMeta::new(p.quote_vault, false),
+        AccountMeta::new(p.creator_position, false),
+        AccountMeta::new(p.platform_position, false),
+        AccountMeta::new_readonly(l.mint, false),
+        AccountMeta::new_readonly(Address::new_unique(), false),
+        AccountMeta::new_readonly(l.curve, false),
+        AccountMeta::new_readonly(l.config, false),
+        AccountMeta::new_readonly(l.authority, false),
+        AccountMeta::new(l.base_vault, false),
+        AccountMeta::new(l.quote_vault, false),
+        AccountMeta::new(*payer, true),
+        AccountMeta::new_readonly(system_program(), false),
+        AccountMeta::new_readonly(token_program(), false),
+    ])
+}
+
+#[test]
+fn round_trips_extract_nothing() {
+    let mut env = Env::new();
+    let mut p = simple_params();
+    // No fees at all: the most a rounding could leak.
+    p.fee_mode = FeeMode::Fixed;
+    p.fee_start_bps = 0;
+    p.fee_end_bps = 0;
+    p.fee_period = 0;
+    p.dyn_max_bps = 0;
+    let config = env.config(&p);
+    let creator = env.user();
+    let l = env.launch(&config, &creator, 0);
+    let t = env.trader(&l, 1 << 40);
+    env.trade(&l, Kind::BuyExactIn, &t, 1 << 30, 0, None).unwrap();
+    let start = env.amount(&t.quote);
+    let mut rng = Rng(0x7633_0003);
+    for _ in 0..60 {
+        let k = rng.range(1, 1_000);
+        let _ = env.trade(&l, Kind::BuyExactOut, &t, k, u64::MAX, None);
+        let _ = env.trade(&l, Kind::SellExactIn, &t, k, 0, None);
+    }
+    let sold = env.curve(&l).sold;
+    let c = Config::new(p).unwrap();
+    // Whatever the trader holds now is worth at most what they paid.
+    let tokens = env.amount(&t.base);
+    let value = c.q(sold) - c.q(sold - tokens);
+    assert!(env.amount(&t.quote) + value <= start + c.q(sold), "no profit from round trips");
+    assert_eq!(env.amount(&l.quote_vault), c.q(sold));
+}
+
+#[test]
+fn unknown_and_malformed_instructions_fail() {
+    let mut env = Env::new();
+    let (l, _, _, t, _) = two_launches(&mut env);
+    let mut ix = env.trade_ix(&l, Kind::BuyExactIn, &t, 1_000, 0, None);
+    ix.data = words(99, &[]);
+    assert_eq!(code(&env.send(&[ix.clone()], &[&t.kp])), Some(1));
+    ix.data = vec![2, 0, 0];
+    assert_eq!(code(&env.send(&[ix.clone()], &[&t.kp])), Some(7));
+    ix.data = words(2, &[1_000]);
+    assert_eq!(code(&env.send(&[ix], &[&t.kp])), Some(7));
+}

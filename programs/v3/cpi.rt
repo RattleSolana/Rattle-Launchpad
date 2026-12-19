@@ -1,0 +1,409 @@
+// ---------------------------------------------------------------------------
+// Cross-program invocation helpers, adapted from rattle-svm's lib/cpi.rt for
+// launchpad v3: room for 16 accounts and 18 account infos per call, and 512 bytes of instruction
+// data. It builds the C-ABI structs that `sol::invoke_signed` takes in the
+// heap, which the runtime gives every program at 0x3_0000_0000 (32 KiB):
+//
+//   HEAP +    0  SolInstruction    { program_id, metas, n_metas, data, data_len }
+//   HEAP +   64  SolAccountMeta[16] { key, is_writable: u8, is_signer: u8 }   16 bytes each
+//   HEAP +  320  SolAccountInfo[18] { key, lamports, data_len, data, owner,
+//                                     rent_epoch, is_signer, is_writable, executable }  56 bytes each
+//   HEAP + 1328  instruction data, up to 512 bytes
+//   HEAP + 1840  SolSignerSeed[8]   { address, length }   16 bytes each
+//   HEAP + 1968  SolSignerSeeds[1]  { seeds, n_seeds }
+//   HEAP + 2000  a derived address, 32 bytes
+//   HEAP + 2032  its bump seed, 1 byte
+//   HEAP + 2048  free for the programs
+//
+// Account infos must point at the account's own fields in the input region;
+// the runtime checks that.
+// ---------------------------------------------------------------------------
+
+use sol::*;
+
+pub const HEAP: u64 = 0x3_0000_0000;
+pub const CPI_IX: u64 = HEAP;
+pub const CPI_METAS: u64 = HEAP + 64;
+pub const CPI_INFOS: u64 = HEAP + 320;
+pub const CPI_DATA: u64 = HEAP + 1328;
+pub const CPI_SEEDS: u64 = HEAP + 1840;
+pub const CPI_SIGNERS: u64 = HEAP + 1968;
+pub const CPI_ADDRESS: u64 = HEAP + 2000;
+pub const CPI_BUMP: u64 = HEAP + 2032;
+/// Where the programs' own scratch memory starts.
+pub const SCRATCH: u64 = HEAP + 2048;
+
+// An account in the input region, from the address of its header.
+pub const ACC_IS_SIGNER: u64 = 1;
+pub const ACC_IS_WRITABLE: u64 = 2;
+pub const ACC_EXECUTABLE: u64 = 3;
+pub const ACC_KEY: u64 = 8;
+pub const ACC_OWNER: u64 = 40;
+pub const ACC_LAMPORTS: u64 = 72;
+pub const ACC_DATA_LEN: u64 = 80;
+pub const ACC_DATA: u64 = 88;
+pub const ACC_GROWTH_ROOM: u64 = 10240;
+
+// The 4 bytes after a header's flags: `accounts_ok` keeps each account's
+// data length there as the program starts, as Solana's Rust entrypoint
+// does. A CPI that resizes an account changes its `data_len` but moves
+// nothing in the input, so walking the accounts uses this length instead.
+pub const ACC_ORIGINAL_LEN: u64 = 4;
+
+/// The header of the account after the one at `at`.
+pub fn next_account(at: u64) -> u64 {
+    let end = at + ACC_DATA + load_u32(at + ACC_ORIGINAL_LEN) as u64 + ACC_GROWTH_ROOM;
+    ((end + 7) & !7) + 8
+}
+
+/// The header of account `index`. Callers must first call `accounts_ok`,
+/// which checks there are no duplicate accounts (they have a short header)
+/// and records the lengths this walk uses.
+pub fn account(input: u64, index: u64) -> u64 {
+    let mut at = input + 8;
+    let mut i: u64 = 0;
+    while i < index {
+        at = next_account(at);
+        i += 1;
+    }
+    at
+}
+
+/// Whether there are exactly `count` accounts and none is a duplicate.
+pub fn accounts_ok(input: u64, count: u64) -> bool {
+    if load_u64(input) != count {
+        return false;
+    }
+    let mut at = input + 8;
+    let mut i: u64 = 0;
+    while i < count {
+        if load_u8(at) != 0xff {
+            return false;
+        }
+        store_u32(at + ACC_ORIGINAL_LEN, load_u64(at + ACC_DATA_LEN) as u32);
+        at = next_account(at);
+        i += 1;
+    }
+    true
+}
+
+/// The address of the program id, which follows the instruction data.
+pub fn program_id_at(input: u64) -> u64 {
+    let len_at = account(input, load_u64(input));
+    len_at + 8 + load_u64(len_at)
+}
+
+/// The instruction data's address; its length is the u64 just before it.
+pub fn ix_data_at(input: u64) -> u64 {
+    account(input, load_u64(input)) + 8
+}
+
+/// Whether the 32 bytes at `a` and at `b` are equal.
+pub fn key_eq(a: u64, b: u64) -> bool {
+    load_u64(a) == load_u64(b)
+        && load_u64(a + 8) == load_u64(b + 8)
+        && load_u64(a + 16) == load_u64(b + 16)
+        && load_u64(a + 24) == load_u64(b + 24)
+}
+
+/// Fills account info `slot` from the account whose header is at `acc`.
+pub fn cpi_info(slot: u64, acc: u64) {
+    let at = CPI_INFOS + slot * 56;
+    store_u64(at, acc + ACC_KEY);
+    store_u64(at + 8, acc + ACC_LAMPORTS);
+    store_u64(at + 16, load_u64(acc + ACC_DATA_LEN));
+    store_u64(at + 24, acc + ACC_DATA);
+    store_u64(at + 32, acc + ACC_OWNER);
+    store_u64(at + 40, load_u64(next_account(acc) - 8));
+    store_u8(at + 48, load_u8(acc + ACC_IS_SIGNER));
+    store_u8(at + 49, load_u8(acc + ACC_IS_WRITABLE));
+    store_u8(at + 50, load_u8(acc + ACC_EXECUTABLE));
+}
+
+/// Fills account meta `slot`: the key at `key`, and its flags.
+pub fn cpi_meta(slot: u64, key: u64, writable: bool, signer: bool) {
+    let at = CPI_METAS + slot * 16;
+    store_u64(at, key);
+    store_u8(at + 8, writable as u8);
+    store_u8(at + 9, signer as u8);
+}
+
+/// Fills seed `slot` with `len` bytes at `addr`.
+pub fn cpi_seed(slot: u64, addr: u64, len: u64) {
+    let at = CPI_SEEDS + slot * 16;
+    store_u64(at, addr);
+    store_u64(at + 8, len);
+}
+
+/// Calls the program whose id is at `program`, with `n_metas` metas, the
+/// instruction data at CPI_DATA (`data_len` bytes) and `n_infos` infos. With
+/// `n_seeds` > 0, this program signs for the address of seeds 0..n_seeds.
+pub fn cpi_call(program: u64, n_metas: u64, data_len: u64, n_infos: u64, n_seeds: u64) -> u64 {
+    store_u64(CPI_IX, program);
+    store_u64(CPI_IX + 8, CPI_METAS);
+    store_u64(CPI_IX + 16, n_metas);
+    store_u64(CPI_IX + 24, CPI_DATA);
+    store_u64(CPI_IX + 32, data_len);
+    if n_seeds == 0 {
+        return invoke_signed(CPI_IX, CPI_INFOS, n_infos, 0, 0);
+    }
+    store_u64(CPI_SIGNERS, CPI_SEEDS);
+    store_u64(CPI_SIGNERS + 8, n_seeds);
+    invoke_signed(CPI_IX, CPI_INFOS, n_infos, CPI_SIGNERS, 1)
+}
+
+/// Finds the address and bump for seeds 0..n_seeds under `program`, into
+/// CPI_ADDRESS and CPI_BUMP; then adds the bump as seed n_seeds.
+pub fn cpi_find_address(n_seeds: u64, program: u64) {
+    if try_find_program_address(CPI_SEEDS, n_seeds, program, CPI_ADDRESS, CPI_BUMP) != 0 {
+        log("no program address for these seeds");
+        sol::abort();
+    }
+    cpi_seed(n_seeds, CPI_BUMP, 1);
+}
+// --------------------------------------------------------- end of helpers
+
+// ------------------------------------------------- v3: shared checks and calls
+
+pub const UNKNOWN_INSTRUCTION: u64 = 1;
+pub const WRONG_ACCOUNT_COUNT: u64 = 2;
+pub const DUPLICATE_ACCOUNT: u64 = 3;
+pub const NOT_OWNED: u64 = 4;
+pub const NOT_SIGNER: u64 = 5;
+pub const NOT_WRITABLE: u64 = 6;
+pub const BAD_DATA: u64 = 7;
+pub const ALREADY_INITIALIZED: u64 = 8;
+pub const WRONG_ACCOUNT_TYPE: u64 = 9;
+pub const WRONG_OWNER: u64 = 11;
+pub const ZERO_AMOUNT: u64 = 12;
+pub const SLIPPAGE: u64 = 13;
+pub const SOLD_OUT: u64 = 14;
+pub const ACCOUNTING: u64 = 16;
+pub const TOO_SMALL: u64 = 17;
+pub const BAD_PARAMS: u64 = 18;
+pub const WRONG_CONFIG: u64 = 19;
+pub const WRONG_PROGRAM: u64 = 20;
+pub const WRONG_ADDRESS: u64 = 21;
+pub const WRONG_MINT: u64 = 22;
+pub const CALL_FAILED: u64 = 23;
+pub const NOT_SOLD_OUT: u64 = 24;
+pub const ALREADY_GRADUATED: u64 = 25;
+pub const VAULT_NOT_EMPTY: u64 = 26;
+pub const NOT_GRADUATED: u64 = 27;
+pub const NOTHING_TO_CLAIM: u64 = 28;
+pub const LOCKED: u64 = 29;
+pub const BAD_TOKEN_ACCOUNT: u64 = 30;
+
+pub const MINT_SIZE: u64 = 82;
+pub const TOKEN_ACCOUNT_SIZE: u64 = 165;
+// An SPL token account's fields.
+pub const TA_MINT: u64 = 0;
+pub const TA_OWNER: u64 = 32;
+pub const TA_AMOUNT: u64 = 64;
+pub const TA_DELEGATE_TAG: u64 = 72;
+pub const TA_STATE: u64 = 108;
+pub const TA_NATIVE_TAG: u64 = 109;
+pub const TA_CLOSE_TAG: u64 = 129;
+// A mint's fields.
+pub const MINT_AUTHORITY_TAG: u64 = 0;
+pub const MINT_SUPPLY: u64 = 36;
+pub const MINT_DECIMALS: u64 = 44;
+pub const MINT_INITIALIZED: u64 = 45;
+pub const MINT_FREEZE_TAG: u64 = 46;
+
+pub fn signer(at: u64) -> bool {
+    load_u8(at + ACC_IS_SIGNER) != 0
+}
+
+pub fn writable(at: u64) -> bool {
+    load_u8(at + ACC_IS_WRITABLE) != 0
+}
+
+pub fn copy32(to: u64, from: u64) {
+    memcpy(to, from, 32);
+}
+
+/// Whether the 32 bytes at `a` are all zero.
+pub fn is_zero32(a: u64) -> bool {
+    (load_u64(a) | load_u64(a + 8) | load_u64(a + 16) | load_u64(a + 24)) == 0
+}
+
+/// 0 if there are exactly `count` accounts and none is a duplicate; else an
+/// error. Records each account's length for `account` (see accounts_ok).
+pub fn check_accounts(input: u64, count: u64) -> u64 {
+    if load_u64(input) != count {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    if !accounts_ok(input, count) {
+        return DUPLICATE_ACCOUNT;
+    }
+    0
+}
+
+/// The rent-exempt minimum for an account of `space` bytes: Solana's rent
+/// of 3,480 lamports per byte-year for two years, counting the 128 bytes
+/// every account has besides its data.
+pub fn rent(space: u64) -> u64 {
+    (space + 128) * 6_960
+}
+
+/// Checks that `acc` is an initialized SPL token account (not frozen) of
+/// the mint whose key is at `mint`; returns 0 or an error.
+pub fn token_account_of(acc: u64, mint: u64, token_id: u64) -> u64 {
+    if !key_eq(acc + ACC_OWNER, token_id) {
+        return NOT_OWNED;
+    }
+    if load_u64(acc + ACC_DATA_LEN) != TOKEN_ACCOUNT_SIZE {
+        return BAD_TOKEN_ACCOUNT;
+    }
+    let d = acc + ACC_DATA;
+    if !key_eq(d + TA_MINT, mint) {
+        return WRONG_MINT;
+    }
+    if load_u8(d + TA_STATE) != 1 {
+        return BAD_TOKEN_ACCOUNT;
+    }
+    0
+}
+
+/// A token account's balance.
+pub fn token_amount(acc: u64) -> u64 {
+    load_u64(acc + ACC_DATA + TA_AMOUNT)
+}
+
+/// Creates the account at `acc`, a program address whose seeds (with the
+/// bump) are seeds 0..n_seeds, with `space` bytes and the rent-exempt
+/// minimum, owned by the program whose id is at `owner`, paid for by
+/// `payer`. If someone already sent SOL to the address, CreateAccount
+/// would fail, so this tops it up instead, then allocates and assigns it.
+pub fn create_at_address(payer: u64, acc: u64, system: u64, owner: u64, space: u64, n_seeds: u64) -> u64 {
+    let lamports = rent(space);
+    let have = load_u64(acc + ACC_LAMPORTS);
+    if have == 0 {
+        // CreateAccount { lamports, space, owner }.
+        store_u32(CPI_DATA, 0);
+        store_u64(CPI_DATA + 4, lamports);
+        store_u64(CPI_DATA + 12, space);
+        memcpy(CPI_DATA + 20, owner, 32);
+        cpi_meta(0, payer + ACC_KEY, true, true);
+        cpi_meta(1, acc + ACC_KEY, true, true);
+        cpi_info(0, payer);
+        cpi_info(1, acc);
+        cpi_info(2, system);
+        return cpi_call(system + ACC_KEY, 2, 52, 3, n_seeds);
+    }
+    if load_u64(acc + ACC_DATA_LEN) != 0 {
+        return ALREADY_INITIALIZED;
+    }
+    if have < lamports {
+        // Transfer { the rest }.
+        store_u32(CPI_DATA, 2);
+        store_u64(CPI_DATA + 4, lamports - have);
+        cpi_meta(0, payer + ACC_KEY, true, true);
+        cpi_meta(1, acc + ACC_KEY, true, false);
+        cpi_info(0, payer);
+        cpi_info(1, acc);
+        cpi_info(2, system);
+        if cpi_call(system + ACC_KEY, 2, 12, 3, 0) != 0 {
+            return CALL_FAILED;
+        }
+    }
+    // Allocate { space }, then Assign { owner }, both signed by the seeds.
+    store_u32(CPI_DATA, 8);
+    store_u64(CPI_DATA + 4, space);
+    cpi_meta(0, acc + ACC_KEY, true, true);
+    cpi_info(0, acc);
+    cpi_info(1, system);
+    if cpi_call(system + ACC_KEY, 1, 12, 2, n_seeds) != 0 {
+        return CALL_FAILED;
+    }
+    store_u32(CPI_DATA, 1);
+    memcpy(CPI_DATA + 4, owner, 32);
+    cpi_meta(0, acc + ACC_KEY, true, true);
+    cpi_info(0, acc);
+    cpi_info(1, system);
+    cpi_call(system + ACC_KEY, 1, 36, 2, n_seeds)
+}
+
+/// SPL Token Transfer of `amount` from `from` to `to`, by `authority`
+/// (signed for with seeds 0..n_seeds when it's a program address).
+pub fn token_transfer(token: u64, from: u64, to: u64, authority: u64, amount: u64, n_seeds: u64) -> u64 {
+    store_u8(CPI_DATA, 3);
+    store_u64(CPI_DATA + 1, amount);
+    cpi_meta(0, from + ACC_KEY, true, false);
+    cpi_meta(1, to + ACC_KEY, true, false);
+    cpi_meta(2, authority + ACC_KEY, false, true);
+    cpi_info(0, from);
+    cpi_info(1, to);
+    cpi_info(2, authority);
+    cpi_info(3, token);
+    if cpi_call(token + ACC_KEY, 3, 9, 4, n_seeds) != 0 {
+        return CALL_FAILED;
+    }
+    0
+}
+
+/// SPL Token InitializeMint2: `decimals`, mint authority the key at
+/// `authority`, no freeze authority.
+pub fn token_init_mint(token: u64, mint: u64, decimals: u64, authority: u64) -> u64 {
+    store_u8(CPI_DATA, 20);
+    store_u8(CPI_DATA + 1, decimals as u8);
+    memcpy(CPI_DATA + 2, authority, 32);
+    store_u8(CPI_DATA + 34, 0);
+    cpi_meta(0, mint + ACC_KEY, true, false);
+    cpi_info(0, mint);
+    cpi_info(1, token);
+    if cpi_call(token + ACC_KEY, 1, 35, 2, 0) != 0 {
+        return CALL_FAILED;
+    }
+    0
+}
+
+/// SPL Token InitializeAccount3: `acc` holds `mint`, owned by the key at `owner`.
+pub fn token_init_account(token: u64, acc: u64, mint: u64, owner: u64) -> u64 {
+    store_u8(CPI_DATA, 18);
+    memcpy(CPI_DATA + 1, owner, 32);
+    cpi_meta(0, acc + ACC_KEY, true, false);
+    cpi_meta(1, mint + ACC_KEY, false, false);
+    cpi_info(0, acc);
+    cpi_info(1, mint);
+    cpi_info(2, token);
+    if cpi_call(token + ACC_KEY, 2, 33, 3, 0) != 0 {
+        return CALL_FAILED;
+    }
+    0
+}
+
+/// SPL Token MintTo of `amount` into `to`, by the mint authority `authority`
+/// (seeds 0..n_seeds).
+pub fn token_mint_to(token: u64, mint: u64, to: u64, authority: u64, amount: u64, n_seeds: u64) -> u64 {
+    store_u8(CPI_DATA, 7);
+    store_u64(CPI_DATA + 1, amount);
+    cpi_meta(0, mint + ACC_KEY, true, false);
+    cpi_meta(1, to + ACC_KEY, true, false);
+    cpi_meta(2, authority + ACC_KEY, false, true);
+    cpi_info(0, mint);
+    cpi_info(1, to);
+    cpi_info(2, authority);
+    cpi_info(3, token);
+    if cpi_call(token + ACC_KEY, 3, 9, 4, n_seeds) != 0 {
+        return CALL_FAILED;
+    }
+    0
+}
+
+/// SPL Token SetAuthority: removes `mint`'s mint authority for good.
+pub fn token_remove_mint_authority(token: u64, mint: u64, authority: u64, n_seeds: u64) -> u64 {
+    store_u8(CPI_DATA, 6);
+    store_u8(CPI_DATA + 1, 0); // MintTokens
+    store_u8(CPI_DATA + 2, 0); // None
+    cpi_meta(0, mint + ACC_KEY, true, false);
+    cpi_meta(1, authority + ACC_KEY, false, true);
+    cpi_info(0, mint);
+    cpi_info(1, authority);
+    cpi_info(2, token);
+    if cpi_call(token + ACC_KEY, 2, 3, 3, n_seeds) != 0 {
+        return CALL_FAILED;
+    }
+    0
+}

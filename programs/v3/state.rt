@@ -1,0 +1,88 @@
+//! Launchpad v3's accounts (docs/SPEC-v3.md has the same layouts as tables).
+
+pub const CONFIG_MAGIC: u64 = 0x0033_5647_4643_5452; // "RTCFGV3\0"
+pub const CURVE_MAGIC: u64 = 0x0033_5656_5243_5452; // "RTCRVV3\0"
+
+/// A platform's config: a program address ("config", partner, id). Fixed
+/// once created. Its segments follow it, 32 bytes each (`Segment`).
+#[repr(C)]
+pub struct Config {
+    magic: u64,
+    partner: [u8; 32],
+    fee_recipient: [u8; 32],
+    quote_mint: [u8; 32],
+    leftover_receiver: [u8; 32],
+    id: u64,
+    bump: u64,
+    token_decimals: u64,
+    total_supply: u64,
+    sale_amount: u64,
+    pool_tokens: u64,
+    vest_amount: u64,
+    vest_cliff: u64,
+    vest_duration: u64,
+    threshold: u64,
+    migration_fee_bps: u64,
+    migration_creator_bps: u64,
+    lp_creator_bps: u64,
+    pool_fee_bps: u64,
+    metadata_policy: u64,
+    fee_mode: u64,
+    fee_start_bps: u64,
+    fee_end_bps: u64,
+    fee_period: u64,
+    fee_reduction_bps: u64,
+    dyn_max_bps: u64,
+    dyn_factor: u64,
+    dyn_half_life: u64,
+    creator_share_bps: u64,
+    referral_share_bps: u64,
+    segment_count: u64,
+}
+
+/// Where the segments start, after the config's fields.
+pub const SEGMENTS: u64 = 344;
+pub const MAX_SEGMENTS: u64 = 16;
+pub const CONFIG_SIZE: u64 = 856;
+
+/// One segment of the curve: it sells tokens up to `end` (cumulative) on
+/// the constant product of virtual reserves (vq, vt); `q0` is the curve's
+/// quote at its start.
+#[repr(C)]
+pub struct Segment {
+    end: u64,
+    vq: u64,
+    vt: u64,
+    q0: u64,
+}
+
+/// A launch.
+#[repr(C)]
+pub struct Curve {
+    magic: u64,
+    config: [u8; 32],
+    creator: [u8; 32],
+    mint: [u8; 32],
+    source_hash: [u8; 32],
+    sold: u64,
+    reserve: u64,
+    creator_fees: u64,
+    platform_fees: u64,
+    state: u64,
+    launch_slot: u64,
+    vol: u64,
+    vol_slot: u64,
+    graduation_slot: u64,
+    vest_claimed: u64,
+    authority_bump: u64,
+    mint_bump: u64,
+    base_bump: u64,
+    quote_bump: u64,
+    pool: [u8; 32],
+}
+
+pub const CURVE_SIZE: u64 = 384;
+
+pub const TRADING: u64 = 0;
+pub const SOLD: u64 = 1;
+pub const GRADUATED: u64 = 2;

@@ -1903,7 +1903,8 @@ name = "rattle-launchpad-tests"
 version = "0.0.0"
 dependencies = [
  "litesvm",
- "rattle-svm",
+ "rattle-svm 0.1.0 (git+https://github.com/RattleSolana/Rattle-Svm?tag=v0.1.0)",
+ "rattle-svm 0.1.0 (git+https://github.com/RattleSolana/Rattle-Svm)",
  "solana-account",
  "solana-address 2.8.0",
  "solana-clock 3.2.1",
@@ -1913,6 +1914,11 @@ dependencies = [
  "solana-signer",
  "solana-transaction",
 ]
+
+[[package]]
+name = "rattle-svm"
+version = "0.1.0"
+source = "git+https://github.com/RattleSolana/Rattle-Svm?tag=v0.1.0#ce7a846900be39582605a644287c6009efa28140"
 
 [[package]]
 name = "rattle-svm"

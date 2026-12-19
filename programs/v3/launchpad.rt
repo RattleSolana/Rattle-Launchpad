@@ -1,0 +1,1047 @@
+//! Rattle Launchpad v3: token launches for any platform, priced in any SPL
+//! token, on curves of up to 16 segments, with creator rewards, referral
+//! fees, an anti-sniper fee schedule, a dynamic fee, graduation into a pool
+//! with locked liquidity, and creator vesting.
+//!
+//! docs/SPEC-v3.md is the specification: account layouts, formulas, rounding
+//! and invariants. tests/src/model.rs is the reference model the tests hold
+//! this program to.
+//!
+//! Instructions (data starts with a u64 tag; numbers are u64):
+//!   0 create_config(id, fee_recipient[32], leftover_receiver[32], 20 numbers, n, n × (end, vq, vt))
+//!       [config w, partner w s, quote mint, system]
+//!   1 launch(name_len, symbol_len, uri_len, name[32], symbol[16], uri[200])
+//!       [curve w s, config, creator w s, mint w, authority, base vault w,
+//!        quote vault w, quote mint, metadata w, system, token, metadata program,
+//!        (partner, when the metadata policy is 2)]
+//!     The creator's first buy is a buy_exact_in in the same transaction,
+//!     after the instruction that creates their token account for the mint.
+//!   2 buy_exact_in(max_in, min_out)       \
+//!   3 buy_exact_out(amount, max_in)        | [curve w, config, trader s, trader quote w,
+//!   4 sell_exact_in(amount, min_out)       |  trader base w, base vault w, quote vault w,
+//!   5 sell_exact_out(want, max_tokens)    /   authority, token, (referrer quote w)]
+//!   6 claim_creator_fees()   [curve w, config, creator s, creator quote w, quote vault w, authority, token]
+//!   7 claim_platform_fees()  [curve w, config, fee recipient s, recipient quote w, quote vault w, authority, token]
+//!   8 graduate()
+//!       [curve w, config, payer w s, mint, authority, base vault w, quote vault w,
+//!        quote mint, leftover account w, token, system, pool program, pool w,
+//!        pool authority, pool base vault w, pool quote vault w,
+//!        creator's locked position w, platform's locked position w]
+//!   9 claim_vesting()        [curve w, config, creator s, creator base w, base vault w, authority, token]
+
+mod cpi;
+mod ids;
+mod state;
+mod curve;
+
+use sol::*;
+use cpi::*;
+use ids::*;
+use state::*;
+use curve::*;
+
+// Offsets of the curve's bump seeds, for seeds that point at them.
+const CURVE_AUTHORITY_BUMP: u64 = 216;
+const CURVE_MINT_BUMP: u64 = 224;
+const CURVE_BASE_BUMP: u64 = 232;
+const CURVE_QUOTE_BUMP: u64 = 240;
+const CONFIG_BUMP: u64 = 144;
+
+// Scratch memory.
+const META_DATA: u64 = SCRATCH; // up to 262 bytes
+const LAUNCH_ACCOUNTS: u64 = SCRATCH + 512; // 15 addresses
+
+const BUY_EXACT_IN: u64 = 2;
+const BUY_EXACT_OUT: u64 = 3;
+const SELL_EXACT_IN: u64 = 4;
+const SELL_EXACT_OUT: u64 = 5;
+
+const MAX_NAME_LEN: u64 = 32;
+const MAX_SYMBOL_LEN: u64 = 10;
+const MAX_URI_LEN: u64 = 200;
+
+/// Checks that `at` is an account this program owns, of type `magic`, with
+/// at least `size` bytes; returns 0 or an error.
+fn program_account(at: u64, program_id: u64, magic: u64, size: u64) -> u64 {
+    if !key_eq(at + ACC_OWNER, program_id) {
+        return NOT_OWNED;
+    }
+    if load_u64(at + ACC_DATA_LEN) < size {
+        return TOO_SMALL;
+    }
+    if load_u64(at + ACC_DATA) != magic {
+        return WRONG_ACCOUNT_TYPE;
+    }
+    0
+}
+
+/// Seeds 0..3 for a curve's program address `name` ("authority", "mint",
+/// "base" or "quote"), with the bump stored at `bump_offset`.
+fn curve_seeds(curve: u64, name: u64, name_len: u64, bump_offset: u64) {
+    cpi_seed(0, name, name_len);
+    cpi_seed(1, curve + ACC_KEY, 32);
+    cpi_seed(2, curve + ACC_DATA + bump_offset, 1);
+}
+
+fn authority_seeds(curve: u64) {
+    curve_seeds(curve, "authority".as_ptr(), 9, CURVE_AUTHORITY_BUMP);
+}
+
+/// Whether `acc` is the curve's program address for the seeds just set.
+fn is_address(acc: u64, program_id: u64) -> bool {
+    if create_program_address(CPI_SEEDS, 3, program_id, CPI_ADDRESS) != 0 {
+        return false;
+    }
+    key_eq(CPI_ADDRESS, acc + ACC_KEY)
+}
+
+/// Checks the curve's authority, vaults and the token program.
+fn check_curve_accounts(curve: u64, authority: u64, base_vault: u64, quote_vault: u64, token: u64, program_id: u64) -> u64 {
+    if !key_eq(token + ACC_KEY, token_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    authority_seeds(curve);
+    if !is_address(authority, program_id) {
+        return WRONG_ADDRESS;
+    }
+    if base_vault != 0 {
+        curve_seeds(curve, "base".as_ptr(), 4, CURVE_BASE_BUMP);
+        if !is_address(base_vault, program_id) {
+            return WRONG_ADDRESS;
+        }
+        if !writable(base_vault) {
+            return NOT_WRITABLE;
+        }
+    }
+    if quote_vault != 0 {
+        curve_seeds(curve, "quote".as_ptr(), 5, CURVE_QUOTE_BUMP);
+        if !is_address(quote_vault, program_id) {
+            return WRONG_ADDRESS;
+        }
+        if !writable(quote_vault) {
+            return NOT_WRITABLE;
+        }
+    }
+    0
+}
+
+/// Checks the curve and that `config` is its config; returns 0 or an error.
+fn check_curve_and_config(curve: u64, config: u64, program_id: u64) -> u64 {
+    let e = program_account(curve, program_id, CURVE_MAGIC, CURVE_SIZE);
+    if e != 0 {
+        return e;
+    }
+    if !writable(curve) {
+        return NOT_WRITABLE;
+    }
+    let e = program_account(config, program_id, CONFIG_MAGIC, CONFIG_SIZE);
+    if e != 0 {
+        return e;
+    }
+    if !key_eq(Curve::at(curve + ACC_DATA).config.as_ptr(), config + ACC_KEY) {
+        return WRONG_CONFIG;
+    }
+    0
+}
+
+/// What the quote vault holds beyond the curve's reserve and fee pots, which
+/// no instruction may change; ACCOUNTING if it holds less.
+fn surplus(curve: u64, quote_vault: u64) -> u64 {
+    let cur = Curve::at(curve + ACC_DATA);
+    let owed = cur.reserve as u128 + cur.creator_fees as u128 + cur.platform_fees as u128;
+    let held = token_amount(quote_vault) as u128;
+    if held < owed {
+        log("the quote vault holds less than the curve owes");
+        abort();
+    }
+    (held - owed) as u64
+}
+
+// ---------------------------------------------------------------- config
+
+/// The 20 numbers of create_config, as offsets into the config.
+const NUMBER_FIELDS: u64 = 152;
+
+fn create_config(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
+    if load_u64(input) != 4 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    let config = account(input, 0);
+    let partner = account(input, 1);
+    let quote_mint = account(input, 2);
+    let system = account(input, 3);
+    if data_len < 256 {
+        return BAD_DATA;
+    }
+    let n = load_u64(data + 240);
+    if n == 0 || n > MAX_SEGMENTS || data_len != 248 + 24 * n {
+        return BAD_DATA;
+    }
+    if !signer(partner) {
+        return NOT_SIGNER;
+    }
+    if !writable(partner) || !writable(config) {
+        return NOT_WRITABLE;
+    }
+    if !key_eq(system + ACC_KEY, system_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    // The quote mint: an initialized SPL Token mint (not Token-2022).
+    if !key_eq(quote_mint + ACC_OWNER, token_program_id()) {
+        return NOT_OWNED;
+    }
+    if load_u64(quote_mint + ACC_DATA_LEN) != MINT_SIZE || load_u8(quote_mint + ACC_DATA + MINT_INITIALIZED) != 1 {
+        return WRONG_MINT;
+    }
+    // ("config", partner, id).
+    cpi_seed(0, "config".as_ptr(), 6);
+    cpi_seed(1, partner + ACC_KEY, 32);
+    cpi_seed(2, data + 8, 8);
+    cpi_find_address(3, program_id);
+    if !key_eq(CPI_ADDRESS, config + ACC_KEY) {
+        return WRONG_ADDRESS;
+    }
+    let bump = load_u8(CPI_BUMP) as u64;
+    let e = create_at_address(partner, config, system, program_id, CONFIG_SIZE, 4);
+    if e != 0 {
+        return e;
+    }
+    let c = config + ACC_DATA;
+    let cfg = Config::at(c);
+    copy32(cfg.partner.as_ptr(), partner + ACC_KEY);
+    copy32(cfg.fee_recipient.as_ptr(), data + 16);
+    copy32(cfg.quote_mint.as_ptr(), quote_mint + ACC_KEY);
+    copy32(cfg.leftover_receiver.as_ptr(), data + 48);
+    cfg.id = load_u64(data + 8);
+    cfg.bump = bump;
+    memcpy(c + NUMBER_FIELDS, data + 80, 16);              // decimals, total supply
+    memcpy(c + 184, data + 96, 24);                        // vesting
+    memcpy(c + 216, data + 120, 120);                      // migration .. referral share
+    cfg.segment_count = n;
+    let e = validate_config(c, data + 248, n);
+    if e != 0 {
+        return e;
+    }
+    cfg.magic = CONFIG_MAGIC;
+    log("config created");
+    0
+}
+
+/// Checks a config's numbers, fills in its segments from `segs` and its
+/// computed fields; returns 0 or BAD_PARAMS.
+fn validate_config(c: u64, segs: u64, n: u64) -> u64 {
+    let cfg = Config::at(c);
+    if cfg.token_decimals < 6 || cfg.token_decimals > 9 || cfg.total_supply >= 1 << 63 {
+        return BAD_PARAMS;
+    }
+    if cfg.migration_fee_bps > 1_000 || cfg.migration_creator_bps > BPS || cfg.lp_creator_bps > BPS {
+        return BAD_PARAMS;
+    }
+    if cfg.pool_fee_bps == 0 || cfg.pool_fee_bps > 1_000 || cfg.metadata_policy > 2 {
+        return BAD_PARAMS;
+    }
+    if cfg.fee_start_bps > 5_000 || cfg.fee_end_bps > cfg.fee_start_bps || cfg.fee_mode > 2 {
+        return BAD_PARAMS;
+    }
+    if cfg.fee_mode == 0 && cfg.fee_end_bps != cfg.fee_start_bps {
+        return BAD_PARAMS;
+    }
+    if cfg.fee_mode != 0 && cfg.fee_period == 0 {
+        return BAD_PARAMS;
+    }
+    if cfg.fee_mode == 2 && (cfg.fee_reduction_bps == 0 || cfg.fee_reduction_bps >= BPS) {
+        return BAD_PARAMS;
+    }
+    if cfg.dyn_max_bps > 2_000 || cfg.dyn_factor > 100_000 || (cfg.dyn_max_bps > 0 && cfg.dyn_half_life == 0) {
+        return BAD_PARAMS;
+    }
+    if cfg.creator_share_bps > BPS || cfg.referral_share_bps > 5_000 {
+        return BAD_PARAMS;
+    }
+    if cfg.vest_amount == 0 && (cfg.vest_cliff != 0 || cfg.vest_duration != 0) {
+        return BAD_PARAMS;
+    }
+    let mut prev_end: u64 = 0;
+    let mut q0: u64 = 0;
+    let mut i: u64 = 0;
+    while i < n {
+        let end = load_u64(segs + i * 24);
+        let vq = load_u64(segs + i * 24 + 8);
+        let vt = load_u64(segs + i * 24 + 16);
+        if end <= prev_end {
+            return BAD_PARAMS;
+        }
+        let len = end - prev_end;
+        if vq == 0 || vq > 1 << 48 || vt > 1 << 60 || vt <= len {
+            return BAD_PARAMS;
+        }
+        let g = seg_at(c, i);
+        let s = Segment::at(g);
+        s.end = end;
+        s.vq = vq;
+        s.vt = vt;
+        s.q0 = q0;
+        let next = q0 as u128 + seg_q(g, len);
+        if next >= 1 << 63 {
+            return BAD_PARAMS;
+        }
+        q0 = next as u64;
+        prev_end = end;
+        i += 1;
+    }
+    cfg.sale_amount = prev_end;
+    cfg.threshold = q0;
+    // The pool's allotment (see Graduation in the spec): the pool opens at
+    // the last segment's closing price, each rounding on at least 2^20.
+    let last = Segment::at(seg_at(c, n - 1));
+    let rest = (last.vt - (last.end - seg_start(c, n - 1))) as u128;
+    let pool_quote = (q0 - bps_down(q0, cfg.migration_fee_bps)) as u128;
+    let a = pool_quote * rest / last.vt as u128;
+    let pool_tokens = a * rest / last.vq as u128;
+    if a < 1 << 20 || pool_tokens < 1 << 20 || pool_tokens >= 1 << 63 {
+        return BAD_PARAMS;
+    }
+    cfg.pool_tokens = pool_tokens as u64;
+    let needed = prev_end as u128 + pool_tokens + cfg.vest_amount as u128;
+    if needed > cfg.total_supply as u128 {
+        return BAD_PARAMS;
+    }
+    0
+}
+
+// ---------------------------------------------------------------- launch
+
+/// Writes a Borsh string, `len` bytes at `from`, to `at`; returns the
+/// address after it.
+fn borsh_string(at: u64, from: u64, len: u64) -> u64 {
+    store_u32(at, len as u32);
+    memcpy(at + 4, from, len);
+    at + 4 + len
+}
+
+/// Creates the mint's metadata through the Token Metadata program
+/// (CreateMetadataAccountV3), with the update authority and mutability the
+/// config's policy says, no creators, collection or uses. The creator pays
+/// its rent. Takes launch's data; its accounts are at LAUNCH_ACCOUNTS.
+fn create_metadata(data: u64, policy: u64) -> u64 {
+    let curve = load_u64(LAUNCH_ACCOUNTS);
+    let creator = load_u64(LAUNCH_ACCOUNTS + 16);
+    let mint = load_u64(LAUNCH_ACCOUNTS + 24);
+    let authority = load_u64(LAUNCH_ACCOUNTS + 32);
+    let metadata = load_u64(LAUNCH_ACCOUNTS + 64);
+    let system = load_u64(LAUNCH_ACCOUNTS + 72);
+    let meta_program = load_u64(LAUNCH_ACCOUNTS + 88);
+    let mut update = authority;
+    if policy == 1 {
+        update = creator;
+    }
+    if policy == 2 {
+        update = load_u64(LAUNCH_ACCOUNTS + 96);
+    }
+    store_u8(META_DATA, 33);
+    let mut at = borsh_string(META_DATA + 1, data + 32, load_u64(data + 8));
+    at = borsh_string(at, data + 64, load_u64(data + 16));
+    at = borsh_string(at, data + 80, load_u64(data + 24));
+    store_u16(at, 0); // seller fee, bps
+    store_u8(at + 2, 0); // creators: none
+    store_u8(at + 3, 0); // collection: none
+    store_u8(at + 4, 0); // uses: none
+    store_u8(at + 5, (policy != 0) as u8); // is_mutable
+    store_u8(at + 6, 0); // collection details: none
+    let len = at + 7 - META_DATA;
+    cpi_meta(0, metadata + ACC_KEY, true, false);
+    cpi_meta(1, mint + ACC_KEY, false, false);
+    cpi_meta(2, authority + ACC_KEY, false, true);
+    cpi_meta(3, creator + ACC_KEY, true, true);
+    cpi_meta(4, update + ACC_KEY, false, update == authority || update == creator);
+    cpi_meta(5, system + ACC_KEY, false, false);
+    cpi_info(0, metadata);
+    cpi_info(1, mint);
+    cpi_info(2, authority);
+    cpi_info(3, creator);
+    cpi_info(4, system);
+    cpi_info(5, meta_program);
+    let mut infos: u64 = 6;
+    if policy == 2 {
+        cpi_info(6, update);
+        infos = 7;
+    }
+    store_u64(CPI_IX, meta_program + ACC_KEY);
+    store_u64(CPI_IX + 8, CPI_METAS);
+    store_u64(CPI_IX + 16, 6);
+    store_u64(CPI_IX + 24, META_DATA);
+    store_u64(CPI_IX + 32, len);
+    authority_seeds(curve);
+    store_u64(CPI_SIGNERS, CPI_SEEDS);
+    store_u64(CPI_SIGNERS + 8, 3);
+    invoke_signed(CPI_IX, CPI_INFOS, infos, CPI_SIGNERS, 1)
+}
+
+/// Finds the curve's program address `name`, checks it is `acc`, and keeps
+/// its bump at `bump_offset`; leaves seeds 0..3 set for signing.
+fn find_curve_address(curve: u64, acc: u64, name: u64, name_len: u64, bump_offset: u64, program_id: u64) -> u64 {
+    cpi_seed(0, name, name_len);
+    cpi_seed(1, curve + ACC_KEY, 32);
+    cpi_find_address(2, program_id);
+    if !key_eq(CPI_ADDRESS, acc + ACC_KEY) {
+        return WRONG_ADDRESS;
+    }
+    store_u64(curve + ACC_DATA + bump_offset, load_u8(CPI_BUMP) as u64);
+    curve_seeds(curve, name, name_len, bump_offset);
+    0
+}
+
+fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
+    let count = load_u64(input);
+    if data_len != 280 {
+        return BAD_DATA;
+    }
+    if count < 12 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    let curve = account(input, 0);
+    let config = account(input, 1);
+    let creator = account(input, 2);
+    let mint = account(input, 3);
+    let authority = account(input, 4);
+    let base_vault = account(input, 5);
+    let quote_vault = account(input, 6);
+    let quote_mint = account(input, 7);
+    let metadata = account(input, 8);
+    let system = account(input, 9);
+    let token = account(input, 10);
+    let meta_program = account(input, 11);
+    let e = program_account(config, program_id, CONFIG_MAGIC, CONFIG_SIZE);
+    if e != 0 {
+        return e;
+    }
+    let c = config + ACC_DATA;
+    let cfg = Config::at(c);
+    let policy = cfg.metadata_policy;
+    let mut expected: u64 = 12;
+    if policy == 2 {
+        expected += 1;
+    }
+    if count != expected {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    let mut i: u64 = 0;
+    while i < count {
+        store_u64(LAUNCH_ACCOUNTS + i * 8, account(input, i));
+        i += 1;
+    }
+    if policy == 2 && !key_eq(account(input, 12) + ACC_KEY, cfg.partner.as_ptr()) {
+        return WRONG_ADDRESS;
+    }
+    // The curve: a blank account of this program's, signed for, so nobody
+    // can launch on an account someone else made.
+    if !key_eq(curve + ACC_OWNER, program_id) {
+        return NOT_OWNED;
+    }
+    if load_u64(curve + ACC_DATA_LEN) < CURVE_SIZE {
+        return TOO_SMALL;
+    }
+    if !signer(curve) || !signer(creator) {
+        return NOT_SIGNER;
+    }
+    if !writable(curve) || !writable(creator) || !writable(mint) || !writable(base_vault) || !writable(quote_vault) || !writable(metadata) {
+        return NOT_WRITABLE;
+    }
+    if load_u64(curve + ACC_DATA) != 0 {
+        return ALREADY_INITIALIZED;
+    }
+    if !key_eq(system + ACC_KEY, system_program_id())
+        || !key_eq(token + ACC_KEY, token_program_id())
+        || !key_eq(meta_program + ACC_KEY, metadata_program_id())
+    {
+        return WRONG_PROGRAM;
+    }
+    if !key_eq(quote_mint + ACC_KEY, cfg.quote_mint.as_ptr()) {
+        return WRONG_MINT;
+    }
+    let name_len = load_u64(data + 8);
+    let symbol_len = load_u64(data + 16);
+    let uri_len = load_u64(data + 24);
+    if name_len == 0 || name_len > MAX_NAME_LEN || symbol_len == 0 || symbol_len > MAX_SYMBOL_LEN || uri_len > MAX_URI_LEN {
+        return BAD_PARAMS;
+    }
+    let d = curve + ACC_DATA;
+
+    // The authority, ("authority", curve): it owns the vaults, and is the
+    // mint's authority until the supply is minted.
+    if find_curve_address(curve, authority, "authority".as_ptr(), 9, CURVE_AUTHORITY_BUMP, program_id) != 0 {
+        return WRONG_ADDRESS;
+    }
+    // The mint, ("mint", curve).
+    if find_curve_address(curve, mint, "mint".as_ptr(), 4, CURVE_MINT_BUMP, program_id) != 0 {
+        return WRONG_ADDRESS;
+    }
+    let e = create_at_address(creator, mint, system, token + ACC_KEY, MINT_SIZE, 3);
+    if e != 0 {
+        return e;
+    }
+    if token_init_mint(token, mint, cfg.token_decimals, authority + ACC_KEY) != 0 {
+        return CALL_FAILED;
+    }
+    // The vaults, ("base", curve) and ("quote", curve), owned by the authority.
+    if find_curve_address(curve, base_vault, "base".as_ptr(), 4, CURVE_BASE_BUMP, program_id) != 0 {
+        return WRONG_ADDRESS;
+    }
+    let e = create_at_address(creator, base_vault, system, token + ACC_KEY, TOKEN_ACCOUNT_SIZE, 3);
+    if e != 0 {
+        return e;
+    }
+    if token_init_account(token, base_vault, mint, authority + ACC_KEY) != 0 {
+        return CALL_FAILED;
+    }
+    if find_curve_address(curve, quote_vault, "quote".as_ptr(), 5, CURVE_QUOTE_BUMP, program_id) != 0 {
+        return WRONG_ADDRESS;
+    }
+    let e = create_at_address(creator, quote_vault, system, token + ACC_KEY, TOKEN_ACCOUNT_SIZE, 3);
+    if e != 0 {
+        return e;
+    }
+    if token_init_account(token, quote_vault, quote_mint, authority + ACC_KEY) != 0 {
+        return CALL_FAILED;
+    }
+    // The whole supply, into the base vault.
+    authority_seeds(curve);
+    if token_mint_to(token, mint, base_vault, authority, cfg.total_supply, 3) != 0 {
+        return CALL_FAILED;
+    }
+    // The metadata, at ("metadata", metadata program, mint) under that program.
+    cpi_seed(0, "metadata".as_ptr(), 8);
+    cpi_seed(1, metadata_program_id(), 32);
+    cpi_seed(2, mint + ACC_KEY, 32);
+    if try_find_program_address(CPI_SEEDS, 3, metadata_program_id(), CPI_ADDRESS, CPI_BUMP) != 0 {
+        return WRONG_ADDRESS;
+    }
+    if !key_eq(CPI_ADDRESS, metadata + ACC_KEY) {
+        return WRONG_ADDRESS;
+    }
+    if create_metadata(data, policy) != 0 {
+        return CALL_FAILED;
+    }
+    // Nothing can ever mint again.
+    authority_seeds(curve);
+    if token_remove_mint_authority(token, mint, authority, 3) != 0 {
+        return CALL_FAILED;
+    }
+
+    let cur = Curve::at(d);
+    copy32(cur.config.as_ptr(), config + ACC_KEY);
+    copy32(cur.creator.as_ptr(), creator + ACC_KEY);
+    copy32(cur.mint.as_ptr(), mint + ACC_KEY);
+    copy32(cur.source_hash.as_ptr(), source_hash());
+    let now = slot();
+    cur.launch_slot = now;
+    cur.vol_slot = now;
+    cur.magic = CURVE_MAGIC;
+    log("launched");
+    0
+}
+
+// --------------------------------------------------------------- trading
+
+fn trade(input: u64, data: u64, data_len: u64, program_id: u64, kind: u64) -> u64 {
+    let count = load_u64(input);
+    if count != 9 && count != 10 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    if data_len != 24 {
+        return BAD_DATA;
+    }
+    let curve = account(input, 0);
+    let config = account(input, 1);
+    let trader = account(input, 2);
+    let trader_quote = account(input, 3);
+    let trader_base = account(input, 4);
+    let base_vault = account(input, 5);
+    let quote_vault = account(input, 6);
+    let authority = account(input, 7);
+    let token = account(input, 8);
+    let mut referrer: u64 = 0;
+    if count == 10 {
+        referrer = account(input, 9);
+    }
+    let e = check_curve_and_config(curve, config, program_id);
+    if e != 0 {
+        return e;
+    }
+    if !signer(trader) {
+        return NOT_SIGNER;
+    }
+    let e = check_curve_accounts(curve, authority, base_vault, quote_vault, token, program_id);
+    if e != 0 {
+        return e;
+    }
+    trade_core(kind, load_u64(data + 8), load_u64(data + 16), curve, config, trader, trader_quote, trader_base, base_vault, quote_vault, authority, token, referrer)
+}
+
+/// A trade of `kind` with the instruction's numbers `a` and `b`, after the
+/// accounts the caller checked (curve, config, vaults, authority, token).
+fn trade_core(
+    kind: u64,
+    a: u64,
+    b: u64,
+    curve: u64,
+    config: u64,
+    trader: u64,
+    trader_quote: u64,
+    trader_base: u64,
+    base_vault: u64,
+    quote_vault: u64,
+    authority: u64,
+    token: u64,
+    referrer: u64,
+) -> u64 {
+    let c = config + ACC_DATA;
+    let d = curve + ACC_DATA;
+    let cfg = Config::at(c);
+    let cur = Curve::at(d);
+    if !writable(trader_quote) || !writable(trader_base) {
+        return NOT_WRITABLE;
+    }
+    let e = token_account_of(trader_quote, cfg.quote_mint.as_ptr(), token_program_id());
+    if e != 0 {
+        return e;
+    }
+    let e = token_account_of(trader_base, cur.mint.as_ptr(), token_program_id());
+    if e != 0 {
+        return e;
+    }
+    if referrer != 0 {
+        if !writable(referrer) {
+            return NOT_WRITABLE;
+        }
+        let e = token_account_of(referrer, cfg.quote_mint.as_ptr(), token_program_id());
+        if e != 0 {
+            return e;
+        }
+    }
+    if cur.state != TRADING {
+        return SOLD_OUT;
+    }
+    let before = surplus(curve, quote_vault);
+    let now = slot();
+    let rate = rate(c, d, now);
+    let sold = cur.sold;
+    let reserve = cur.reserve;
+    let mut new_sold: u64 = 0;
+    let mut tokens: u64 = 0;
+    let mut quote: u64 = 0;
+    if kind == BUY_EXACT_IN {
+        let budget = a as u128 * 10_000 / (10_000 + rate) as u128;
+        let to = reserve as u128 + budget;
+        if to > u64::MAX as u128 {
+            return BAD_PARAMS;
+        }
+        let mut target = to as u64;
+        if target > cfg.threshold {
+            target = cfg.threshold;
+        }
+        new_sold = max_sold(c, target);
+        tokens = new_sold - sold;
+        quote = q(c, new_sold) - reserve;
+    } else if kind == BUY_EXACT_OUT {
+        if a > cfg.sale_amount - sold {
+            return SOLD_OUT;
+        }
+        new_sold = sold + a;
+        tokens = a;
+        quote = q(c, new_sold) - reserve;
+    } else if kind == SELL_EXACT_IN {
+        if a > sold {
+            return BAD_PARAMS;
+        }
+        new_sold = sold - a;
+        tokens = a;
+        quote = reserve - q(c, new_sold);
+    } else {
+        let gross = (a as u128 * 10_000 + (10_000 - rate) as u128 - 1) / (10_000 - rate) as u128;
+        if gross > reserve as u128 {
+            return SLIPPAGE;
+        }
+        new_sold = max_sold(c, reserve - gross as u64);
+        tokens = sold - new_sold;
+        quote = reserve - q(c, new_sold);
+    }
+    let buy = kind == BUY_EXACT_IN || kind == BUY_EXACT_OUT;
+    // A trade must move tokens and quote, except the buy that completes the
+    // sale: the last tokens can cost nothing (the quote rounds up to the
+    // threshold early), and refusing them would stop graduation forever.
+    if tokens == 0 || (quote == 0 && !(buy && new_sold == cfg.sale_amount)) {
+        return ZERO_AMOUNT;
+    }
+    let fee = bps_up(quote, rate);
+    if kind == BUY_EXACT_IN && (quote + fee > a || tokens < b) {
+        return SLIPPAGE;
+    }
+    if kind == BUY_EXACT_OUT && quote + fee > b {
+        return SLIPPAGE;
+    }
+    if kind == SELL_EXACT_IN && quote - fee < b {
+        return SLIPPAGE;
+    }
+    if kind == SELL_EXACT_OUT && (quote - fee < a || tokens > b) {
+        return SLIPPAGE;
+    }
+    let creator_part = bps_down(fee, cfg.creator_share_bps);
+    let mut referral: u64 = 0;
+    if referrer != 0 {
+        referral = bps_down(fee - creator_part, cfg.referral_share_bps);
+    }
+    let platform_part = fee - creator_part - referral;
+    update_vol(c, d, sold, new_sold, now);
+    cur.sold = new_sold;
+    cur.reserve = q(c, new_sold);
+    cur.creator_fees = cur.creator_fees + creator_part;
+    cur.platform_fees = cur.platform_fees + platform_part;
+    if buy {
+        // The trader pays the cost and the fee; the referral share goes
+        // straight to the referrer.
+        if token_transfer(token, trader_quote, quote_vault, trader, quote + fee - referral, 0) != 0 {
+            return CALL_FAILED;
+        }
+        if referral > 0 && token_transfer(token, trader_quote, referrer, trader, referral, 0) != 0 {
+            return CALL_FAILED;
+        }
+        authority_seeds(curve);
+        if token_transfer(token, base_vault, trader_base, authority, tokens, 3) != 0 {
+            return CALL_FAILED;
+        }
+        if new_sold == cfg.sale_amount {
+            cur.state = SOLD;
+            log("sold out");
+        }
+    } else {
+        if token_transfer(token, trader_base, base_vault, trader, tokens, 0) != 0 {
+            return CALL_FAILED;
+        }
+        authority_seeds(curve);
+        if token_transfer(token, quote_vault, trader_quote, authority, quote - fee, 3) != 0 {
+            return CALL_FAILED;
+        }
+        if referral > 0 {
+            authority_seeds(curve);
+            if token_transfer(token, quote_vault, referrer, authority, referral, 3) != 0 {
+                return CALL_FAILED;
+            }
+        }
+    }
+    if surplus(curve, quote_vault) != before {
+        return ACCOUNTING;
+    }
+    if token_amount(base_vault) != cfg.total_supply - cur.sold {
+        return ACCOUNTING;
+    }
+    log_u64(tokens, quote, fee, rate, referral);
+    0
+}
+
+// ---------------------------------------------------------------- claims
+
+fn claim_fees(input: u64, data_len: u64, program_id: u64, creator_side: bool) -> u64 {
+    if load_u64(input) != 7 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    if data_len != 8 {
+        return BAD_DATA;
+    }
+    let curve = account(input, 0);
+    let config = account(input, 1);
+    let claimer = account(input, 2);
+    let claimer_quote = account(input, 3);
+    let quote_vault = account(input, 4);
+    let authority = account(input, 5);
+    let token = account(input, 6);
+    let e = check_curve_and_config(curve, config, program_id);
+    if e != 0 {
+        return e;
+    }
+    let e = check_curve_accounts(curve, authority, 0, quote_vault, token, program_id);
+    if e != 0 {
+        return e;
+    }
+    if !signer(claimer) {
+        return NOT_SIGNER;
+    }
+    let cfg = Config::at(config + ACC_DATA);
+    let cur = Curve::at(curve + ACC_DATA);
+    let owner = if creator_side { cur.creator.as_ptr() } else { cfg.fee_recipient.as_ptr() };
+    if !key_eq(claimer + ACC_KEY, owner) {
+        return WRONG_OWNER;
+    }
+    if !writable(claimer_quote) {
+        return NOT_WRITABLE;
+    }
+    let e = token_account_of(claimer_quote, cfg.quote_mint.as_ptr(), token_program_id());
+    if e != 0 {
+        return e;
+    }
+    let before = surplus(curve, quote_vault);
+    let mut amount = cur.platform_fees;
+    if creator_side {
+        amount = cur.creator_fees;
+    }
+    if amount == 0 {
+        return NOTHING_TO_CLAIM;
+    }
+    if creator_side {
+        cur.creator_fees = 0;
+    } else {
+        cur.platform_fees = 0;
+    }
+    authority_seeds(curve);
+    if token_transfer(token, quote_vault, claimer_quote, authority, amount, 3) != 0 {
+        return CALL_FAILED;
+    }
+    if surplus(curve, quote_vault) != before {
+        return ACCOUNTING;
+    }
+    0
+}
+
+fn claim_vesting(input: u64, data_len: u64, program_id: u64) -> u64 {
+    if load_u64(input) != 7 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    if data_len != 8 {
+        return BAD_DATA;
+    }
+    let curve = account(input, 0);
+    let config = account(input, 1);
+    let creator = account(input, 2);
+    let creator_base = account(input, 3);
+    let base_vault = account(input, 4);
+    let authority = account(input, 5);
+    let token = account(input, 6);
+    let e = check_curve_and_config(curve, config, program_id);
+    if e != 0 {
+        return e;
+    }
+    let e = check_curve_accounts(curve, authority, base_vault, 0, token, program_id);
+    if e != 0 {
+        return e;
+    }
+    let cfg = Config::at(config + ACC_DATA);
+    let cur = Curve::at(curve + ACC_DATA);
+    if !signer(creator) {
+        return NOT_SIGNER;
+    }
+    if !key_eq(creator + ACC_KEY, cur.creator.as_ptr()) {
+        return WRONG_OWNER;
+    }
+    if !writable(creator_base) {
+        return NOT_WRITABLE;
+    }
+    let e = token_account_of(creator_base, cur.mint.as_ptr(), token_program_id());
+    if e != 0 {
+        return e;
+    }
+    if cur.state != GRADUATED {
+        return NOT_GRADUATED;
+    }
+    let e = slot() - cur.graduation_slot;
+    if e < cfg.vest_cliff {
+        return NOTHING_TO_CLAIM;
+    }
+    let mut unlocked = cfg.vest_amount;
+    if cfg.vest_duration > 0 {
+        let mut t = e - cfg.vest_cliff;
+        if t > cfg.vest_duration {
+            t = cfg.vest_duration;
+        }
+        unlocked = (cfg.vest_amount as u128 * t as u128 / cfg.vest_duration as u128) as u64;
+    }
+    let amount = unlocked - cur.vest_claimed;
+    if amount == 0 {
+        return NOTHING_TO_CLAIM;
+    }
+    cur.vest_claimed = unlocked;
+    authority_seeds(curve);
+    if token_transfer(token, base_vault, creator_base, authority, amount, 3) != 0 {
+        return CALL_FAILED;
+    }
+    if token_amount(base_vault) != cfg.vest_amount - cur.vest_claimed {
+        return ACCOUNTING;
+    }
+    0
+}
+
+// ------------------------------------------------------------ graduation
+
+fn graduate(input: u64, data_len: u64, program_id: u64) -> u64 {
+    if load_u64(input) != 18 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    if data_len != 8 {
+        return BAD_DATA;
+    }
+    let curve = account(input, 0);
+    let config = account(input, 1);
+    let payer = account(input, 2);
+    let mint = account(input, 3);
+    let authority = account(input, 4);
+    let base_vault = account(input, 5);
+    let quote_vault = account(input, 6);
+    let quote_mint = account(input, 7);
+    let leftover_account = account(input, 8);
+    let token = account(input, 9);
+    let system = account(input, 10);
+    let pool_program = account(input, 11);
+    let e = check_curve_and_config(curve, config, program_id);
+    if e != 0 {
+        return e;
+    }
+    let e = check_curve_accounts(curve, authority, base_vault, quote_vault, token, program_id);
+    if e != 0 {
+        return e;
+    }
+    let c = config + ACC_DATA;
+    let cfg = Config::at(c);
+    let cur = Curve::at(curve + ACC_DATA);
+    if cur.state == TRADING {
+        return NOT_SOLD_OUT;
+    }
+    if cur.state == GRADUATED {
+        return ALREADY_GRADUATED;
+    }
+    if !signer(payer) {
+        return NOT_SIGNER;
+    }
+    if !key_eq(mint + ACC_KEY, cur.mint.as_ptr()) || !key_eq(quote_mint + ACC_KEY, cfg.quote_mint.as_ptr()) {
+        return WRONG_MINT;
+    }
+    if !key_eq(pool_program + ACC_KEY, pool_program_id()) || !key_eq(system + ACC_KEY, system_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    // The leftover goes to an account of the base mint owned by the
+    // config's leftover receiver.
+    if !writable(leftover_account) {
+        return NOT_WRITABLE;
+    }
+    let e = token_account_of(leftover_account, cur.mint.as_ptr(), token_program_id());
+    if e != 0 {
+        return e;
+    }
+    if !key_eq(leftover_account + ACC_DATA + TA_OWNER, cfg.leftover_receiver.as_ptr()) {
+        return WRONG_OWNER;
+    }
+    let before = surplus(curve, quote_vault);
+    let threshold = cfg.threshold;
+    let migration_fee = bps_down(threshold, cfg.migration_fee_bps);
+    let creator_part = bps_down(migration_fee, cfg.migration_creator_bps);
+    let pool_quote = threshold - migration_fee;
+    let pool_tokens = cfg.pool_tokens;
+    let leftover = cfg.total_supply - cfg.sale_amount - pool_tokens - cfg.vest_amount;
+    cur.creator_fees = cur.creator_fees + creator_part;
+    cur.platform_fees = cur.platform_fees + migration_fee - creator_part;
+    cur.reserve = 0;
+    cur.state = GRADUATED;
+    cur.graduation_slot = slot();
+    copy32(cur.pool.as_ptr(), account(input, 12) + ACC_KEY);
+
+    // Pool.open(pool quote, pool tokens): the pool program creates the pool,
+    // its vaults and the two locked positions, and moves the quote and
+    // tokens from this curve's vaults, with this curve's authority signing.
+    store_u64(CPI_DATA, 0);
+    store_u64(CPI_DATA + 8, pool_quote);
+    store_u64(CPI_DATA + 16, pool_tokens);
+    let pool = account(input, 12);
+    cpi_meta(0, pool + ACC_KEY, true, false);
+    cpi_meta(1, account(input, 13) + ACC_KEY, false, false);
+    cpi_meta(2, account(input, 14) + ACC_KEY, true, false);
+    cpi_meta(3, account(input, 15) + ACC_KEY, true, false);
+    cpi_meta(4, account(input, 16) + ACC_KEY, true, false);
+    cpi_meta(5, account(input, 17) + ACC_KEY, true, false);
+    cpi_meta(6, mint + ACC_KEY, false, false);
+    cpi_meta(7, quote_mint + ACC_KEY, false, false);
+    cpi_meta(8, curve + ACC_KEY, false, false);
+    cpi_meta(9, config + ACC_KEY, false, false);
+    cpi_meta(10, authority + ACC_KEY, false, true);
+    cpi_meta(11, base_vault + ACC_KEY, true, false);
+    cpi_meta(12, quote_vault + ACC_KEY, true, false);
+    cpi_meta(13, payer + ACC_KEY, true, true);
+    cpi_meta(14, system + ACC_KEY, false, false);
+    cpi_meta(15, token + ACC_KEY, false, false);
+    let mut i: u64 = 0;
+    while i < 6 {
+        cpi_info(i, account(input, 12 + i));
+        i += 1;
+    }
+    cpi_info(6, mint);
+    cpi_info(7, quote_mint);
+    cpi_info(8, curve);
+    cpi_info(9, config);
+    cpi_info(10, authority);
+    cpi_info(11, base_vault);
+    cpi_info(12, quote_vault);
+    cpi_info(13, payer);
+    cpi_info(14, system);
+    cpi_info(15, token);
+    cpi_info(16, pool_program);
+    authority_seeds(curve);
+    if cpi_call(pool_program + ACC_KEY, 16, 24, 17, 3) != 0 {
+        return CALL_FAILED;
+    }
+    // The pool took exactly its share.
+    if token_amount(base_vault) != cfg.vest_amount + leftover {
+        return ACCOUNTING;
+    }
+    if surplus(curve, quote_vault) != before {
+        return ACCOUNTING;
+    }
+    if leftover > 0 {
+        authority_seeds(curve);
+        if token_transfer(token, base_vault, leftover_account, authority, leftover, 3) != 0 {
+            return CALL_FAILED;
+        }
+    }
+    log("graduated");
+    0
+}
+
+// ------------------------------------------------------------ entrypoint
+
+#[entrypoint]
+fn entrypoint(input: u64) -> u64 {
+    let n = load_u64(input);
+    if n == 0 || n > 18 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    let e = check_accounts(input, n);
+    if e != 0 {
+        return e;
+    }
+    let len_at = account(input, n);
+    let data_len = load_u64(len_at);
+    if data_len < 8 {
+        return BAD_DATA;
+    }
+    let data = len_at + 8;
+    let program_id = data + data_len;
+    let tag = load_u64(data);
+    if tag == 0 {
+        return create_config(input, data, data_len, program_id);
+    }
+    if tag == 1 {
+        return launch(input, data, data_len, program_id);
+    }
+    if tag >= 2 && tag <= 5 {
+        return trade(input, data, data_len, program_id, tag);
+    }
+    if tag == 6 {
+        return claim_fees(input, data_len, program_id, true);
+    }
+    if tag == 7 {
+        return claim_fees(input, data_len, program_id, false);
+    }
+    if tag == 8 {
+        return graduate(input, data_len, program_id);
+    }
+    if tag == 9 {
+        return claim_vesting(input, data_len, program_id);
+    }
+    UNKNOWN_INSTRUCTION
+}

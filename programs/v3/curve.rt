@@ -1,0 +1,166 @@
+//! The curve's maths (docs/SPEC-v3.md, "The curve" and "Fees"), on a config
+//! whose data is at `c`. Everything that could pass 64 bits is in u128; the
+//! config's bounds keep every product below 2^128.
+
+use sol::*;
+use crate::state::*;
+
+pub const BPS: u64 = 10_000;
+
+/// ⌈amount · bps / 10,000⌉.
+pub fn bps_up(amount: u64, bps: u64) -> u64 {
+    ((amount as u128 * bps as u128 + 9_999) / 10_000) as u64
+}
+
+/// ⌊amount · bps / 10,000⌋.
+pub fn bps_down(amount: u64, bps: u64) -> u64 {
+    (amount as u128 * bps as u128 / 10_000) as u64
+}
+
+/// The address of segment `i`.
+pub fn seg_at(c: u64, i: u64) -> u64 {
+    c + SEGMENTS + i * 32
+}
+
+/// Tokens sold where segment `i` starts.
+pub fn seg_start(c: u64, i: u64) -> u64 {
+    if i == 0 {
+        return 0;
+    }
+    Segment::at(seg_at(c, i - 1)).end
+}
+
+/// ⌈vq · o / (vt − o)⌉: the segment at `g`'s quote with `o` tokens sold into it.
+pub fn seg_q(g: u64, o: u64) -> u128 {
+    let s = Segment::at(g);
+    let den = (s.vt - o) as u128;
+    (s.vq as u128 * o as u128 + den - 1) / den
+}
+
+/// The segment `s` tokens sold is in: the first whose end is at least `s`.
+pub fn segment_of(c: u64, s: u64) -> u64 {
+    let n = Config::at(c).segment_count;
+    let mut i: u64 = 0;
+    while i + 1 < n && s > Segment::at(seg_at(c, i)).end {
+        i += 1;
+    }
+    i
+}
+
+/// Q(s): the curve's quote with `s` tokens sold.
+pub fn q(c: u64, s: u64) -> u64 {
+    let i = segment_of(c, s);
+    let g = seg_at(c, i);
+    Segment::at(g).q0 + seg_q(g, s - seg_start(c, i)) as u64
+}
+
+/// The most tokens sold whose quote is at most `quote`.
+pub fn max_sold(c: u64, quote: u64) -> u64 {
+    let mut i = Config::at(c).segment_count - 1;
+    while Segment::at(seg_at(c, i)).q0 > quote {
+        i -= 1;
+    }
+    let g = Segment::at(seg_at(c, i));
+    let start = seg_start(c, i);
+    let len = g.end - start;
+    let r = (quote - g.q0) as u128;
+    let o = r * g.vt as u128 / (g.vq as u128 + r);
+    if o >= len as u128 {
+        return g.end;
+    }
+    start + o as u64
+}
+
+/// The marginal price at `s`, scaled by 2^16.
+pub fn price(c: u64, s: u64) -> u64 {
+    let i = segment_of(c, s);
+    let g = Segment::at(seg_at(c, i));
+    let left = (g.vt - (s - seg_start(c, i))) as u128;
+    let p = g.vq as u128 * g.vt as u128 * 65_536 / (left * left);
+    if p > u64::MAX as u128 {
+        return u64::MAX;
+    }
+    p as u64
+}
+
+/// The base fee rate `e` slots after launch.
+pub fn base_rate(c: u64, e: u64) -> u64 {
+    let cfg = Config::at(c);
+    let start = cfg.fee_start_bps;
+    let end = cfg.fee_end_bps;
+    let period = cfg.fee_period;
+    if cfg.fee_mode == 1 {
+        if e >= period {
+            return end;
+        }
+        let span = (start - end) as u128;
+        return end + ((span * (period - e) as u128 + period as u128 - 1) / period as u128) as u64;
+    }
+    if cfg.fee_mode == 2 {
+        let mut steps = e / period;
+        if steps > 64 {
+            steps = 64;
+        }
+        let keep = (BPS - cfg.fee_reduction_bps) as u128;
+        let mut rate = start;
+        let mut k: u64 = 0;
+        while k < steps && rate > end {
+            rate = ((rate as u128 * keep + 9_999) / 10_000) as u64;
+            k += 1;
+        }
+        if rate < end {
+            return end;
+        }
+        return rate;
+    }
+    start
+}
+
+/// The volatility at `now`, decayed by its half-life since the last trade.
+pub fn decayed_vol(c: u64, d: u64, now: u64) -> u64 {
+    let cfg = Config::at(c);
+    if cfg.dyn_max_bps == 0 {
+        return 0;
+    }
+    let cur = Curve::at(d);
+    let mut halvings = (now - cur.vol_slot) / cfg.dyn_half_life;
+    if halvings > 63 {
+        halvings = 63;
+    }
+    cur.vol >> halvings
+}
+
+/// The fee rate on a trade at `now`: base plus dynamic.
+pub fn rate(c: u64, d: u64, now: u64) -> u64 {
+    let cfg = Config::at(c);
+    let base = base_rate(c, now - Curve::at(d).launch_slot);
+    let mut dynamic = decayed_vol(c, d, now) as u128 * cfg.dyn_factor as u128 / 10_000;
+    if dynamic > cfg.dyn_max_bps as u128 {
+        dynamic = cfg.dyn_max_bps as u128;
+    }
+    base + dynamic as u64
+}
+
+/// Records the price move of a trade from `from` to `to` tokens sold.
+pub fn update_vol(c: u64, d: u64, from: u64, to: u64, now: u64) {
+    if Config::at(c).dyn_max_bps == 0 {
+        return;
+    }
+    let before = price(c, from) as u128;
+    let after = price(c, to) as u128;
+    let mut moved: u128 = 0;
+    if before > 0 {
+        let diff = if after > before { after - before } else { before - after };
+        moved = diff * 10_000 / before;
+        if moved > 1_000_000 {
+            moved = 1_000_000;
+        }
+    }
+    let mut vol = decayed_vol(c, d, now) + moved as u64;
+    if vol > 1_000_000 {
+        vol = 1_000_000;
+    }
+    let cur = Curve::at(d);
+    cur.vol = vol;
+    cur.vol_slot = now;
+}
