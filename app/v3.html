@@ -22,7 +22,12 @@
     <button class="nav-tab" data-view="dashboard">Dashboard</button>
     <button class="nav-tab" data-view="platform">Platform</button>
   </nav>
-  <div><a href="index.html" class="btn ghost">v2</a> <button id="connect" class="btn">Connect wallet</button></div>
+  <div class="bar-end">
+    <label class="prio" title="A priority fee helps a transaction land when blocks are busy. Normal pays the median fee recently paid to write the same accounts, Fast the 75th percentile; never more than 0.001 SOL a transaction. Each transaction's compute limit is set from a simulation of it.">Priority
+      <select id="priority"><option value="off">Off</option><option value="normal" selected>Normal</option><option value="fast">Fast</option></select>
+    </label>
+    <a href="index.html" class="btn ghost">v2</a> <button id="connect" class="btn">Connect wallet</button>
+  </div>
 </header>
 
 <main>

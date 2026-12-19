@@ -168,3 +168,6 @@ dialog { width: min(760px, 96vw); max-height: 94vh; }
 .pool-box .muted, .pool-box .position { overflow-wrap: anywhere; min-width: 0; }
 .stake-box .estimate { font-size: 13px; color: var(--muted); border-left: 2px solid var(--line); padding-left: 10px; }
 @media (max-width: 480px) { .pool-box .stats.three { grid-template-columns: 1fr; } }
+.bar-end { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.prio { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 13px; font-weight: 600; margin: 0; }
+.prio select { width: auto; margin: 0; padding: 5px 8px; font-size: 13px; }

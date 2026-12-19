@@ -31,3 +31,6 @@ jobs:
           node-version: 22
       - working-directory: app
         run: npm ci && node -e 'import("./launchpad.js").then(m => console.log("ok", Object.keys(m).length, "exports"))'
+      - name: Compute limits and priority fees (offline)
+        working-directory: app
+        run: node test/priority_v3.mjs

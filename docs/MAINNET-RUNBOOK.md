@@ -51,9 +51,18 @@ These aren't done, and each one blocks a mainnet deploy:
    active (no new deploys of sBPF v0 to v2; mainnet since epoch 1111, read
    on 2026-12-19), so v3 is what they deploy; devnet runs these programs.
    The tool has not been run against devnet or mainnet.
-4. **Priority fees in the app.** The page doesn't set a compute-unit price
-   yet. On mainnet a transaction without one can wait or drop when blocks
-   are busy.
+4. *Done:* **compute limits and priority fees in the page.** Before a
+   wallet signs, each transaction is simulated for the compute it uses
+   (the limit is that plus 15% and 10,000, at most 1,400,000; a failed
+   simulation keeps the limit the transaction had), and priced from
+   `getRecentPrioritizationFees` for the accounts it writes. The header's
+   Priority control picks Off, Normal (the median recent non-zero fee) or
+   Fast (the 75th percentile), and the page remembers it. The fee is
+   capped at 0.001 SOL a transaction, and the confirmation shows what it
+   cost. [`app/test/priority_v3.mjs`](../app/test/priority_v3.mjs) tests
+   the rules offline (in CI) and, given a local validator, a real
+   simulation and fee query. Before mainnet, decide whether the cap and
+   the levels suit the RPC provider's own fee estimates.
 5. **The platform's own keys** (see 3 below): created, held as described,
    and tried on devnet.
 

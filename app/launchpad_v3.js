@@ -975,3 +975,88 @@ export async function fetchTrades(conn, curve, limit = 50, cache = new Map()) {
   }
   return out.sort((a, b) => a.time - b.time);
 }
+
+// ------------------------------------------------- priority fees and limits
+
+/** The most priority fee the page adds to one transaction: 0.001 SOL. */
+export const PRIORITY_CAP_LAMPORTS = 1_000_000n;
+/** The most compute a transaction may ask for. */
+export const MAX_COMPUTE_UNITS = 1_400_000;
+
+/**
+ * The compute-unit price (micro-lamports) for a priority `level` from
+ * recent fees (getRecentPrioritizationFees' `prioritizationFee`s): "off"
+ * pays none; "normal" the median of the recent non-zero fees; "fast" their
+ * 75th percentile. No recent non-zero fee: none.
+ */
+export function priorityPrice(samples, level) {
+  if (level === "off") return 0n;
+  const fees = samples.map((s) => BigInt(s.prioritizationFee)).filter((f) => f > 0n).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  if (!fees.length) return 0n;
+  const at = level === "fast" ? Math.ceil(fees.length * 0.75) - 1 : Math.ceil(fees.length * 0.5) - 1;
+  return fees[Math.max(0, at)];
+}
+
+/** The compute-unit limit for `used` units (simulated): a 15% margin and 10,000 more, at most MAX_COMPUTE_UNITS. */
+export const unitsFor = (used) => Math.min(MAX_COMPUTE_UNITS, Math.ceil(Number(used) * 1.15) + 10_000);
+
+/**
+ * The price, lowered so `units` at that price cost at most `cap` lamports,
+ * and what it costs: { microLamports, lamports } (lamports rounded up, as
+ * the runtime charges them).
+ */
+export function cappedPrice(units, microLamports, cap = PRIORITY_CAP_LAMPORTS) {
+  const u = BigInt(units);
+  let p = BigInt(microLamports);
+  const cost = (p) => (u * p + 999_999n) / 1_000_000n;
+  if (u > 0n && cost(p) > cap) p = (cap * 1_000_000n) / u;
+  return { microLamports: p, lamports: cost(p) };
+}
+
+const isComputeBudget = (i) => i.programId.equals(ComputeBudgetProgram.programId);
+
+/**
+ * `tx`'s instructions with its compute-budget instructions replaced by a
+ * unit limit and, if the price isn't 0, a unit price, first.
+ */
+export function withComputeBudget(tx, units, microLamports) {
+  const rest = tx.instructions.filter((i) => !isComputeBudget(i));
+  const budget = [ComputeBudgetProgram.setComputeUnitLimit({ units })];
+  if (microLamports > 0n) budget.push(ComputeBudgetProgram.setComputeUnitPrice({ microLamports }));
+  tx.instructions = [...budget, ...rest];
+  return tx;
+}
+
+/**
+ * Sets `tx`'s compute limit and priority fee before it's signed (its fee
+ * payer and blockhash set): simulates it for the units it uses (keeping a
+ * limit it already has if the simulation fails), prices them from the
+ * recent fees paid to write the accounts it writes, and caps the fee.
+ * Returns { units, microLamports, lamports, simulated }.
+ */
+export async function setPriority(conn, tx, level, cap = PRIORITY_CAP_LAMPORTS) {
+  const given = tx.instructions.find((i) => isComputeBudget(i) && i.data[0] === 2);
+  let units = given ? given.data.readUInt32LE(1) : 200_000 * tx.instructions.filter((i) => !isComputeBudget(i)).length;
+  let simulated = false;
+  try {
+    withComputeBudget(tx, MAX_COMPUTE_UNITS, 0n);
+    const { VersionedTransaction } = await import("@solana/web3.js");
+    const sim = await conn.simulateTransaction(new VersionedTransaction(tx.compileMessage()), { sigVerify: false, replaceRecentBlockhash: true });
+    if (!sim.value.err && sim.value.unitsConsumed) {
+      units = unitsFor(sim.value.unitsConsumed);
+      simulated = true;
+    }
+  } catch {
+    // keep the limit it had
+  }
+  units = Math.min(units, MAX_COMPUTE_UNITS);
+  let price = 0n;
+  if (level !== "off") {
+    const writable = [...new Set(tx.instructions.flatMap((i) => i.keys.filter((k) => k.isWritable).map((k) => k.pubkey.toBase58())))].slice(0, 128);
+    const samples = await conn.getRecentPrioritizationFees({ lockedWritableAccounts: writable.map((k) => new PublicKey(k)) });
+    price = priorityPrice(samples, level);
+  }
+  const { microLamports, lamports } = cappedPrice(units, price, cap);
+  withComputeBudget(tx, units, microLamports);
+  return { units, microLamports, lamports, simulated };
+}

@@ -162,6 +162,9 @@ async function send(tx, what, signers = []) {
     const { blockhash, lastValidBlockHeight } = await patient(() => conn.getLatestBlockhash());
     tx.feePayer = wallet.publicKey;
     tx.recentBlockhash = blockhash;
+    // The compute limit from a simulation, and the priority fee chosen in the
+    // header (capped at v3.PRIORITY_CAP_LAMPORTS), before anything signs.
+    const fee = await patient(() => v3.setPriority(conn, tx, $("priority").value));
     if (signers.length) tx.partialSign(...signers);
     const signed = await wallet.signTransaction(tx);
     sig = await patient(() => conn.sendRawTransaction(signed.serialize()));
@@ -170,7 +173,8 @@ async function send(tx, what, signers = []) {
     const status = await patient(() => conn.getSignatureStatus(sig));
     if (status.value?.err) throw new Error(JSON.stringify(status.value.err));
     if (status.value?.slot) landed = Math.max(landed, status.value.slot);
-    toast(`${what}: done.${kept ? " Your wrapped-SOL account was already open, so it stays open (unwrap it in your wallet when you like)." : ""}`, explorer("tx", sig));
+    const feeNote = fee.lamports > 0n ? ` Priority fee ${(Number(fee.lamports) / 1e9).toFixed(6)} SOL.` : "";
+    toast(`${what}: done.${feeNote}${kept ? " Your wrapped-SOL account was already open, so it stays open (unwrap it in your wallet when you like)." : ""}`, explorer("tx", sig));
     // The transaction landed: a refresh the RPC refuses (a rate limit) mustn't report it as failed.
     await showBalance().catch(() => {});
     return sig;
@@ -828,6 +832,15 @@ $("detail").addEventListener("close", () => {
   if (!$("view-dashboard").hidden) loadDashboard();
   history.replaceState(null, "", location.pathname + (REF || params.get("rpc") ? `?${[REF ? `ref=${REF.toBase58()}` : "", params.get("rpc") ? `rpc=${encodeURIComponent(RPC)}` : ""].filter(Boolean).join("&")}` : ""));
 });
+
+// The priority level, remembered between visits.
+try {
+  const saved = localStorage.getItem("priority");
+  if (["off", "normal", "fast"].includes(saved)) $("priority").value = saved;
+} catch {}
+$("priority").onchange = () => {
+  try { localStorage.setItem("priority", $("priority").value); } catch {}
+};
 
 $("verify").onclick = async () => {
   const commit = v3.sourceCommit(open.curve);
