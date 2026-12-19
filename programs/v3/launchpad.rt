@@ -429,10 +429,18 @@ fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     }
     let c = config + ACC_DATA;
     let cfg = Config::at(c);
-    let policy = cfg.metadata_policy;
+    let mut policy = cfg.metadata_policy;
     let mut expected: u64 = 12;
     if policy == 2 {
-        expected += 1;
+        if key_eq(creator + ACC_KEY, cfg.partner.as_ptr()) {
+            // The partner launching on its own config: "the partner may
+            // update" is "the creator may update", and the partner is
+            // already here as the creator (a transaction can't name an
+            // account twice without it reading as a duplicate).
+            policy = 1;
+        } else {
+            expected += 1;
+        }
     }
     if count != expected {
         return WRONG_ACCOUNT_COUNT;

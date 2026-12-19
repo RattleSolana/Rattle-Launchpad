@@ -26,6 +26,7 @@ const CURVE_SIZE: usize = 384;
 const SOURCE_HASH: [u8; 32] = *b"0123456789abcdef0123456789abcdef";
 
 // Error codes (programs/v3/cpi.rt).
+const WRONG_ACCOUNT_COUNT: u32 = 2;
 const NOT_OWNED: u32 = 4;
 const NOT_SIGNER: u32 = 5;
 const ALREADY_INITIALIZED: u32 = 8;
@@ -1304,6 +1305,27 @@ fn base_tokens_donated_to_the_curve_do_not_block_graduation_or_vesting() {
     let c = Config::new(simple_params()).unwrap();
     assert_eq!(env.amount(&cb), c.p.vest_amount);
     assert_eq!(env.amount(&l.base_vault), 10, "only the donations are left");
+}
+
+/// Metadata policy 2 (the partner may update): a partner can launch on its
+/// own config, and then holds the update authority as the creator.
+/// (Second review, F4: it had to name itself twice and was refused as a
+/// duplicate account.)
+#[test]
+fn a_partner_can_launch_on_its_own_policy_2_config() {
+    let mut env = Env::new();
+    let mut p = simple_params();
+    p.metadata_policy = 2;
+    let config = env.config(&p);
+    let partner = env.partner.insecure_clone();
+    let (l, r) = env.try_launch(&config, &partner, 0);
+    r.unwrap();
+    let meta = env.data(&metadata_address(&l.mint));
+    assert_eq!(&meta[1..33], partner.pubkey().as_ref(), "the partner is the update authority");
+    // Someone else still has to name the partner.
+    let creator = env.user();
+    let (_, r) = env.try_launch(&config, &creator, 0);
+    expect_code(r, WRONG_ACCOUNT_COUNT, "policy 2 without the partner");
 }
 
 /// Wrapped SOL: SOL sent to the pool's quote-vault address before

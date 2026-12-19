@@ -390,7 +390,8 @@ export async function launchTx(conn, creator, config, meta, firstBuy) {
     ws(curve.publicKey), r(config.address), ws(creator), w(k.mint), r(k.authority), w(k.baseVault), w(k.quoteVault),
     r(config.quoteMint), w(k.metadata), r(SystemProgram.programId), r(TOKEN_PROGRAM_ID), r(METADATA_PROGRAM_ID),
   ];
-  if (config.metadataPolicy === 2n) keys.push(r(config.partner));
+  // Policy 2 names the partner, unless the partner is the creator (already listed).
+  if (config.metadataPolicy === 2n && !config.partner.equals(creator)) keys.push(r(config.partner));
   tx.add(ix(PROGRAM_ID, keys, bytes(1, len(meta.name), len(meta.symbol), len(meta.uri),
     field(meta.name, 32), field(meta.symbol, 16), field(meta.uri, 200))));
   if (firstBuy && firstBuy.maxIn > 0n) {
