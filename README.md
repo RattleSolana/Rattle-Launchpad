@@ -344,7 +344,13 @@ cd app && python3 -m http.server 8080   # the page, with a wallet on devnet
 
 ## Status
 
-In development, on devnet only; never deployed to mainnet. Not audited:
+In development, on devnet only; never deployed to mainnet. `main` (v3
+built with rattlec v0.4.0, with Raydium CPMM graduation) is the candidate
+to freeze for a first mainnet version, pending an independent review of
+the compiler move; Token-2022 launch tokens are on the `token-2022`
+branch, outside that scope. Devnet still runs the programs at `76564a4`
+(built with rattle-svm `3805811`), without CPMM graduation, until they are
+upgraded. Not audited:
 [`docs/AUDIT.md`](docs/AUDIT.md) is a map for reviewers, not an audit. The
 contracts in the source have not yet been checked by Rattle's prover. Both
 programs' upgrade authority is a single devnet key; it must become a

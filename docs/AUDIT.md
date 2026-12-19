@@ -409,6 +409,33 @@ the fallback gives locked (not burned) liquidity and no CPMM creator
 fee: the platform or creator is the expected payer, and the page says
 so; vesting starts at the actual graduation slot.
 
+## Changes since the CPMM re-check (for review)
+
+* **rattlec v0.4.0** (`eb8d89f`): v3 is built with rattlec v0.4.0
+  (`f8f0eee`) instead of rattle-svm `3805811`, with no change to the
+  sources: they use no `__` names (now the compiler's own), no adjacent
+  variable-length seeds (now refused), and the scratch memory (heap
+  offsets below 4 KiB) stays out of the generated code's last 4 KiB
+  (`0x3_0000_7000`), where v0.4.0 warns of constant stores. The build
+  fails on any warning; there are none. Sizes: launchpad 184,784 to
+  182,824 bytes, pool 110,128 to 108,840; every compute path that doesn't
+  depend on a random address's bump search is slightly cheaper. The full
+  suite, the model at 100,000 cases and the VM's random launches at 400
+  pass. "Verify this program" now compiles a launch's commit with the
+  compiler that commit pins (`tests/Cargo.toml`), so launches recorded
+  before the move still verify (checked against devnet at `76564a4`);
+  the vendored v0.4.0 WebAssembly build is the tag's, rebuilt byte for
+  byte, and gives the Rust build's bytes. Under independent review.
+* **Test harness** (`24a5dfc`, test-only): the VM's random launches
+  expected a pool add the model accepted to succeed even when the
+  provider couldn't pay for it (its base drained); the program rightly
+  refused it. Such adds are now expected to fail; the seed that showed it
+  runs as a regression test.
+* **Token-2022 launch tokens** (`token-2022` branch, not on `main`):
+  SPEC-v3, Token-2022 launch tokens; under independent review.
+
+Devnet is unchanged: both programs at `76564a4`.
+
 ## Trust model and known limitations
 
 * **The upgrade authority can change everything.** Both v3 programs are
