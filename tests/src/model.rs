@@ -1,0 +1,601 @@
+//! The reference model of launchpad v3 and its pool (docs/SPEC-v3.md): the
+//! maths and the state machine, in plain Rust with u128, written from the
+//! specification and independently of the Rattle programs. The VM tests
+//! check the programs against it, step by step.
+
+pub const BPS: u64 = 10_000;
+pub const MAX_SEGMENTS: usize = 16;
+
+/// Errors the programs return, by code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    BadParams = 18,
+    ZeroAmount = 12,
+    Slippage = 13,
+    SoldOut = 14,
+    NotSoldOut = 24,
+    AlreadyGraduated = 25,
+    NotGraduated = 27,
+    NothingToClaim = 28,
+    Locked = 29,
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+fn ceil_div(a: u128, b: u128) -> u128 {
+    a.div_ceil(b)
+}
+
+fn bps_up(amount: u64, bps: u64) -> u64 {
+    ceil_div(amount as u128 * bps as u128, BPS as u128) as u64
+}
+
+fn bps_down(amount: u64, bps: u64) -> u64 {
+    (amount as u128 * bps as u128 / BPS as u128) as u64
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Segment {
+    /// Cumulative tokens sold at the segment's end.
+    pub end: u64,
+    pub vq: u64,
+    pub vt: u64,
+    /// The curve's quote at the segment's start (computed).
+    pub q0: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeeMode {
+    Fixed = 0,
+    Linear = 1,
+    Exponential = 2,
+}
+
+/// What a platform chooses when it creates a config.
+#[derive(Clone, Debug)]
+pub struct ConfigParams {
+    pub token_decimals: u64,
+    pub total_supply: u64,
+    pub vest_amount: u64,
+    pub vest_cliff: u64,
+    pub vest_duration: u64,
+    pub migration_fee_bps: u64,
+    pub migration_creator_bps: u64,
+    pub lp_creator_bps: u64,
+    pub pool_fee_bps: u64,
+    pub metadata_policy: u64,
+    pub fee_mode: FeeMode,
+    pub fee_start_bps: u64,
+    pub fee_end_bps: u64,
+    pub fee_period: u64,
+    pub fee_reduction_bps: u64,
+    pub dyn_max_bps: u64,
+    pub dyn_factor: u64,
+    pub dyn_half_life: u64,
+    pub creator_share_bps: u64,
+    pub referral_share_bps: u64,
+    /// `(end, vq, vt)` for each segment.
+    pub segments: Vec<(u64, u64, u64)>,
+}
+
+impl ConfigParams {
+    /// The 20 numbers of create_config, in order, before the segments.
+    pub fn numbers(&self) -> [u64; 20] {
+        [
+            self.token_decimals,
+            self.total_supply,
+            self.vest_amount,
+            self.vest_cliff,
+            self.vest_duration,
+            self.migration_fee_bps,
+            self.migration_creator_bps,
+            self.lp_creator_bps,
+            self.pool_fee_bps,
+            self.metadata_policy,
+            self.fee_mode as u64,
+            self.fee_start_bps,
+            self.fee_end_bps,
+            self.fee_period,
+            self.fee_reduction_bps,
+            self.dyn_max_bps,
+            self.dyn_factor,
+            self.dyn_half_life,
+            self.creator_share_bps,
+            self.referral_share_bps,
+        ]
+    }
+}
+
+/// A validated config with its computed fields.
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub p: ConfigParams,
+    pub seg: Vec<Segment>,
+    pub sale_amount: u64,
+    pub threshold: u64,
+    pub pool_tokens: u64,
+}
+
+/// `⌈vq · o / (vt − o)⌉`: a segment's quote at `o` tokens sold into it,
+/// in u128 (it is only below 2^63 once the config has checked it).
+fn seg_q(s: &Segment, o: u64) -> u128 {
+    ceil_div(s.vq as u128 * o as u128, (s.vt - o) as u128)
+}
+
+impl Config {
+    pub fn new(p: ConfigParams) -> Result<Config> {
+        use Error::BadParams as B;
+        let n = p.segments.len();
+        if n == 0 || n > MAX_SEGMENTS {
+            return Err(B);
+        }
+        if !(6..=9).contains(&p.token_decimals) || p.total_supply >= 1 << 63 {
+            return Err(B);
+        }
+        if p.migration_fee_bps > 1_000 || p.migration_creator_bps > BPS || p.lp_creator_bps > BPS {
+            return Err(B);
+        }
+        if p.pool_fee_bps == 0 || p.pool_fee_bps > 1_000 || p.metadata_policy > 2 {
+            return Err(B);
+        }
+        if p.fee_start_bps > 5_000 || p.fee_end_bps > p.fee_start_bps {
+            return Err(B);
+        }
+        match p.fee_mode {
+            FeeMode::Fixed => {
+                if p.fee_end_bps != p.fee_start_bps {
+                    return Err(B);
+                }
+            }
+            FeeMode::Linear => {
+                if p.fee_period == 0 {
+                    return Err(B);
+                }
+            }
+            FeeMode::Exponential => {
+                if p.fee_period == 0 || p.fee_reduction_bps == 0 || p.fee_reduction_bps >= BPS {
+                    return Err(B);
+                }
+            }
+        }
+        if p.dyn_max_bps > 2_000 || p.dyn_factor > 100_000 || (p.dyn_max_bps > 0 && p.dyn_half_life == 0) {
+            return Err(B);
+        }
+        if p.creator_share_bps > BPS || p.referral_share_bps > 5_000 {
+            return Err(B);
+        }
+        if p.vest_amount == 0 && (p.vest_cliff != 0 || p.vest_duration != 0) {
+            return Err(B);
+        }
+        let mut seg = Vec::with_capacity(n);
+        let mut prev_end = 0u64;
+        let mut q0 = 0u64;
+        for &(end, vq, vt) in &p.segments {
+            if end <= prev_end {
+                return Err(B);
+            }
+            let len = end - prev_end;
+            if vq == 0 || vq > 1 << 48 || vt > 1 << 60 || vt <= len {
+                return Err(B);
+            }
+            let s = Segment { end, vq, vt, q0 };
+            let next = q0 as u128 + seg_q(&s, len);
+            if next >= 1 << 63 {
+                return Err(B);
+            }
+            seg.push(s);
+            q0 = next as u64;
+            prev_end = end;
+        }
+        let sale_amount = prev_end;
+        let threshold = q0;
+        let last = seg[n - 1];
+        let len = last.end - if n > 1 { seg[n - 2].end } else { 0 };
+        let migration_fee = bps_down(threshold, p.migration_fee_bps);
+        let pool_quote = (threshold - migration_fee) as u128;
+        let rest = (last.vt - len) as u128;
+        let a = pool_quote * rest / last.vt as u128;
+        let pool_tokens = a * rest / last.vq as u128;
+        // Both roundings stay below one part in 2^20, so the pool opens
+        // within about 2e-6 of the curve's closing price.
+        if a < 1 << 20 || pool_tokens < 1 << 20 || pool_tokens >= 1 << 63 {
+            return Err(B);
+        }
+        let pool_tokens = pool_tokens as u64;
+        let needed = sale_amount as u128 + pool_tokens as u128 + p.vest_amount as u128;
+        if needed > p.total_supply as u128 {
+            return Err(B);
+        }
+        Ok(Config { p, seg, sale_amount, threshold, pool_tokens })
+    }
+
+    fn seg_start(&self, i: usize) -> u64 {
+        if i == 0 { 0 } else { self.seg[i - 1].end }
+    }
+
+    /// The segment that `s` tokens sold is in: the first with `s ≤ end`.
+    fn segment_of(&self, s: u64) -> usize {
+        self.seg.iter().position(|g| s <= g.end).unwrap_or(self.seg.len() - 1)
+    }
+
+    /// `Q(s)`: the curve's quote with `s` tokens sold.
+    pub fn q(&self, s: u64) -> u64 {
+        assert!(s <= self.sale_amount);
+        let i = self.segment_of(s);
+        let g = &self.seg[i];
+        g.q0 + seg_q(g, s - self.seg_start(i)) as u64
+    }
+
+    /// The most tokens sold whose quote is at most `q`.
+    pub fn max_sold(&self, q: u64) -> u64 {
+        let i = self.seg.iter().rposition(|g| g.q0 <= q).unwrap();
+        let g = &self.seg[i];
+        let len = g.end - self.seg_start(i);
+        let r = (q - g.q0) as u128;
+        let o = (r * g.vt as u128 / (g.vq as u128 + r)).min(len as u128) as u64;
+        self.seg_start(i) + o
+    }
+
+    /// The marginal price at `s`, scaled by 2^16.
+    pub fn price(&self, s: u64) -> u64 {
+        let i = self.segment_of(s);
+        let g = &self.seg[i];
+        let left = (g.vt - (s - self.seg_start(i))) as u128;
+        (g.vq as u128 * g.vt as u128 * 65_536 / (left * left)).min(u64::MAX as u128) as u64
+    }
+
+    /// The base fee rate `e` slots after launch.
+    pub fn base_rate(&self, e: u64) -> u64 {
+        let p = &self.p;
+        match p.fee_mode {
+            FeeMode::Fixed => p.fee_start_bps,
+            FeeMode::Linear => {
+                if e >= p.fee_period {
+                    p.fee_end_bps
+                } else {
+                    let span = (p.fee_start_bps - p.fee_end_bps) as u128;
+                    p.fee_end_bps + ceil_div(span * (p.fee_period - e) as u128, p.fee_period as u128) as u64
+                }
+            }
+            FeeMode::Exponential => {
+                let steps = (e / p.fee_period).min(64);
+                let mut rate = p.fee_start_bps;
+                let mut k = 0;
+                while k < steps && rate > p.fee_end_bps {
+                    rate = ceil_div(rate as u128 * (BPS - p.fee_reduction_bps) as u128, BPS as u128) as u64;
+                    k += 1;
+                }
+                rate.max(p.fee_end_bps)
+            }
+        }
+    }
+}
+
+/// A launch's state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Curve {
+    pub sold: u64,
+    pub reserve: u64,
+    pub creator_fees: u64,
+    pub platform_fees: u64,
+    pub state: u64,
+    pub launch_slot: u64,
+    pub vol: u64,
+    pub vol_slot: u64,
+    pub graduation_slot: u64,
+    pub vest_claimed: u64,
+}
+
+/// What a trade did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Trade {
+    pub tokens: u64,
+    /// Quote the curve took in (a buy, before the fee) or gave out (a sell, before the fee).
+    pub quote: u64,
+    pub fee: u64,
+    pub creator: u64,
+    pub referral: u64,
+    pub platform: u64,
+    pub rate: u64,
+}
+
+impl Trade {
+    /// What the trader paid (a buy) or received (a sell).
+    pub fn trader_buy_pays(&self) -> u64 {
+        self.quote + self.fee
+    }
+    pub fn trader_sell_gets(&self) -> u64 {
+        self.quote - self.fee
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    BuyExactIn,
+    BuyExactOut,
+    SellExactIn,
+    SellExactOut,
+}
+
+impl Curve {
+    pub fn launch(slot: u64) -> Curve {
+        Curve { launch_slot: slot, vol_slot: slot, ..Curve::default() }
+    }
+
+    fn decayed_vol(&self, c: &Config, now: u64) -> u64 {
+        if c.p.dyn_max_bps == 0 {
+            return 0;
+        }
+        let halvings = ((now - self.vol_slot) / c.p.dyn_half_life).min(63);
+        self.vol >> halvings
+    }
+
+    /// The fee rate on a trade at `now`.
+    pub fn rate(&self, c: &Config, now: u64) -> u64 {
+        let base = c.base_rate(now - self.launch_slot);
+        let dynamic = (self.decayed_vol(c, now) as u128 * c.p.dyn_factor as u128 / BPS as u128).min(c.p.dyn_max_bps as u128) as u64;
+        base + dynamic
+    }
+
+    /// Applies a trade of `kind` with numbers `(a, b)` as the instruction
+    /// takes them, at `now`, with or without a referrer.
+    pub fn trade(&mut self, c: &Config, kind: Kind, a: u64, b: u64, now: u64, referral: bool) -> Result<Trade> {
+        if self.state != 0 {
+            return Err(Error::SoldOut);
+        }
+        let rate = self.rate(c, now);
+        let (new_sold, tokens, quote) = match kind {
+            Kind::BuyExactIn => {
+                let budget = (a as u128 * BPS as u128 / (BPS + rate) as u128) as u64;
+                let to = self.reserve.checked_add(budget).ok_or(Error::BadParams)?;
+                let s2 = c.max_sold(to.min(c.threshold));
+                (s2, s2.saturating_sub(self.sold), c.q(s2).saturating_sub(self.reserve))
+            }
+            Kind::BuyExactOut => {
+                let s2 = self.sold.checked_add(a).filter(|&s| s <= c.sale_amount).ok_or(Error::SoldOut)?;
+                (s2, a, c.q(s2) - self.reserve)
+            }
+            Kind::SellExactIn => {
+                let s2 = self.sold.checked_sub(a).ok_or(Error::BadParams)?;
+                (s2, a, self.reserve - c.q(s2))
+            }
+            Kind::SellExactOut => {
+                let gross = ceil_div(a as u128 * BPS as u128, (BPS - rate) as u128);
+                if gross > self.reserve as u128 {
+                    return Err(Error::Slippage);
+                }
+                let s2 = c.max_sold(self.reserve - gross as u64);
+                (s2, self.sold - s2, self.reserve - c.q(s2))
+            }
+        };
+        if tokens == 0 || quote == 0 {
+            return Err(Error::ZeroAmount);
+        }
+        let fee = bps_up(quote, rate);
+        let buy = matches!(kind, Kind::BuyExactIn | Kind::BuyExactOut);
+        match kind {
+            Kind::BuyExactIn if quote + fee > a || tokens < b => return Err(Error::Slippage),
+            Kind::BuyExactOut if quote + fee > b => return Err(Error::Slippage),
+            Kind::SellExactIn if quote - fee < b => return Err(Error::Slippage),
+            Kind::SellExactOut if quote - fee < a || tokens > b => return Err(Error::Slippage),
+            _ => {}
+        }
+        let creator = bps_down(fee, c.p.creator_share_bps);
+        let referral = if referral { bps_down(fee - creator, c.p.referral_share_bps) } else { 0 };
+        let platform = fee - creator - referral;
+        // Volatility.
+        if c.p.dyn_max_bps > 0 {
+            let before = c.price(self.sold) as u128;
+            let after = c.price(new_sold) as u128;
+            let moved = if before == 0 { 0 } else { (before.abs_diff(after) * BPS as u128 / before).min(1_000_000) as u64 };
+            self.vol = (self.decayed_vol(c, now) + moved).min(1_000_000);
+            self.vol_slot = now;
+        }
+        self.sold = new_sold;
+        self.reserve = c.q(new_sold);
+        self.creator_fees += creator;
+        self.platform_fees += platform;
+        if buy && self.sold == c.sale_amount {
+            self.state = 1;
+        }
+        Ok(Trade { tokens, quote, fee, creator, referral, platform, rate })
+    }
+
+    /// The amounts graduation moves.
+    pub fn graduate(&mut self, c: &Config, now: u64) -> Result<Graduation> {
+        match self.state {
+            0 => return Err(Error::NotSoldOut),
+            2 => return Err(Error::AlreadyGraduated),
+            _ => {}
+        }
+        let migration_fee = bps_down(c.threshold, c.p.migration_fee_bps);
+        let creator_part = bps_down(migration_fee, c.p.migration_creator_bps);
+        self.creator_fees += creator_part;
+        self.platform_fees += migration_fee - creator_part;
+        let pool_quote = c.threshold - migration_fee;
+        let leftover = c.p.total_supply - c.sale_amount - c.pool_tokens - c.p.vest_amount;
+        self.state = 2;
+        self.graduation_slot = now;
+        self.reserve = 0;
+        Ok(Graduation { pool_quote, pool_tokens: c.pool_tokens, leftover, migration_fee })
+    }
+
+    /// What the creator may claim from vesting at `now`.
+    pub fn vested(&self, c: &Config, now: u64) -> u64 {
+        if self.state != 2 {
+            return 0;
+        }
+        let e = now - self.graduation_slot;
+        if e < c.p.vest_cliff {
+            return 0;
+        }
+        let unlocked = if c.p.vest_duration == 0 {
+            c.p.vest_amount
+        } else {
+            (c.p.vest_amount as u128 * (e - c.p.vest_cliff).min(c.p.vest_duration) as u128 / c.p.vest_duration as u128) as u64
+        };
+        unlocked - self.vest_claimed
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Graduation {
+    pub pool_quote: u64,
+    pub pool_tokens: u64,
+    pub leftover: u64,
+    pub migration_fee: u64,
+}
+
+// ------------------------------------------------------------------ pool
+
+/// The integer square root, rounded down.
+pub fn isqrt(n: u128) -> u128 {
+    if n == 0 {
+        return 0;
+    }
+    let mut x = 1u128 << (n.ilog2() / 2 + 1);
+    loop {
+        let y = (x + n / x) / 2;
+        if y >= x {
+            return x;
+        }
+        x = y;
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Position {
+    pub shares: u64,
+    pub snapshot: u128,
+    pub pending: u64,
+    pub locked: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pool {
+    pub quote: u64,
+    pub base: u64,
+    pub shares: u64,
+    pub fee_bps: u64,
+    pub acc: u128,
+    pub fees_owed: u64,
+}
+
+/// `(delta · shares) >> 64`, with `delta` up to 2^128: as the program does it.
+pub fn share_of(delta: u128, shares: u64) -> u64 {
+    let hi = delta >> 64;
+    let lo = delta & (u64::MAX as u128);
+    (hi * shares as u128 + ((lo * shares as u128) >> 64)) as u64
+}
+
+impl Pool {
+    /// Opens a pool; returns it with the creator's and the platform's locked shares.
+    pub fn open(quote: u64, base: u64, fee_bps: u64, lp_creator_bps: u64) -> (Pool, u64, u64) {
+        let l = isqrt(quote as u128 * base as u128) as u64;
+        let creator = bps_down(l, lp_creator_bps);
+        (Pool { quote, base, shares: l, fee_bps, acc: 0, fees_owed: 0 }, creator, l - creator)
+    }
+
+    fn take_fee(&mut self, fee: u64) {
+        self.acc += ((fee as u128) << 64) / self.shares as u128;
+        self.fees_owed += fee;
+    }
+
+    /// Buys base with `quote_in`; returns base out.
+    pub fn buy(&mut self, quote_in: u64, min_out: u64) -> Result<u64> {
+        let fee = bps_up(quote_in, self.fee_bps);
+        let net = quote_in - fee;
+        let out = (self.base as u128 * net as u128 / (self.quote as u128 + net as u128)) as u64;
+        if out == 0 || net == 0 {
+            return Err(Error::ZeroAmount);
+        }
+        if out < min_out {
+            return Err(Error::Slippage);
+        }
+        self.quote += net;
+        self.base -= out;
+        self.take_fee(fee);
+        Ok(out)
+    }
+
+    /// Sells `base_in`; returns quote out.
+    pub fn sell(&mut self, base_in: u64, min_out: u64) -> Result<u64> {
+        let gross = (self.quote as u128 * base_in as u128 / (self.base as u128 + base_in as u128)) as u64;
+        let fee = bps_up(gross, self.fee_bps);
+        let out = gross - fee;
+        if out == 0 {
+            return Err(Error::ZeroAmount);
+        }
+        if out < min_out {
+            return Err(Error::Slippage);
+        }
+        self.quote -= gross;
+        self.base += base_in;
+        self.take_fee(fee);
+        Ok(out)
+    }
+
+    pub fn settle(&self, p: &mut Position) {
+        p.pending += share_of(self.acc - p.snapshot, p.shares);
+        p.snapshot = self.acc;
+    }
+
+    /// Fees a position can claim now.
+    pub fn claimable(&self, p: &Position) -> u64 {
+        p.pending + share_of(self.acc - p.snapshot, p.shares)
+    }
+
+    pub fn claim(&mut self, p: &mut Position) -> Result<u64> {
+        self.settle(p);
+        let paid = p.pending;
+        if paid == 0 {
+            return Err(Error::NothingToClaim);
+        }
+        p.pending = 0;
+        self.fees_owed -= paid;
+        Ok(paid)
+    }
+
+    /// Adds liquidity; returns (shares, quote taken, base taken).
+    pub fn add(&mut self, p: &mut Position, max_quote: u64, max_base: u64, min_shares: u64) -> Result<(u64, u64, u64)> {
+        let s = self.shares as u128;
+        let shares = (max_quote as u128 * s / self.quote as u128).min(max_base as u128 * s / self.base as u128);
+        if shares == 0 {
+            return Err(Error::ZeroAmount);
+        }
+        if shares < min_shares as u128 || shares >= 1 << 63 {
+            return Err(Error::Slippage);
+        }
+        let shares = shares as u64;
+        let q = ceil_div(shares as u128 * self.quote as u128, s) as u64;
+        let b = ceil_div(shares as u128 * self.base as u128, s) as u64;
+        self.settle(p);
+        p.shares += shares;
+        self.shares += shares;
+        self.quote += q;
+        self.base += b;
+        Ok((shares, q, b))
+    }
+
+    /// Removes liquidity; returns (quote out, base out).
+    pub fn remove(&mut self, p: &mut Position, shares: u64, min_quote: u64, min_base: u64) -> Result<(u64, u64)> {
+        if p.locked {
+            return Err(Error::Locked);
+        }
+        if shares == 0 || shares > p.shares {
+            return Err(Error::ZeroAmount);
+        }
+        let s = self.shares as u128;
+        let q = (shares as u128 * self.quote as u128 / s) as u64;
+        let b = (shares as u128 * self.base as u128 / s) as u64;
+        if q < min_quote || b < min_base {
+            return Err(Error::Slippage);
+        }
+        self.settle(p);
+        p.shares -= shares;
+        self.shares -= shares;
+        self.quote -= q;
+        self.base -= b;
+        Ok((q, b))
+    }
+}

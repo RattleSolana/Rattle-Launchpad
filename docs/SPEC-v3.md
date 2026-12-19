@@ -153,7 +153,10 @@ is in segment 0):
 
 Config bounds, checked on chain: `1 ≤ n ≤ 16`; `len[i] ≥ 1`;
 `vt[i] > len[i]`; `1 ≤ vq[i] ≤ 2^48`; `vt[i] ≤ 2^60`; `threshold < 2^63`;
-`S + pool_tokens + vest_amount ≤ total_supply`; `total_supply < 2^63`.
+`S + pool_tokens + vest_amount ≤ total_supply`; `total_supply < 2^63`;
+both roundings in the pool-token formula below work on numbers of at least
+2^20 (`⌊pool quote · (vt − len) / vt⌋ ≥ 2^20` and `pool_tokens ≥ 2^20`), so
+the pool opens within about 2e-6 of the curve's closing price.
 These keep every product below 2^128.
 
 The inverse, used by exact-in buys and exact-out sells:
@@ -243,7 +246,7 @@ it when `duration = 0`).
 
 | Tag | Instruction | Accounts |
 |---:|---|---|
-| 0 | create_config(id, fee_recipient[32], leftover_receiver[32], 23 numbers, n, 3·n numbers) | config w, partner w s, quote mint, system |
+| 0 | create_config(id, fee_recipient[32], leftover_receiver[32], 20 numbers (the config's settable fields, offsets 152..=328 except the computed ones, in order), n, 3·n numbers) | config w, partner w s, quote mint, system |
 | 1 | launch(name, symbol, uri, first_buy_max_in, first_buy_min_out) | curve w s, config, creator w s, mint w, authority, base vault w, quote vault w, quote mint, metadata w, system, token, metadata program; plus creator's quote and base token accounts w when first_buy_max_in > 0 |
 | 2 | buy_exact_in(max_in, min_out) | curve w, config, trader s, trader quote w, trader base w, base vault w, quote vault w, authority, token, [referrer quote w] |
 | 3 | buy_exact_out(amount, max_in) | same |
