@@ -1,0 +1,46 @@
+{
+  "pool": "AoUTwKCrFnpjH5CzmrTkzmFG3QSDb16BBwyX5YDkJeNU",
+  "lpMint": "6ePYyiG85oam3egZpozLEfL2kiW397VnXcBAkU27KdgD",
+  "lastRun": [
+    {
+      "what": "enable LP tokens on the pool",
+      "tx": "4yvCfLSopBNkbhGk3bqFHjTXwSxNx9BnmpvPWzcm5RtabGVBkmZuVJSFx3UV1dZQmCSh19gypyFN3V7CLsNVdh54"
+    },
+    {
+      "what": "pool: buy with 20 USDC",
+      "tx": "4r4yNZ7t5nzRtmvBNCSvb1nJBgfCs4U1MqZqRN8ZLvdGhJbU4YW4iyzmnjRrraZmqLC1UxhuLF4mKBj8RKRigFyy"
+    },
+    {
+      "what": "pool: add liquidity for LP tokens, up to 50 USDC",
+      "tx": "2k3p26BWfxWzbkC2jqCDuRWFQhvdCWouxzGix6WC8BnkRudp2anTgD8tSVChwry4ekCPuEvotQwUqM3dVCcYWSeB"
+    },
+    {
+      "what": "pool: stake half the LP",
+      "tx": "RrZtUjkjTvqE41u4iv3aiviwbU86dmvK2bnb9JSp3X2KnERBpCbgF5c3hk6or4iSTmSHfpts4FdcBxdVwq2ZfYX"
+    },
+    {
+      "what": "pool: sell 2,000,000 tokens",
+      "tx": "3pXFZTY24gZ4QUnrVqpmpfKs3otbhczPXmC17cvDHRkkL2heE4pXYA4V8x4ciRknkHHPLMfaKvu2VTnDsdnLqLRP"
+    },
+    {
+      "what": "pool: claim the staked LP's fees",
+      "tx": "5frHmYv5EX8MSLtiScZFsNzpPYNMJcXG5G9QqVd7uRet6FfTSY6fEBpWXr2D8zkrLJY3k6FQP9NywEVupDCR1XDr"
+    },
+    {
+      "what": "pool: unstake it",
+      "tx": "3U8MC8UKXrEFJcgXMR2YKXvKx24TcJiE7fNrSKYkjUWaeWAgLETFEurqCtgeUSRU6uSx2kcWExeq7adJ2Hxq8wBs"
+    },
+    {
+      "what": "pool: burn the LP for its share of the reserves",
+      "tx": "3gY89fbikgaNqDKX9jTsuEBwMWVE1Lyv8SFZ2tz8FBSM2khWYxXfFXkZzaMJcaZVnfR9jYxNryAshznmLy9GXJVe"
+    },
+    {
+      "what": "pool: the creator's locked LP claims its fees",
+      "tx": "35cEtAsYc3Fxx6DmuboUcpSWAB8VUGnTqEvq7nzEKd4FLq453WuZdtAgBSZaC3vhoN268rNYZfNBE1AXTjWSXL9"
+    },
+    {
+      "what": "pool: the platform's locked LP claims its fees",
+      "tx": "48UcPd5r9MWq1sUDaLLHEm58t7jRtSYtnHRCthKgiyDoYVs78xSPnzQKue3qMzwipeLJPP6F1JQtEzHsJAqbPQxB"
+    }
+  ]
+}
