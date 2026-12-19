@@ -49,6 +49,12 @@ pub struct Segment {
 /// `fee_mode`'s bit for base fees.
 pub const BASE_FEES: u64 = 16;
 pub const REFERRER_ALLOWLIST: u64 = 32;
+/// Holder rewards (docs/SPEC-v3.md): `holder_share_bps` is `fee_mode`'s
+/// bits 16–31; no share is taken while fewer than MIN_STAKED tokens are
+/// staked; a stake locks the position's tokens for HOLDER_LOCK_SLOTS.
+pub const HOLDER_SHARE_SHIFT: u64 = 16;
+pub const MIN_STAKED: u64 = 1 << 20;
+pub const HOLDER_LOCK_SLOTS: u64 = 150;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeeMode {
@@ -76,6 +82,8 @@ pub struct ConfigParams {
     pub base_fees: bool,
     /// Only allowed referrers (pay no one else).
     pub referrer_allowlist: bool,
+    /// The share of each curve fee for stakers of the launched token.
+    pub holder_share_bps: u64,
     pub fee_start_bps: u64,
     pub fee_end_bps: u64,
     pub fee_period: u64,
@@ -103,7 +111,10 @@ impl ConfigParams {
             self.lp_creator_bps,
             self.pool_fee_bps,
             self.metadata_policy,
-            self.fee_mode as u64 | if self.base_fees { BASE_FEES } else { 0 } | if self.referrer_allowlist { REFERRER_ALLOWLIST } else { 0 },
+            self.fee_mode as u64
+                | if self.base_fees { BASE_FEES } else { 0 }
+                | if self.referrer_allowlist { REFERRER_ALLOWLIST } else { 0 }
+                | self.holder_share_bps << HOLDER_SHARE_SHIFT,
             self.fee_start_bps,
             self.fee_end_bps,
             self.fee_period,
@@ -173,6 +184,9 @@ impl Config {
             return Err(B);
         }
         if p.creator_share_bps > BPS || p.referral_share_bps > 5_000 {
+            return Err(B);
+        }
+        if p.holder_share_bps > 5_000 || (p.holder_share_bps > 0 && p.base_fees) {
             return Err(B);
         }
         if p.vest_amount == 0 && (p.vest_cliff != 0 || p.vest_duration != 0) {
@@ -297,6 +311,20 @@ pub struct Curve {
     pub vest_claimed: u64,
     pub creator_base_fees: u64,
     pub platform_base_fees: u64,
+    /// Holder rewards: 2^64 × rewards per staked token unit, the tokens
+    /// staked, and the quote owed to stakers (accrued, not yet paid).
+    pub holder_acc: u128,
+    pub holder_staked: u64,
+    pub holder_fees: u64,
+}
+
+/// A staker's position: `("holder", curve, owner)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Holder {
+    pub staked: u64,
+    pub snapshot: u128,
+    pub pending: u64,
+    pub unlock_slot: u64,
 }
 
 /// What a trade did.
@@ -306,6 +334,8 @@ pub struct Trade {
     /// Quote the curve took in (a buy, before the fee) or gave out (a sell, before the fee).
     pub quote: u64,
     pub fee: u64,
+    /// The stakers' share (quote fees only).
+    pub holder: u64,
     pub creator: u64,
     pub referral: u64,
     pub platform: u64,
@@ -430,9 +460,13 @@ impl Curve {
             Kind::SellExactOut if quote - fee < a || tokens > b => return Err(Error::Slippage),
             _ => {}
         }
-        let creator = bps_down(fee, c.p.creator_share_bps);
-        let referral = if referral { bps_down(fee - creator, c.p.referral_share_bps) } else { 0 };
-        let platform = fee - creator - referral;
+        // Holder share first (quote fees, with enough staked), then the rest as before.
+        let holder = if !fee_in_base && self.holder_staked >= MIN_STAKED { bps_down(fee, c.p.holder_share_bps) } else { 0 };
+        let rest = fee - holder;
+        let creator = bps_down(rest, c.p.creator_share_bps);
+        let referral = if referral { bps_down(rest - creator, c.p.referral_share_bps) } else { 0 };
+        let platform = rest - creator - referral;
+        let holder_fees = self.holder_fees.checked_add(holder).ok_or(Error::Overflow)?;
         // Unclaimed fees live in the quote vault with the reserve, a u64: the
         // program's checked additions abort before they could overflow.
         let (creator_fees, platform_fees, creator_base_fees, platform_base_fees) = if fee_in_base {
@@ -459,10 +493,73 @@ impl Curve {
         self.platform_fees = platform_fees;
         self.creator_base_fees = creator_base_fees;
         self.platform_base_fees = platform_base_fees;
+        if holder > 0 {
+            self.holder_acc += ((holder as u128) << 64) / self.holder_staked as u128;
+            self.holder_fees = holder_fees;
+        }
         if buy && self.sold == c.sale_amount {
             self.state = 1;
         }
-        Ok(Trade { tokens, quote, fee, creator, referral, platform, rate, fee_in_base })
+        Ok(Trade { tokens, quote, fee, holder, creator, referral, platform, rate, fee_in_base })
+    }
+
+    /// The quote the curve's quote vault must hold: the reserve and every fee owed.
+    pub fn quote_owed(&self) -> u128 {
+        self.reserve as u128 + self.creator_fees as u128 + self.platform_fees as u128 + self.holder_fees as u128
+    }
+
+    /// What a position has earned since its snapshot, plus its pending.
+    pub fn holder_claimable(&self, h: &Holder) -> u64 {
+        h.pending + share_of(self.holder_acc - h.snapshot, h.staked)
+    }
+
+    pub fn holder_settle(&self, h: &mut Holder) {
+        h.pending = self.holder_claimable(h);
+        h.snapshot = self.holder_acc;
+    }
+
+    /// Stakes `amount` tokens: only while trading, on a config with a holder share.
+    pub fn holder_stake(&mut self, c: &Config, h: &mut Holder, amount: u64, now: u64) -> Result<()> {
+        if c.p.holder_share_bps == 0 || self.state != 0 {
+            return Err(Error::BadParams);
+        }
+        if amount == 0 {
+            return Err(Error::ZeroAmount);
+        }
+        self.holder_settle(h);
+        h.staked = h.staked.checked_add(amount).ok_or(Error::Overflow)?;
+        self.holder_staked = self.holder_staked.checked_add(amount).ok_or(Error::Overflow)?;
+        h.unlock_slot = now + HOLDER_LOCK_SLOTS;
+        Ok(())
+    }
+
+    /// Unstakes `amount` tokens once the lock has passed.
+    pub fn holder_unstake(&mut self, h: &mut Holder, amount: u64, now: u64) -> Result<()> {
+        if amount == 0 {
+            return Err(Error::ZeroAmount);
+        }
+        if amount > h.staked {
+            return Err(Error::BadParams);
+        }
+        if now < h.unlock_slot {
+            return Err(Error::Locked);
+        }
+        self.holder_settle(h);
+        h.staked -= amount;
+        self.holder_staked -= amount;
+        Ok(())
+    }
+
+    /// Pays a position what it has earned.
+    pub fn holder_claim(&mut self, h: &mut Holder) -> Result<u64> {
+        self.holder_settle(h);
+        let paid = h.pending;
+        if paid == 0 {
+            return Err(Error::NothingToClaim);
+        }
+        h.pending = 0;
+        self.holder_fees -= paid;
+        Ok(paid)
     }
 
     /// The amounts graduation moves.

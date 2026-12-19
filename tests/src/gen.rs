@@ -55,6 +55,7 @@ pub fn random_config(rng: &mut Rng) -> Config {
             fee_mode,
             base_fees: rng.below(2) == 0,
             referrer_allowlist: false,
+            holder_share_bps: 0,
             fee_start_bps,
             fee_end_bps,
             fee_period: rng.range(1, 2_000),

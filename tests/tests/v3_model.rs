@@ -72,7 +72,7 @@ fn trading_is_path_independent_and_cannot_be_farmed() {
                 // A sell of more than the traders hold: the token program would refuse it.
                 Ok(t) if !matches!(kind, Kind::BuyExactIn | Kind::BuyExactOut) && t.tokens as u128 > tokens_held => curve = before,
                 Ok(t) => {
-                    assert_eq!(t.creator + t.referral + t.platform, t.fee, "fees add up");
+                    assert_eq!(t.holder + t.creator + t.referral + t.platform, t.fee, "fees add up");
                     assert!(t.tokens > 0 && (t.quote > 0 || curve.state == 1), "only the last buy may be free");
                     match kind {
                         Kind::BuyExactIn | Kind::BuyExactOut => {
@@ -460,4 +460,218 @@ fn lp_tokens_keep_the_books() {
         }
     }
     assert!(done.iter().all(|&n| n > 0), "every LP operation ran: {done:?}");
+}
+
+// ------------------------------------------------------------ holder rewards
+
+/// A random config with a holder share (quote fees only).
+fn holder_config(rng: &mut Rng) -> Config {
+    loop {
+        let mut p = random_config(rng).p;
+        p.base_fees = false;
+        p.holder_share_bps = rng.range(1, 5_000);
+        if let Ok(c) = Config::new(p) {
+            return c;
+        }
+    }
+}
+
+#[test]
+fn holder_share_configs_are_checked() {
+    let mut rng = Rng(0x5eed_0101);
+    let c = holder_config(&mut rng);
+    let ok = |p: ConfigParams| Config::new(p).is_ok();
+    assert!(ok(ConfigParams { holder_share_bps: 5_000, ..c.p.clone() }));
+    assert!(!ok(ConfigParams { holder_share_bps: 5_001, ..c.p.clone() }), "at most 50%");
+    assert!(!ok(ConfigParams { base_fees: true, ..c.p.clone() }), "not with fees in tokens");
+    assert_eq!(c.p.numbers()[10] >> HOLDER_SHARE_SHIFT, c.p.holder_share_bps, "carried in fee_mode's bits 16–31");
+}
+
+/// Below MIN_STAKED, or with no share, a trade splits exactly as without
+/// holder rewards; with a stake, the holder share comes first and the
+/// rest splits as before.
+#[test]
+fn the_split_is_unchanged_without_stakers() {
+    let mut rng = Rng(0x5eed_0102);
+    for _ in 0..cases() {
+        let c = holder_config(&mut rng);
+        let plain = Config::new(ConfigParams { holder_share_bps: 0, ..c.p.clone() }).unwrap();
+        let (mut a, mut b) = (Curve::launch(0), Curve::launch(0));
+        let mut h = Holder::default();
+        // A stake just under the minimum takes nothing.
+        a.holder_stake(&c, &mut h, MIN_STAKED - 1, 0).unwrap();
+        b.holder_staked = MIN_STAKED - 1;
+        for i in 0..20 {
+            let amount = rng.wide(c.threshold / 10 + 1);
+            let r = rng.below(2) == 0;
+            let (ta, tb) = (a.trade(&c, Kind::BuyExactIn, amount, 0, i * 10, r), b.trade(&plain, Kind::BuyExactIn, amount, 0, i * 10, r));
+            assert_eq!(ta, tb, "no share below the minimum");
+            if ta.is_err() {
+                continue;
+            }
+            assert_eq!(a.holder_fees, 0);
+        }
+        // With enough staked, the share is taken first.
+        let mut a = Curve::launch(0);
+        let mut h = Holder::default();
+        a.holder_stake(&c, &mut h, MIN_STAKED, 0).unwrap();
+        if let Ok(t) = a.trade(&c, Kind::BuyExactIn, c.threshold / 3 + 1, 0, 5, true) {
+            let part = |x: u64, bps: u64| (x as u128 * bps as u128 / BPS as u128) as u64;
+            assert_eq!(t.holder, part(t.fee, c.p.holder_share_bps));
+            let rest = t.fee - t.holder;
+            assert_eq!(t.creator, part(rest, c.p.creator_share_bps));
+            assert_eq!(t.referral, part(rest - t.creator, c.p.referral_share_bps));
+            assert_eq!(t.holder + t.creator + t.referral + t.platform, t.fee);
+            assert_eq!(a.holder_fees, t.holder);
+        }
+    }
+}
+
+/// Random trades, stakes, unstakes and claims by a few holders: the
+/// stakers are never owed more than the curve holds for them, what they
+/// are owed is everything taken for them less dust bounded by the number of
+/// steps, the staked total is the sum of the positions, and the quote vault
+/// holds exactly the reserve and every fee owed.
+#[test]
+fn holder_rewards_keep_the_books() {
+    let mut rng = Rng(0x5eed_0103);
+    let mut ops = [0u64; 6];
+    for _ in 0..cases() {
+        let c = holder_config(&mut rng);
+        let mut curve = Curve::launch(0);
+        let mut now = 0;
+        const N: usize = 3;
+        let mut hs = [Holder::default(); N];
+        let mut wallet = [0u64; N];
+        let mut taken: u128 = 0; // every holder share
+        let mut paid: u128 = 0; // every claim
+        let mut vault: u128 = 0; // the quote vault
+        let mut steps: u128 = 0;
+        for _ in 0..80 {
+            now += rng.below(100);
+            let i = rng.below(N as u64) as usize;
+            let before = (curve, hs[i]);
+            match rng.below(6) {
+                0 | 1 => {
+                    // Holder i (or, half the time, an outsider) buys.
+                    let amount = rng.wide(c.threshold / 8 + 1);
+                    if let Ok(t) = curve.trade(&c, Kind::BuyExactIn, amount, 0, now, rng.below(2) == 0) {
+                        if rng.below(2) == 0 {
+                            wallet[i] += t.tokens;
+                        }
+                        vault += (t.quote + t.fee - t.referral) as u128;
+                        taken += t.holder as u128;
+                        ops[0] += 1;
+                    }
+                }
+                2 => {
+                    let amount = rng.wide(wallet[i].max(1)).min(wallet[i]);
+                    if amount > 0 {
+                        if let Ok(t) = curve.trade(&c, Kind::SellExactIn, amount, 0, now, false) {
+                            wallet[i] -= t.tokens;
+                            vault -= (t.quote - t.fee) as u128;
+                            taken += t.holder as u128;
+                            ops[1] += 1;
+                        }
+                    }
+                }
+                3 => {
+                    let amount = rng.wide(wallet[i].max(1)).min(wallet[i]);
+                    match curve.holder_stake(&c, &mut hs[i], amount, now) {
+                        Ok(()) => {
+                            wallet[i] -= amount;
+                            assert_eq!(hs[i].unlock_slot, now + HOLDER_LOCK_SLOTS);
+                            ops[2] += 1;
+                        }
+                        Err(_) => assert_eq!((curve, hs[i]), before, "a refused stake changes nothing"),
+                    }
+                }
+                4 => {
+                    let amount = rng.wide(hs[i].staked.max(1)).min(hs[i].staked);
+                    match curve.holder_unstake(&mut hs[i], amount, now) {
+                        Ok(()) => {
+                            wallet[i] += amount;
+                            assert!(now >= before.1.unlock_slot, "not before the lock");
+                            ops[3] += 1;
+                        }
+                        Err(e) => {
+                            assert_eq!((curve, hs[i]), before, "a refused unstake changes nothing");
+                            if amount > 0 && amount <= hs[i].staked && now < hs[i].unlock_slot {
+                                assert_eq!(e, Error::Locked);
+                            }
+                        }
+                    }
+                }
+                _ => match curve.holder_claim(&mut hs[i]) {
+                    Ok(x) => {
+                        assert_eq!(x, curve.holder_claimable(&before.1) - 0, "pays what was claimable");
+                        assert!(x > 0);
+                        paid += x as u128;
+                        vault -= x as u128;
+                        ops[4] += 1;
+                    }
+                    Err(e) => {
+                        assert_eq!(e, Error::NothingToClaim);
+                        ops[5] += 1;
+                    }
+                },
+            }
+            steps += 1;
+            let owed: u128 = hs.iter().map(|h| curve.holder_claimable(h) as u128).sum();
+            assert_eq!(curve.holder_fees as u128, taken - paid, "holder_fees is everything taken less everything paid");
+            assert!(owed <= curve.holder_fees as u128, "stakers are owed no more than the curve holds for them");
+            assert!(curve.holder_fees as u128 - owed <= steps, "the rounding dust is at most one unit a step");
+            assert_eq!(hs.iter().map(|h| h.staked).sum::<u64>(), curve.holder_staked);
+            assert_eq!(vault, curve.quote_owed(), "the quote vault holds the reserve and every fee owed");
+        }
+    }
+    assert!(ops.iter().all(|&n| n > 0), "every operation ran: {ops:?}");
+}
+
+/// Rewards follow stake: two stakers of a and 2a through the same trades
+/// earn in the ratio 1:2 (within rounding); a stake made after a trade
+/// earns nothing from it; and together they get all that was taken, less
+/// dust.
+#[test]
+fn holder_rewards_are_proportional_and_start_at_the_stake() {
+    let mut rng = Rng(0x5eed_0104);
+    let mut checked = [0u64; 2];
+    for _ in 0..cases() {
+        let c = holder_config(&mut rng);
+        let mut curve = Curve::launch(0);
+        let (mut h1, mut h2, mut late) = (Holder::default(), Holder::default(), Holder::default());
+        let a = rng.range(MIN_STAKED, (c.sale_amount / 8).max(MIN_STAKED + 1));
+        curve.holder_stake(&c, &mut h1, a, 0).unwrap();
+        curve.holder_stake(&c, &mut h2, 2 * a, 0).unwrap();
+        let mut taken = 0u64;
+        let mut n = 0u64;
+        for k in 0..30 {
+            let kind = if k % 3 == 2 { Kind::SellExactIn } else { Kind::BuyExactIn };
+            let amount = if kind == Kind::BuyExactIn { rng.wide(c.threshold / 40 + 1) } else { rng.wide(curve.sold / 4 + 1) };
+            if let Ok(t) = curve.trade(&c, kind, amount, 0, k, false) {
+                taken += t.holder;
+                n += 1;
+            }
+        }
+        // The late staker joins after every trade so far.
+        curve.holder_stake(&c, &mut late, a, 30).ok();
+        let (x1, x2) = (curve.holder_claimable(&h1), curve.holder_claimable(&h2));
+        assert!(x2.abs_diff(2 * x1) <= 2 * n + 2, "1:2 within rounding: {x1} {x2} over {n} trades");
+        if x1 > 0 {
+            checked[0] += 1;
+        }
+        assert!(x1 + x2 <= taken && taken - (x1 + x2) <= n, "all taken, less dust: {x1} + {x2} of {taken}");
+        assert_eq!(curve.holder_claimable(&late), 0, "a later stake earns nothing from earlier trades");
+        if curve.state == 0 {
+            if let Ok(t) = curve.trade(&c, Kind::BuyExactIn, c.threshold / 40 + 1, 0, 31, false) {
+                if t.holder > 0 {
+                    let got = curve.holder_claimable(&late);
+                    let fair = (t.holder as u128 * a as u128 / (4 * a) as u128) as u64;
+                    assert!(fair.abs_diff(got) <= 1, "a quarter of the next trade's share: {got} vs {fair}");
+                    checked[1] += 1;
+                }
+            }
+        }
+    }
+    assert!(checked.iter().all(|&n| n > cases() / 4), "both checks ran often: {checked:?}");
 }

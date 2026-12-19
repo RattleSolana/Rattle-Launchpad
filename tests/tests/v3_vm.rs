@@ -207,6 +207,9 @@ fn read_curve(d: &[u8]) -> model::Curve {
         vest_claimed: u64_at(d, 208),
         creator_base_fees: u64_at(d, 280),
         platform_base_fees: u64_at(d, 288),
+        holder_acc: (u64_at(d, 336) as u128) << 64 | u64_at(d, 328) as u128,
+        holder_staked: u64_at(d, 344),
+        holder_fees: u64_at(d, 352),
     }
 }
 
@@ -612,6 +615,7 @@ fn simple_params() -> ConfigParams {
         migration_fee_bps: 200,
         migration_creator_bps: 5_000,
         lp_creator_bps: 4_000,
+        holder_share_bps: 0,
         pool_fee_bps: 30,
         metadata_policy: 0,
         fee_mode: FeeMode::Linear,
