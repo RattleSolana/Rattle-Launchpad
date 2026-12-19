@@ -89,3 +89,33 @@ dialog { width: min(760px, 96vw); max-height: 94vh; }
 .vest-open { background: var(--accent); }
 .vest-now { width: 2px; background: var(--text); }
 .head-actions .btn { white-space: nowrap; }
+/* Cards: nothing may push past the edge. */
+.grid { grid-template-columns: repeat(auto-fill, minmax(min(240px, 100%), 1fr)); }
+.token { min-width: 0; overflow: hidden; }
+.token-top { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; }
+.token-title { min-width: 0; display: grid; }
+.token-title h3 { margin: 0; font-size: 15px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.token-title .sym { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.token .badge { flex-shrink: 0; }
+.token .row { gap: 10px; min-width: 0; }
+.token .row span { flex-shrink: 0; }
+.token .row b { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
+.avatar { width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center; font-size: 13px; font-weight: 700; color: #fff; overflow: hidden; flex-shrink: 0; }
+.avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.toggle { display: inline-flex; align-items: center; gap: 6px; margin: 0 4px; font-size: 13px; color: var(--muted); cursor: pointer; }
+.toggle input { width: auto; margin: 0; }
+.intro .lede { margin: 0 0 10px; max-width: 640px; }
+.how { margin: 0 0 28px; max-width: 720px; color: var(--muted); }
+.how summary { cursor: pointer; color: var(--text); font-weight: 600; font-size: 14px; }
+.how p { margin: 10px 0 0; }
+@media (max-width: 480px) {
+  main { padding: 20px 14px 48px; }
+  .intro h1 { font-size: 24px; }
+  .filters { flex-wrap: wrap; }
+  .bar { padding: 12px 14px; }
+  .stats, .stats.three, .facts, .tiles { grid-template-columns: 1fr 1fr; }
+}
+.detail-head { align-items: flex-start; }
+.detail-title { flex: 1; min-width: 0; }
+.detail-title h2 { overflow-wrap: anywhere; }
+#d-avatar .avatar { width: 48px; height: 48px; border-radius: 12px; }

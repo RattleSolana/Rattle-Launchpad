@@ -17,6 +17,8 @@ export function compact(x) {
   if (!Number.isFinite(x)) return "–";
   const a = Math.abs(x);
   if (a === 0) return "0";
+  if (a >= 1e15) return x.toExponential(2).replace("e+", "e");
+  if (a >= 1e12) return `${(x / 1e12).toFixed(2)}T`;
   if (a >= 1e9) return `${(x / 1e9).toFixed(2)}B`;
   if (a >= 1e6) return `${(x / 1e6).toFixed(2)}M`;
   if (a >= 1e3) return `${(x / 1e3).toFixed(2)}k`;

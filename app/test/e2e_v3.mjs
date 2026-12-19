@@ -1,5 +1,6 @@
 // Drives the v3 page in a real browser against devnet, the way a person
 // would, one flow after another, each checked:
+//   layout: no card overflows, at 1400px and 375px (test/layout_v3.mjs);
 //   wizard: pick the test-USDC config, see its curve, name the token, see
 //     the first buy drawn on the curve, launch;
 //   token page: trade exact in and exact out both ways, see the trades
@@ -28,6 +29,7 @@ import { dirname, join } from "node:path";
 import puppeteer from "puppeteer-core";
 import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import * as v3 from "../launchpad_v3.js";
+import { checkLayout } from "./layout_v3.mjs";
 
 const appDir = join(dirname(fileURLToPath(import.meta.url)), "..");
 const secret = Uint8Array.from(JSON.parse(readFileSync(process.env.KEYPAIR, "utf8")));
@@ -108,6 +110,9 @@ try {
   console.log("✓ connected:", await text("connect"));
 
   const step = (what) => console.log(`\n— ${what}`);
+
+  step("layout: desktop and mobile, worst-case cards, no overflow");
+  await checkLayout(browser, `http://localhost:${port}/v3.html?layout-test`);
   const count = (sel) => page.$$eval(sel, (els) => els.length);
   async function check(cond, what) {
     if (!cond) throw new Error(`check failed: ${what}`);

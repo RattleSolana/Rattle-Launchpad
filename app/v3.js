@@ -297,7 +297,7 @@ async function loadLaunches() {
     const metas = await conn.getMultipleAccountsInfo(curves.map((c) => v3.launchKeys(c.address).metadata));
     launches = curves.map((curve, i) => {
       const m = v3.decodeMetadata(metas[i]?.data);
-      return { curve, config: configs.find((c) => c.address.equals(curve.config)), name: m?.name ?? "?", symbol: m?.symbol ?? "" };
+      return { curve, config: configs.find((c) => c.address.equals(curve.config)), name: m?.name ?? "?", symbol: m?.symbol ?? "", uri: m?.uri ?? "" };
     }).filter((l) => l.config).sort((a, b) => Number(b.curve.launchSlot - a.curve.launchSlot));
   } catch (e) {
     $("grid").textContent = `Couldn't load launches: ${e.message}`;
@@ -313,18 +313,55 @@ document.querySelectorAll(".chip[data-filter]").forEach((ch) => (ch.onclick = ()
   renderGrid();
 }));
 
+/** Launches the test scripts make (E2E …, Rattle v3/SOL/both + a number): hidden unless asked for. */
+const isTest = (l) => /^(E2E v3|Rattle v3|Rattle SOL|Rattle both) \d+$/.test(l.name);
+
+/** A small avatar: the token's image, or its initials on a color from its mint. */
+function avatar(l) {
+  const box = Object.assign(document.createElement("span"), { className: "avatar" });
+  const key = l.curve.mint?.toBase58?.() ?? l.name;
+  let h = 0;
+  for (const ch of key) h = (h * 31 + ch.charCodeAt(0)) % 360;
+  box.style.background = `hsl(${h} 45% 32%)`;
+  box.textContent = (l.symbol || l.name || "?").slice(0, 2).toUpperCase();
+  tokenImage(l).then((url) => {
+    if (!url) return;
+    const img = new Image();
+    img.alt = "";
+    img.referrerPolicy = "no-referrer";
+    img.decoding = "async";
+    img.onload = () => box.replaceChildren(img);
+    img.src = url;
+  });
+  return box;
+}
+
+/** The image named by a launch's metadata URI (JSON with an "image"), https only; cached. */
+const images = new Map();
+function tokenImage(l) {
+  const uri = l.uri ?? "";
+  if (!/^https:\/\//.test(uri)) return Promise.resolve(null);
+  if (!images.has(uri)) {
+    images.set(uri, fetch(uri, { referrerPolicy: "no-referrer" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => (typeof j?.image === "string" && /^https:\/\//.test(j.image) ? j.image : null))
+      .catch(() => null));
+  }
+  return images.get(uri);
+}
+
 function card(l) {
   const c = l.config;
   const b = document.createElement("button");
   b.className = "token";
   const top = Object.assign(document.createElement("div"), { className: "token-top" });
-  const h = document.createElement("h3");
-  h.textContent = `${l.name} `;
-  h.append(Object.assign(document.createElement("span"), { className: "muted", textContent: l.symbol }));
-  top.append(h, Object.assign(document.createElement("span"), { className: `badge state-${l.curve.state}`, textContent: v3.STATES[l.curve.state] }));
+  const title = Object.assign(document.createElement("div"), { className: "token-title" });
+  const h = Object.assign(document.createElement("h3"), { textContent: l.name, title: l.name });
+  title.append(h, Object.assign(document.createElement("span"), { className: "muted sym", textContent: l.symbol }));
+  top.append(avatar(l), title, Object.assign(document.createElement("span"), { className: `badge state-${l.curve.state}`, textContent: v3.STATES[l.curve.state] }));
   const row = (k, v) => {
     const d = Object.assign(document.createElement("div"), { className: "row" });
-    d.append(Object.assign(document.createElement("span"), { textContent: k }), Object.assign(document.createElement("b"), { textContent: v }));
+    d.append(Object.assign(document.createElement("span"), { textContent: k }), Object.assign(document.createElement("b"), { textContent: v, title: v }));
     return d;
   };
   const done = l.curve.state > 0;
@@ -333,25 +370,42 @@ function card(l) {
   const bar = document.createElement("i");
   bar.style.width = `${Math.min(100, (Number(raised) / Number(c.threshold)) * 100)}%`;
   progress.append(bar);
-  const p = priceAt(c, l.curve.sold);
+  const p = l.price ?? priceAt(c, l.curve.sold);
+  const supply = Number(c.totalSupply) / 10 ** Number(c.tokenDecimals);
+  const q = (n) => charts.compact(Number(n) / 10 ** Number(c.quote.decimals));
   b.append(top,
     row("Price", priceText(c, p)),
-    row("Raised", `${quoteText(c, raised)} of ${units(c.threshold, c.quote.decimals, 0)}`),
+    row("Market cap", priceText(c, p * supply)),
+    row("Raised", `${q(raised)} / ${q(c.threshold)} ${c.quote.symbol}`),
     progress);
   b.onclick = () => showDetail(l.curve.address);
   return b;
 }
 
+/** Worst-case cards for the layout test (?layout-test): the longest names and symbols, each quote. */
+function layoutTestLaunches() {
+  return configs.flatMap((c, i) => [0, 1, 2].map((state) => ({
+    name: ["W".repeat(32), "Ünïcödé naмe wíth wide glyphs ✦✦", "x"][state], symbol: ["WWWWWWWWWW", "MMMMMMMMMM", "Q"][state], config: c, uri: "",
+    curve: { address: c.address, mint: null, state, sold: (c.saleAmount * BigInt(state + 1)) / 4n, reserve: c.threshold / BigInt(5 - state) },
+    price: [123456789.123, 0.000000001234, 1][state] * (i + 1),
+  })));
+}
+
 function renderGrid() {
   const grid = $("grid");
   grid.textContent = "";
-  const shown = launches.filter((l) => filter === "all" || String(l.curve.state) === filter || (filter === "0" && l.curve.state === 1));
-  $("launch-count").textContent = launches.length ? `· ${launches.length}` : "";
+  const tests = $("show-tests").checked;
+  const all = params.has("layout-test") ? [...layoutTestLaunches(), ...launches] : launches;
+  const shown = all.filter((l) => (tests || !isTest(l)) && (filter === "all" || String(l.curve.state) === filter || (filter === "0" && l.curve.state === 1)));
+  const hidden = launches.filter(isTest).length;
+  $("launch-count").textContent = launches.length ? `· ${shown.length}${!tests && hidden ? ` (${hidden} test launches hidden)` : ""}` : "";
   if (!shown.length) grid.append(Object.assign(document.createElement("p"), { className: "muted", textContent: launches.length ? "None here." : "No launches yet." }));
   for (const l of shown) grid.append(card(l));
 }
 
 $("refresh").onclick = loadLaunches;
+$("show-tests").onchange = () => renderGrid();
+if (params.has("layout-test")) $("show-tests").checked = true;
 
 $("launch").onclick = async () => {
   const c = configs[Number($("config").value)];
@@ -386,6 +440,7 @@ async function showDetail(address) {
   open = { curve, config, keys, name: l?.name ?? "?", symbol: l?.symbol ?? "" };
   const c = config;
   $("d-name").textContent = `${open.name} `;
+  $("d-avatar").replaceChildren(avatar({ ...open, curve: { mint: keys.mint }, uri: l?.uri ?? "" }));
   $("d-badge").textContent = "";
   $("d-badge").append(Object.assign(document.createElement("span"), { className: `badge${curve.state === 2 ? " grad" : ""}`, textContent: v3.STATES[curve.state] }));
   $("d-key").textContent = `curve ${address.toBase58()} · mint ${keys.mint.toBase58()}`;

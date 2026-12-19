@@ -29,12 +29,19 @@
   <section id="view-explore" class="view">
     <section class="intro">
       <h1>Launch on a platform's terms. Earn on every trade.</h1>
-      <p>Platforms publish configs: the quote token (SOL or any SPL token), a curve of up to 16 segments, a falling
-        anti-sniper fee, a volatility fee, creator and referral shares, vesting and how graduation's locked liquidity is
-        split. Creators pick one and launch; the whole supply is minted at once and the mint authority removed.
-        Programs written in Rattle, compiled by <a href="https://github.com/RattleSolana/Rattle-Svm">rattle-svm</a>;
-        every launch records the commit its program was built from, and this page can rebuild it and compare.
-        Not audited: devnet only. <a id="program-link" target="_blank" rel="noopener">View the program</a>.</p>
+      <p class="lede">Token launches on a price curve, priced in SOL or any token, graduating into a pool with locked liquidity.
+        Written in Rattle; devnet only, not audited.</p>
+      <details class="how">
+        <summary>How it works</summary>
+        <p>Platforms publish configs: the quote token (SOL or any SPL token), a curve of up to 16 segments, a falling
+          anti-sniper fee, a volatility fee, creator and referral shares, fees in the quote or in both tokens, vesting,
+          and how graduation's locked liquidity is split. Creators pick one and launch; the whole supply is minted at
+          once and the mint authority removed. When the sale sells out, anyone can graduate it into a pool whose
+          liquidity is locked for the creator and the platform, who keep earning its fees.</p>
+        <p>The programs are written in Rattle and compiled by <a href="https://github.com/RattleSolana/Rattle-Svm">rattle-svm</a>.
+          Every launch records the commit its program was built from, and this page can rebuild that commit in your
+          browser and compare the bytes with what's deployed. <a id="program-link" target="_blank" rel="noopener">View the program</a>.</p>
+      </details>
     </section>
     <div class="tokens-head">
       <h2>Launches <span class="muted" id="launch-count"></span></h2>
@@ -42,6 +49,7 @@
         <button class="chip active" data-filter="all">All</button>
         <button class="chip" data-filter="0">Trading</button>
         <button class="chip" data-filter="2">Graduated</button>
+        <label class="toggle"><input type="checkbox" id="show-tests"> Test launches</label>
         <button id="refresh" class="btn ghost">Refresh</button>
       </div>
     </div>
@@ -124,7 +132,8 @@
 <dialog id="detail">
   <div class="detail">
     <div class="detail-head">
-      <div>
+      <span id="d-avatar"></span>
+      <div class="detail-title">
         <h2><span id="d-name"></span><span id="d-badge"></span></h2>
         <p class="muted mono" id="d-key"></p>
       </div>
