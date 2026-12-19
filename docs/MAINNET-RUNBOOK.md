@@ -36,13 +36,21 @@ These aren't done, and each one blocks a mainnet deploy:
    can't stand in. Mainnet's AmmConfig 0 has a creator fee of 500 per
    million (devnet's has 2,500). SPL Token, Token Metadata, Associated
    Token and the system program have the same ids on both clusters.
-3. **A first-deploy tool.** [`app/scripts/upgrade.mjs`](../app/scripts/upgrade.mjs)
-   only upgrades a program that already exists, and it is devnet only. The
-   Solana CLI's deploy couldn't parse these ELFs when it was tried.
-   `rattle deploy` builds a Rattle project, which this repository isn't.
-   A first deploy needs the loader's `DeployWithMaxDataLen` from a script
-   with a mainnet guard (an explicit flag, and the program address typed
-   back), run on devnet first.
+3. *Done:* **a first-deploy tool.** [`app/scripts/deploy.mjs`](../app/scripts/deploy.mjs)
+   writes a buffer, creates the program account and deploys it with a
+   maximum length (`DeployWithMaxDataLen`) in one transaction, reads the
+   bytes back, and can hand the upgrade authority to a multisig's vault
+   (`--authority`), reading that back too. It prices every step from the
+   cluster's rent first (`DRY_RUN=1` stops there). On mainnet it refuses
+   without `--i-know-this-is-mainnet` and `CONFIRM=<program address>`.
+   [`app/test/deploy_local.sh`](../app/test/deploy_local.sh) tests it,
+   with `upgrade.mjs`, against a local `solana-test-validator` only. That
+   validator must be Agave 4.x: these programs are sBPF v3, which 3.1's
+   validator can't load ("sbpf_version ... not enabled"), even with
+   devnet's features cloned. Devnet and mainnet both have SIMD-0500
+   active (no new deploys of sBPF v0 to v2; mainnet since epoch 1111, read
+   on 2026-12-19), so v3 is what they deploy; devnet runs these programs.
+   The tool has not been run against devnet or mainnet.
 4. **Priority fees in the app.** The page doesn't set a compute-unit price
    yet. On mainnet a transaction without one can wait or drop when blocks
    are busy.
