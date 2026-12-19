@@ -5,7 +5,21 @@ import { Connection, PublicKey } from "@solana/web3.js";
 import * as lp from "./launchpad.js";
 
 const RPC = new URLSearchParams(location.search).get("rpc") ?? "https://api.devnet.solana.com";
-const conn = new Connection(RPC, "confirmed");
+/**
+ * fetch for the RPC connection that waits and retries when the endpoint
+ * rate-limits (HTTP 429), as the public devnet endpoint often does. Safe for
+ * sending too: a signed transaction resent is the same transaction, so it
+ * can only land once.
+ */
+async function retryingFetch(url, init) {
+  for (let i = 0; ; i++) {
+    const res = await fetch(url, init);
+    if (res.status !== 429 || i >= 6) return res;
+    await new Promise((r) => setTimeout(r, 500 * 2 ** i));
+  }
+}
+
+const conn = new Connection(RPC, { commitment: "confirmed", fetch: retryingFetch, disableRetryOnRateLimit: true });
 const $ = (id) => document.getElementById(id);
 const explorer = (kind, id) => `https://explorer.solana.com/${kind}/${id}?cluster=devnet`;
 
