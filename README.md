@@ -15,9 +15,11 @@ for good.
 
 ## Design
 
-**Platform config.** One account, set by the platform's admin: the fee
+**Platform config.** One account, at the program address for ("config"),
+which only the platform admin compiled into the program can create: the fee
 recipient, the platform's fee (default 0.3%), and the most a creator may
-charge. Changes apply to new launches only; each launch keeps the terms it
+charge. Every launch must name it, so no creator can launch under a config
+of their own and keep the platform's or the anti-sniper fee. Changes apply to new launches only; each launch keeps the terms it
 started with.
 
 **Launches.** Each token picks its own curve within safe bounds: virtual SOL
@@ -80,37 +82,44 @@ check it, the trust model, and the known limitations.
 ## Live on devnet
 
 * Launchpad program: [`Aaae9YegJgeWkEDgeTiZinYLqcp1TX1e4RQKSt1ZYoiu`](https://explorer.solana.com/address/Aaae9YegJgeWkEDgeTiZinYLqcp1TX1e4RQKSt1ZYoiu?cluster=devnet)
-  (98,408 bytes, from [`programs/launchpad.rt`](programs/launchpad.rt);
-  deployed in [`21sNpvcS…`](https://explorer.solana.com/tx/21sNpvcSKqqJCGompBwuukyb6kET4coeWaMM4HmwCGRq33ah6VaZpHaWNo2UqhUvRvhbNEo25rPTLqKt5Biuo3hc?cluster=devnet))
+  (106,720 bytes, from [`programs/launchpad.rt`](programs/launchpad.rt) with
+  the review fixes; upgraded in place in [`4jrhruXi…`](https://explorer.solana.com/tx/4jrhruXiwS37LEbLXDLQM6xyyXqHbeSjpCdKmN7DMHuJjCHvwj5sgHGcaFt1H5CJcphi2D86qCgEYcWbCHj1duL9?cluster=devnet))
 * Pool program: [`CTwqqteERsMoPD4v4UDi1ZQyaRcve4wvrJpCUD99aPk8`](https://explorer.solana.com/address/CTwqqteERsMoPD4v4UDi1ZQyaRcve4wvrJpCUD99aPk8?cluster=devnet)
-  (48,056 bytes, from [`programs/pool.rt`](programs/pool.rt);
-  deployed in [`2w7hoNYz…`](https://explorer.solana.com/tx/2w7hoNYzNgdFQudQsii68T7sdjPzidnaHQEBUtak21tBt2avaY1jv6DwjqDuozqVYcnvXcWG6xjqQ1V6CAfX94qa?cluster=devnet))
-* Config: [`CC8bRfHxuPmB2xy3r1TLb9GgYqo23hL7FyDAzRDKSMp9`](https://explorer.solana.com/address/CC8bRfHxuPmB2xy3r1TLb9GgYqo23hL7FyDAzRDKSMp9?cluster=devnet): a 0.3% platform fee, creators may charge up to 2%.
-* A launched token's mint: [`Hu51XrArtBZwL9Y23WEfAZ3FxyGjjRefh76wkPQC2Q11`](https://explorer.solana.com/address/Hu51XrArtBZwL9Y23WEfAZ3FxyGjjRefh76wkPQC2Q11?cluster=devnet),
-  with its metadata at [`CtCKKyNm343s8PrfeE4b4v7zbeRLCXL54tS143p7dMUY`](https://explorer.solana.com/address/CtCKKyNm343s8PrfeE4b4v7zbeRLCXL54tS143p7dMUY?cluster=devnet)
-* A graduated token's mint: [`8DsFWfgMsSMaaJL6sU6dvY8ytoFNUyPvKqgCBXc5R9ak`](https://explorer.solana.com/address/8DsFWfgMsSMaaJL6sU6dvY8ytoFNUyPvKqgCBXc5R9ak?cluster=devnet),
-  and its pool: [`AxXcCCMnJrTq91BuBAM6UZRCZhfnowoMS4a4GxjwswKm`](https://explorer.solana.com/address/AxXcCCMnJrTq91BuBAM6UZRCZhfnowoMS4a4GxjwswKm?cluster=devnet)
+  (49,856 bytes, from [`programs/pool.rt`](programs/pool.rt); upgraded in
+  place in [`4wnE5e2S…`](https://explorer.solana.com/tx/4wnE5e2SzKzWpe7cjhQBEJAp5uK8dKusqLm3byP26zgzeKfWzNm9AgFZojDAijaqbgPLCHGbmeDWgNaQey8knNx6?cluster=devnet))
+* Config: [`ANWHpSyW7TBSpeMkKd4EM3vWMnrRVfsabAQjD3otdWT7`](https://explorer.solana.com/address/ANWHpSyW7TBSpeMkKd4EM3vWMnrRVfsabAQjD3otdWT7?cluster=devnet), the program address for
+  ("config"): a 0.3% platform fee, creators may charge up to 2%. Launches
+  made before the review fixes used the config `CC8bRfHx…`, through which
+  their platform fees are still claimed.
+* The deployed bytes of both programs are exactly what
+  `cargo run --release --example build` (in `tests/`) compiles from this
+  repository, with the compiler version the tests use; the upgrade script
+  checks that after every upgrade.
+* A launched token's mint: [`6acXcuAQRgGg7WKHWCNDLL7bkR1Mn3tpiEK2Prs7vfMn`](https://explorer.solana.com/address/6acXcuAQRgGg7WKHWCNDLL7bkR1Mn3tpiEK2Prs7vfMn?cluster=devnet),
+  with its metadata at [`Fv94tGATzzdm6J5awVjM9WnXrjwCAwipeuEXJvZ3cx7E`](https://explorer.solana.com/address/Fv94tGATzzdm6J5awVjM9WnXrjwCAwipeuEXJvZ3cx7E?cluster=devnet)
+* A graduated token's mint: [`6W4p86ebVajFtFQEJJWEET8wTrJBkZ8CGmTX1jV8bTge`](https://explorer.solana.com/address/6W4p86ebVajFtFQEJJWEET8wTrJBkZ8CGmTX1jV8bTge?cluster=devnet),
+  and its pool: [`7njqA3Yf7dmcheP1fqu2khRghcsfrQEXWV9URQd6NwZS`](https://explorer.solana.com/address/7njqA3Yf7dmcheP1fqu2khRghcsfrQEXWV9URQd6NwZS?cluster=devnet)
 
 Every instruction, run by [`app/test/devnet.mjs`](app/test/devnet.mjs) and
 checked against the app's quotes, the SPL token accounts and the metadata:
 
 | Step | Transaction |
 |---|---|
-| Create the config | [`1h8ezZ9N…`](https://explorer.solana.com/tx/1h8ezZ9N68taxwsLccPLHFnUQvfedsbCdHXsuZHV7K89NzTuvhjMbZaot7AaKbqU6X8d93arE8QoDPZHceJwt31?cluster=devnet) |
-| Launch "Rattle" (RTL): the curve, its SPL mint with the program address as mint authority, and its immutable metadata | [`52QFeg3x…`](https://explorer.solana.com/tx/52QFeg3x6ET9Tjc6cZzvcpuVp7kjHyyQsGkZejpovBtmgvax2UNsFGwgrWMoe9h8QXHkSZgCE6omSoK6soZabE6j?cluster=devnet) |
-| Buy for 0.1 SOL: 3,529,253.46 tokens minted to the buyer's token account; 0.0007 SOL to the creator, 0.0003 SOL to the platform | [`4e9D8MQR…`](https://explorer.solana.com/tx/4e9D8MQRvYAderczosA8zEkVi9H8CBQaMWofHQYQWoMcnR4G6myoieogkujRyEXoarhhdSkLLVfRauc4goqbGaqF?cluster=devnet) |
-| Send a quarter to a new wallet with SPL Token itself | [`WsREUHS4…`](https://explorer.solana.com/tx/WsREUHS4HFZRxknnjwycUUy3vFTLBhmjHy2NtiZYRtmEND4FV1Z9bj2KYiwEfADUQAC8Lc7yVVoSRr9DXkyGPpL?cluster=devnet) |
-| The new wallet sells them back: burned, paid the quoted SOL | [`4R4whUg3…`](https://explorer.solana.com/tx/4R4whUg3ajWhuVktabqenXeZDb9ndUn5amBaQf7hVFScf6Ft6n5biLpaEfVJmonvD3NWwYKDG8Z9CF2fbbYV6tZu?cluster=devnet) |
-| Sell half of the rest | [`5F4bTGoG…`](https://explorer.solana.com/tx/5F4bTGoGZyeFJq6fRcwZ6sQH2mFynrepaFRBnWmAAQmmUFPLMsdiVsyzdwLf45rhmcpyN1nRBnLw5EVj5jtMzGe3?cluster=devnet) |
-| Creator claims | [`4nfVYrgB…`](https://explorer.solana.com/tx/4nfVYrgBGUN4bJe3dEsTJPeakajnYkji8Q9afSznz3LhbL3zcgzd6adpCEAZRoeesb93veoQTVuSW1zYwzZpkjrT?cluster=devnet) |
-| Platform claims | [`5BwtLzHZ…`](https://explorer.solana.com/tx/5BwtLzHZ1V1FhiDfL7H8ePukNLm9YBGWv9F52Ca6rhELLUi2dmuML4EswP5WR1qgQuDKHstyYMQhHoRdB5cBMvqJ?cluster=devnet) |
-| Launch with a 20% anti-sniper fee over 150 slots | [`33LxTsVB…`](https://explorer.solana.com/tx/33LxTsVB43BCnRxwX4utkreotugE19BXhMF4APCA6PYiFpfAqvYsg6F2hVEiEeeSKrZKCNtq5XwG7RFyc7g12r3c?cluster=devnet) |
-| An early buy pays 20.47%; the creator still gets only 0.7% | [`42UNCe38…`](https://explorer.solana.com/tx/42UNCe38ekKo4uFVusdbgsy5tA9boEktN15srdjbbjpnpDteWsuo4Ldu2VKDoteJBEaCvyaXHkajuEJ1hQmLJZBi?cluster=devnet) |
-| Launch a small sale (1% of a billion tokens), so it sells out cheaply | [`58hSfJQW…`](https://explorer.solana.com/tx/58hSfJQWxFHiQa9VWPxoNK4fGXtGPYk9m7Tuyw88uyQaYiYigGgQKAqNNUQduUWWbgHwfJvn5n6Zyjz9uSsCKupQ?cluster=devnet) |
-| Buy the rest: sold out, 0.0101 SOL raised | [`57DgnLNt…`](https://explorer.solana.com/tx/57DgnLNt4vZYNbaj9KHJCe7AHqPL6fPnvTh38p1XacucuKvo19dna9334xHXULSRWDBwfpgPpcmRW5rE6B2fyHv6?cluster=devnet) |
-| Graduate: 0.010101011 SOL and 9,900,000 tokens into a new pool, the mint authority removed; the pool opens within 9 × 10⁻⁸ of the curve's closing price | [`2KzUytee…`](https://explorer.solana.com/tx/2KzUyteegedTYTjh541g7DM8eHzPZGepYPuRzxF2yaDCQfyyH8sxnAno7fdddP47wjaapqERQ7t8ntfQQXmCYycn?cluster=devnet) |
-| Buy from the pool for 0.002 SOL | [`4vtAFAjM…`](https://explorer.solana.com/tx/4vtAFAjMdAfvmyFKfG68ZBdRi9aNcJVVnEkKJQucmwUiFZpTJWwHNoejNMECXgGAoZJi8mWAZL793GJYazdA3wUz?cluster=devnet) |
-| Sell half the tokens held into the pool | [`5q3mZJ1p…`](https://explorer.solana.com/tx/5q3mZJ1pt8SHfVEgPDDWyUinxsE7Lsor7cXm83SLNBNwSqhiwsfXve6RKMVE4E6FSNsZJZuet9QoTduWYEAX8yHm?cluster=devnet) |
+| Create the config | [`4khSqRNz…`](https://explorer.solana.com/tx/4khSqRNzZaJBoCvytMW77nLR9aEurbYAw4RvVLNa9HUhjgey1hnhoGs1WLpaUYRvzoQG1TUqzSAaoFHcwxWdcTSW?cluster=devnet) |
+| Launch "Rattle" (RTL): the curve, its SPL mint with the program address as mint authority, and its immutable metadata | [`AMik6yfE…`](https://explorer.solana.com/tx/AMik6yfEphTmT6vY4dsVPhvXN9mpF6mbKeMCKtRv64of2osLAbs1qka9ogsD2zhkKJPBFea4Z4dM8LLk1tshHER?cluster=devnet) |
+| Buy for 0.1 SOL: 3,529,253.46 tokens minted to the buyer's token account; 0.0007 SOL to the creator, 0.0003 SOL to the platform | [`yENQXq5n…`](https://explorer.solana.com/tx/yENQXq5nVZrwxa31nfNWTFAXriXy5L9ThdDaPeoHQRP3VJQHWQZuF6CJk4L78gdzqFHAqNx7xBBJ3rF7UUNZbL9?cluster=devnet) |
+| Send a quarter to a new wallet with SPL Token itself | [`43gusZyo…`](https://explorer.solana.com/tx/43gusZyoknRzwMqc7v6ScQ775u2jcVupyduS8XsRP2B4QNENEWByhfGZRC29rMyRb3n7jxufbp4HAira4MuvDY7a?cluster=devnet) |
+| The new wallet sells them back: burned, paid the quoted SOL | [`2BKVpEUH…`](https://explorer.solana.com/tx/2BKVpEUHa4PyEXM9KRVYnu59sQPntoJdJzs2qrXuMLGPyWDVmeqN97rRMGEBwtAjzPbqN8SJF8L1Ln4jNZsKR5X5?cluster=devnet) |
+| Sell half of the rest | [`6191ogCg…`](https://explorer.solana.com/tx/6191ogCgRQJud2YGCZHM4MdwjWLc6CnDdyF697GJQZ1HeZTbWF1syp7CdQrjFBTNUNbEtWa4NMrpZH9Lywi9SRvP?cluster=devnet) |
+| Creator claims | [`jFR7CpMt…`](https://explorer.solana.com/tx/jFR7CpMtEn7zGpLwesz7wgc3A8R7NBjXYQp3fuZXE6DrvhL7xGFCpj1rLp1SW16YzuMZ3s4h1KbzcU6YR9wdZY8?cluster=devnet) |
+| Platform claims | [`28AsZnX9…`](https://explorer.solana.com/tx/28AsZnX9ZZzMQa1fMzALRRqS1DTHre14tWzHedFw6schX4nUctmXifvhFguqvZ3hYF41rwou6eXn3mqbe73QPVut?cluster=devnet) |
+| Launch with a 20% anti-sniper fee over 150 slots | [`4f19AH5f…`](https://explorer.solana.com/tx/4f19AH5frd3NNoGH9mgkNfQL1B4xCi1jGLR2tLR3AwL6LQ2M7p3DruAvPdSU3gpB7UgQGVH8naKY7V2nZ3T3Gh6J?cluster=devnet) |
+| An early buy pays 20.47%; the creator still gets only 0.7% | [`5xuG8EHu…`](https://explorer.solana.com/tx/5xuG8EHu76gJnmam1NXhbHhVQnQgQYGdvYBMDaFyXmFgv3cDkFJDnYpgyKYwUsQcULPYqK4vpuLAfTMvuebqKWan?cluster=devnet) |
+| Launch a small sale (1% of a billion tokens), so it sells out cheaply | [`4cqp3Snf…`](https://explorer.solana.com/tx/4cqp3SnfSJevFZLobBjURqE76i49BNUYJZrfQ9WEhZfVSjNb12u8TcQBVaF6nCGiRj3mAD92EsUZ2etGapswNFXS?cluster=devnet) |
+| Buy the rest: sold out, 0.0101 SOL raised | [`Q8fafSWb…`](https://explorer.solana.com/tx/Q8fafSWbGVjyBTu5caT8ce3mceFeJMZF2Se2REQSyptohfC3S49ptYhCB1VcV75JxS3MBUhmcE9RNCiPZcDrFNB?cluster=devnet) |
+| Graduate: 0.010101011 SOL and 9,900,000 tokens into a new pool, the mint authority removed; the pool opens within 9 × 10⁻⁸ of the curve's closing price | [`4PBtPqai…`](https://explorer.solana.com/tx/4PBtPqainWtZthuChmZwt2rjRkvEDYz9akv8TJYoq9w6uaJCbaCPTSGwBt2Cu5nh7JxVmd4fvKix2acNB93x9wsg?cluster=devnet) |
+| Buy from the pool for 0.002 SOL | [`cHxbD2ME…`](https://explorer.solana.com/tx/cHxbD2MEd7BwwUAZ8giXrRKN62a29ySKG5bzFkj7xPDRF2yWjTafp21ifCfHLKCqyiewGCJ8vwhn8UXqxtZ3Qg7?cluster=devnet) |
+| Sell half the tokens held into the pool | [`2F2QWetz…`](https://explorer.solana.com/tx/2F2QWetzGnSX8xsakRhdjiysSv3qyTrkyVTCLu79q4e561muFnWE6ecRZUaYsDv7CD53JbKTEfdd3VB6ZEeGhiWT?cluster=devnet) |
 
 After each step the script checks that the curve's and the pool's books
 balance, that the mint's supply equals the tokens sold (and, once
@@ -202,6 +211,18 @@ In development, on devnet only; never deployed to mainnet. Not audited:
 contracts in the source have not yet been checked by Rattle's prover. Both
 programs' upgrade authority is a single devnet key; it must become a
 multisig (or the programs immutable) before any mainnet use.
+
+### Building and upgrading
+
+```console
+cd tests && cargo run --release --example build    # target/deploy/{launchpad,pool}.so
+cd ../app && KEYPAIR=payer.json node scripts/upgrade.mjs <program-id> ../target/deploy/launchpad.so
+```
+
+[`app/scripts/upgrade.mjs`](app/scripts/upgrade.mjs) upgrades a program in
+place with the upgradeable loader (buffer, extend if needed, upgrade) and
+then checks the deployed bytes against the file. If a run stops halfway,
+`--close-buffers` returns the SOL held by its buffer.
 
 ### End-to-end test in a browser
 

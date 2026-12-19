@@ -10,7 +10,10 @@ import {
 import { Buffer } from "buffer";
 
 export const PROGRAM_ID = new PublicKey("Aaae9YegJgeWkEDgeTiZinYLqcp1TX1e4RQKSt1ZYoiu");
-export const CONFIG = new PublicKey("CC8bRfHxuPmB2xy3r1TLb9GgYqo23hL7FyDAzRDKSMp9");
+/** The platform's config: the one config there is, at the program address for ("config"). */
+export const CONFIG = PublicKey.findProgramAddressSync([Buffer.from("config")], PROGRAM_ID)[0];
+/** The config launches used before the config was pinned; their fees are still claimed through it. */
+export const OLD_CONFIG = new PublicKey("CC8bRfHxuPmB2xy3r1TLb9GgYqo23hL7FyDAzRDKSMp9");
 export const POOL_PROGRAM_ID = new PublicKey("CTwqqteERsMoPD4v4UDi1ZQyaRcve4wvrJpCUD99aPk8");
 export const METADATA_PROGRAM_ID = new PublicKey("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s");
 export const CONFIG_SIZE = 96;
@@ -285,14 +288,17 @@ function configData(tag, platformBps, maxCreatorBps, recipient) {
   return data;
 }
 
-/** Creates the platform's config: { tx, signers, config }. */
-export async function initConfigTx(conn, admin, platformBps, maxCreatorBps, recipient, configKp) {
-  const lamports = await conn.getMinimumBalanceForRentExemption(CONFIG_SIZE);
-  const create = SystemProgram.createAccount({
-    fromPubkey: admin, newAccountPubkey: configKp.publicKey, lamports, space: CONFIG_SIZE, programId: PROGRAM_ID,
-  });
-  const tx = new Transaction().add(create, ix([w(configKp.publicKey, true), r(admin, true)], configData(0, platformBps, maxCreatorBps, recipient)));
-  return { tx, signers: [configKp], config: configKp.publicKey };
+/**
+ * Creates the platform's config at CONFIG: { tx, signers, config }. Only the
+ * platform admin compiled into the program may; it pays the rent.
+ */
+export async function initConfigTx(conn, admin, platformBps, maxCreatorBps, recipient) {
+  const lamports = BigInt(await conn.getMinimumBalanceForRentExemption(CONFIG_SIZE));
+  const data = new Uint8Array(64);
+  data.set(configData(0, platformBps, maxCreatorBps, recipient));
+  data.set(words(lamports), 56);
+  const tx = new Transaction().add(ix([w(CONFIG), w(admin, true), r(SystemProgram.programId)], data));
+  return { tx, signers: [], config: CONFIG };
 }
 
 /** Changes the config's fees or recipient; only its admin can. */

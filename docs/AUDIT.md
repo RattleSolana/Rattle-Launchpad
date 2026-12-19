@@ -112,7 +112,12 @@ that nothing changed afterwards.
 
 ## Trust model
 
-* **Config admin.** Can change a config's platform fee (≤ 5%), the most a
+* **Platform admin.** A key compiled into the launchpad
+  (`platform_admin()`, the devnet payer key today). Only it can create the
+  config, which lives at the program address for ("config"); there is no
+  other config a launch may name. It must become a multisig before any
+  mainnet use.
+* **Config admin.** Can change the config's platform fee (≤ 5%), the most a
   creator may charge (≤ 5%) and the fee recipient. Changes apply to new
   launches only. The admin can't touch a curve's SOL, tokens, fees owed to
   creators, or any pool.
@@ -130,6 +135,22 @@ that nothing changed afterwards.
   must be stated where users can see it.
 * **Token Metadata program.** Trusted to create the metadata as asked. Its
   id is fixed in the launchpad.
+
+## Review findings and fixes
+
+An adversarial review of `launchpad.rt` and `pool.rt` (account checks,
+substitution, parsing, arithmetic, lamports, fees, graduation, the pool)
+found no critical or high issues, and five others. For each, a test first
+reproduced the attack on the old program and failed; it passes on the fix.
+Both programs were then upgraded in place on devnet.
+
+| # | Severity | Finding | Fix | Test |
+|---|---|---|---|---|
+| R1 | Medium | `launch` accepted any config the program owned, and anyone could create one, so a creator could launch under their own config (no platform fee, themselves as recipient) and collect the anti-sniper fee early buyers paid. The test reproduced a creator taking 5 SOL of a 10 SOL buy. F2's claim was false until this fix. | One config, at the program address for ("config"), created only by the platform admin compiled into the program; `launch` requires it. (544e3eb) | `a_creator_cannot_launch_under_their_own_config`, `attacks_are_refused` |
+| R2 | Low | SOL sent to a mint's address before its launch made CreateAccount fail, so anyone who saw a curve's key first could block that launch for good. | `create_at_address`: if the address already holds SOL, top it up, then Allocate and Assign, signed by its seeds. Used for the mint and the config. (847b3bf) | `a_prefunded_mint_address_does_not_block_a_launch` |
+| R3 | Low | The pool takes whatever its vault holds, so whoever graduated a curve could put tokens in the vault first and open the pool below the curve's closing price (the test saw 1,000 extra tokens go in). | `graduate` refuses a vault that isn't empty (error 26). (c94f700) | `graduation_refuses_a_vault_with_tokens_in_it` |
+| R4 | Info | The pool didn't check its vault's delegate, close authority or state. Not exploitable while reserves can't reach zero. | `create` requires no delegate, no close authority, and an initialized account that isn't frozen (error 26). (a26e058) | `a_pool_vault_must_be_a_plain_token_account` |
+| R5 | Info | After a call resized an account (the mint, at launch), the helpers found the next account's header from the new length; the only value read from there was the rent epoch passed on in later calls, which the runtime ignores. | Walk the input by each account's original length, recorded in its header padding, as `lib/cpi.rt` in Rattle-Svm does. No test can observe it, since the runtime ignores that field. (971e88d) | the whole suite, unchanged |
 
 ## Known limitations
 

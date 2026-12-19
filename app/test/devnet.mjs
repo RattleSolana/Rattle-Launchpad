@@ -5,7 +5,7 @@
 // swaps both ways there, checking each step against the page's quotes, the
 // token accounts and the books.
 //
-//   KEYPAIR=payer.json CONFIG_KEYPAIR=config.json npm run devnet
+//   KEYPAIR=payer.json npm run devnet
 
 import { readFileSync } from "node:fs";
 import { Connection, Keypair, SystemProgram, Transaction, TransactionInstruction, sendAndConfirmTransaction } from "@solana/web3.js";
@@ -28,9 +28,7 @@ const tokenAmount = async (account) => {
 
 let config = await lp.fetchConfig(conn);
 if (!config) {
-  const configKp = load(process.env.CONFIG_KEYPAIR);
-  assert(configKp.publicKey.equals(lp.CONFIG), "the config keypair matches launchpad.js");
-  console.log("config", link(await send(await lp.initConfigTx(conn, payer.publicKey, 30n, 200n, payer.publicKey, configKp))));
+  console.log("config", lp.CONFIG.toBase58(), link(await send(await lp.initConfigTx(conn, payer.publicKey, 30n, 200n, payer.publicKey))));
   config = await lp.fetchConfig(conn);
 }
 assert(config.recipient.equals(payer.publicKey), "this keypair is the fee recipient");

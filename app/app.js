@@ -80,10 +80,10 @@ async function connect() {
 
 /** Signs with the wallet, then with any new accounts' keypairs, and sends. */
 async function send({ tx, signers }, what) {
-  const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash();
-  tx.feePayer = wallet.publicKey;
-  tx.recentBlockhash = blockhash;
   try {
+    const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash();
+    tx.feePayer = wallet.publicKey;
+    tx.recentBlockhash = blockhash;
     const signed = await wallet.signTransaction(tx);
     if (signers.length) signed.partialSign(...signers);
     const sig = await conn.sendRawTransaction(signed.serialize());
@@ -269,7 +269,7 @@ async function showDetail(key) {
   const me = wallet?.publicKey;
   $("claim-creator").hidden = !(me && c.creator.equals(me));
   $("claim-creator").disabled = c.creatorFees === 0n;
-  $("claim-platform").hidden = !(me && config && config.recipient.equals(me) && c.config.equals(lp.CONFIG));
+  $("claim-platform").hidden = !(me && config && config.recipient.equals(me) && (c.config.equals(lp.CONFIG) || c.config.equals(lp.OLD_CONFIG)));
   $("claim-platform").disabled = c.platformFees === 0n;
   updateQuote();
   if (!$("detail").open) $("detail").showModal();
@@ -363,7 +363,7 @@ async function claim(which) {
   button.disabled = true;
   const built = which === "creator"
     ? lp.claimCreatorFeesTx(wallet.publicKey, open.key)
-    : lp.claimPlatformFeesTx(wallet.publicKey, open.key);
+    : lp.claimPlatformFeesTx(wallet.publicKey, open.key, open.config);
   await send(built, which === "creator" ? "Claim creator fees" : "Claim platform fees");
   await showDetail(open.key);
 }
