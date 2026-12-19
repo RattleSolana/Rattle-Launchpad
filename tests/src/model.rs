@@ -122,6 +122,10 @@ pub struct Cpmm {
 pub const GRADUATE_CPMM: u64 = 64;
 pub const BURN_LP: u64 = 128;
 pub const CPMM_INDEX_SHIFT: u64 = 32;
+/// Slots a CPMM launch waits sold out before it may graduate into pool v3 (review M-1).
+pub const CPMM_FALLBACK_SLOTS: u64 = 216_000;
+/// Pool v3's fee for a config without one (a CPMM config's fallback).
+pub const FALLBACK_POOL_FEE_BPS: u64 = 25;
 
 impl ConfigParams {
     /// The 20 numbers of create_config, in order, before the segments.
@@ -353,6 +357,8 @@ pub struct Curve {
     pub holder_fees: u64,
     /// Tokens staked but not yet active (in the holder vault, earning nothing).
     pub holder_inactive: u64,
+    /// The slot the sale sold out in.
+    pub sold_out_slot: u64,
 }
 
 /// A staker's position: `("holder", curve, owner)`.
@@ -540,6 +546,7 @@ impl Curve {
         }
         if buy && self.sold == c.sale_amount {
             self.state = 1;
+            self.sold_out_slot = now;
         }
         Ok(Trade { tokens, quote, fee, holder, creator, referral, platform, rate, fee_in_base })
     }
@@ -640,7 +647,9 @@ impl Curve {
             2 => return Err(Error::AlreadyGraduated),
             _ => {}
         }
-        if c.p.cpmm.is_some() != cpmm {
+        // A CPMM launch goes into pool v3 only after the fallback wait.
+        let fallback = c.p.cpmm.is_some() && !cpmm && now >= self.sold_out_slot + CPMM_FALLBACK_SLOTS;
+        if c.p.cpmm.is_some() != cpmm && !fallback {
             return Err(Error::WrongConfig);
         }
         let migration_fee = bps_down(c.threshold, c.p.migration_fee_bps);

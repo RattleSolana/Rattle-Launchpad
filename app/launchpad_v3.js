@@ -188,7 +188,7 @@ export function decodeCurve(data, address) {
     graduationSlot: u64(data, 200), vestClaimed: u64(data, 208), pool: key(data, 248),
     creatorBaseFees: u64(data, 280), platformBaseFees: u64(data, 288),
     sourceSha256: data.slice(296, 328),
-    holderAcc: (u64(data, 336) << 64n) | u64(data, 328), holderStaked: u64(data, 344), holderFees: u64(data, 352), holderInactive: u64(data, 368),
+    holderAcc: (u64(data, 336) << 64n) | u64(data, 328), holderStaked: u64(data, 344), holderFees: u64(data, 352), holderInactive: u64(data, 368), soldOutSlot: u64(data, 376),
   };
 }
 
@@ -720,7 +720,8 @@ const lt = (a, b) => { const x = a.toBytes(), y = b.toBytes(); for (let i = 0; i
 export function cpmmKeys(l, quoteMint, index) {
   const ammConfig = pda([enc("amm_config"), u16be(index)], CPMM_PROGRAM_ID);
   const [mint0, mint1] = lt(l.mint, quoteMint) ? [l.mint, quoteMint] : [quoteMint, l.mint];
-  const pool = pda([enc("pool"), ammConfig.toBytes(), mint0.toBytes(), mint1.toBytes()], CPMM_PROGRAM_ID);
+  // The launch's own pool-state address, which only the launchpad can sign for (review C-1).
+  const pool = pda([enc("cpmm_pool"), l.curve.toBytes()], PROGRAM_ID);
   const lpMint = pda([enc("pool_lp_mint"), pool.toBytes()], CPMM_PROGRAM_ID);
   return {
     ammConfig, pool, lpMint, mint0, mint1,
@@ -752,7 +753,7 @@ export function graduateCpmmTx(l, config, payer) {
 }
 
 /** claim_cpmm_fees (anyone): creates the curve authority's two associated accounts if needed (the caller pays), then collects. */
-export function claimCpmmFeesTx(l, config, payer) {
+export function claimCpmmFeesTx(l, config, payer, sweepOnly = false) {
   const k = cpmmKeys(l, config.quoteMint, config.cpmmIndex);
   return new Transaction().add(
     ComputeBudgetProgram.setComputeUnitLimit({ units: 300_000 }),
@@ -762,7 +763,7 @@ export function claimCpmmFeesTx(l, config, payer) {
       w(l.curve), r(config.address), w(l.authority), w(l.baseVault), w(l.quoteVault), r(l.mint), r(config.quoteMint),
       r(TOKEN_PROGRAM_ID), r(SystemProgram.programId), r(CPMM_PROGRAM_ID), r(k.authority), w(k.pool), r(k.ammConfig),
       w(k.vault0), w(k.vault1), w(ata(l.authority, l.mint)), w(ata(l.authority, config.quoteMint)), r(ATA_PROGRAM_ID), r(k.feeShare),
-    ], bytes(18)));
+    ], sweepOnly ? bytes(18, 1) : bytes(18)));
 }
 
 /** The pool on Raydium's site (devnet). */

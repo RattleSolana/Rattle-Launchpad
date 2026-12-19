@@ -217,6 +217,7 @@ fn read_curve(d: &[u8]) -> model::Curve {
         holder_staked: u64_at(d, 344),
         holder_fees: u64_at(d, 352),
         holder_inactive: u64_at(d, 368),
+        sold_out_slot: u64_at(d, 376),
     }
 }
 
@@ -2883,7 +2884,8 @@ struct CpmmKeys {
 fn cpmm_keys(l: &Launch, quote_mint: &Address, index: u16) -> CpmmKeys {
     let amm_config = amm_config_address(index);
     let (mint0, mint1) = if l.mint.as_ref() < quote_mint.as_ref() { (l.mint, *quote_mint) } else { (*quote_mint, l.mint) };
-    let pool = pda(&[b"pool", amm_config.as_ref(), mint0.as_ref(), mint1.as_ref()], &cpmm_id());
+    // The launch's own pool-state address (review C-1), not CPMM's canonical one.
+    let pool = pda(&[b"cpmm_pool", l.curve.as_ref()], &launchpad_id());
     let lp_mint = pda(&[b"pool_lp_mint", pool.as_ref()], &cpmm_id());
     CpmmKeys {
         amm_config,
@@ -3316,4 +3318,157 @@ fn cpmm_fee_claims_refuse_every_substitution() {
     let l4 = env.launch(&own, &creator, 0);
     let k4 = cpmm_keys(&l4, &q, 0);
     expect_code(env.send(&[env.claim_cpmm_fees_ix(&l4, &k4)], &[&anyone]), WRONG_CONFIG, "an own-pool launch");
+}
+
+// ------------------------------------------------- CPMM review (C-1, H-1, M-1, L-1)
+
+/// CPMM's canonical pool for the launch's mints on AmmConfig 0 ("pool",
+/// amm_config, mint0, mint1): the address anyone can create a pool at.
+fn canonical_cpmm_pool(l: &Launch, quote_mint: &Address) -> (Address, Address, Address, Address, Address, Address, Address) {
+    let amm_config = amm_config_address(0);
+    let (mint0, mint1) = if l.mint.as_ref() < quote_mint.as_ref() { (l.mint, *quote_mint) } else { (*quote_mint, l.mint) };
+    let pool = pda(&[b"pool", amm_config.as_ref(), mint0.as_ref(), mint1.as_ref()], &cpmm_id());
+    let lp_mint = pda(&[b"pool_lp_mint", pool.as_ref()], &cpmm_id());
+    let vault0 = pda(&[b"pool_vault", pool.as_ref(), mint0.as_ref()], &cpmm_id());
+    let vault1 = pda(&[b"pool_vault", pool.as_ref(), mint1.as_ref()], &cpmm_id());
+    let observation = pda(&[b"observation", pool.as_ref()], &cpmm_id());
+    (pool, mint0, mint1, lp_mint, vault0, vault1, observation)
+}
+
+/// A plain wallet's initialize_v2 at CPMM's canonical address for these mints.
+fn attacker_initialize(l: &Launch, quote_mint: &Address, creator: &Address, from0: &Address, from1: &Address, amount: u64) -> Instruction {
+    let (pool, mint0, mint1, lp_mint, vault0, vault1, observation) = canonical_cpmm_pool(l, quote_mint);
+    let mut data = vec![67, 153, 175, 39, 218, 16, 38, 32];
+    for v in [amount, amount, 0] {
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    data.extend_from_slice(&[1, 0]);
+    ix(cpmm_id(), data, vec![
+        AccountMeta::new(*creator, true),
+        AccountMeta::new_readonly(amm_config_address(0), false),
+        AccountMeta::new_readonly(pda(&[b"vault_and_lp_mint_auth_seed"], &cpmm_id()), false),
+        AccountMeta::new(pool, false),
+        AccountMeta::new_readonly(mint0, false),
+        AccountMeta::new_readonly(mint1, false),
+        AccountMeta::new(lp_mint, false),
+        AccountMeta::new(*from0, false),
+        AccountMeta::new(*from1, false),
+        AccountMeta::new(ata(creator, &lp_mint), false),
+        AccountMeta::new(vault0, false),
+        AccountMeta::new(vault1, false),
+        AccountMeta::new(cpmm_fee_receiver(), false),
+        AccountMeta::new(observation, false),
+        AccountMeta::new_readonly(token_program(), false),
+        AccountMeta::new_readonly(token_program(), false),
+        AccountMeta::new_readonly(token_program(), false),
+        AccountMeta::new_readonly(ata_program(), false),
+        AccountMeta::new_readonly(system_program(), false),
+    ])
+}
+
+/// Review C-1: someone holding a little of the launch's token creates
+/// CPMM's canonical pool for its mints before graduation (0.15 SOL).
+/// Graduation must still work.
+#[test]
+fn a_pool_created_first_at_cpmms_canonical_address_does_not_block_graduation() {
+    let mut env = Env::new();
+    let config = env.config(&cpmm_params(0, false));
+    let creator = env.user();
+    let l = env.launch(&config, &creator, 0);
+    let t = env.trader(&l, 1 << 62);
+    env.trade(&l, Kind::BuyExactIn, &t, 1_000_000_000, 0, None).unwrap();
+    // The attacker: a little of each token, then the canonical pool.
+    let attacker = env.user();
+    let q = env.quote_mint;
+    let (_, mint0, _, _, _, _, _) = canonical_cpmm_pool(&l, &q);
+    let a_base = env.token_account(&l.mint, &attacker.pubkey(), 0);
+    env.send(&[spl_transfer(&t.base, &a_base, &t.kp.pubkey(), 1_000_000)], &[&t.kp]).unwrap();
+    let a_quote = env.token_account(&q, &attacker.pubkey(), 1_000_000);
+    let (from0, from1) = if mint0 == l.mint { (a_base, a_quote) } else { (a_quote, a_base) };
+    env.send(&[attacker_initialize(&l, &q, &attacker.pubkey(), &from0, &from1, 1_000_000)], &[&attacker]).unwrap();
+    sell_out(&mut env, &l, &t);
+    let left = env.token_account(&l.mint, &env.leftover.pubkey(), 0);
+    let k = cpmm_keys(&l, &q, 0);
+    let payer = env.user();
+    let ix = env.graduate_cpmm_ix(&l, &payer.pubkey(), &left, &k);
+    env.send(&[ix], &[&payer]).unwrap();
+    assert_eq!(env.curve(&l).state, 2, "graduated despite the pool created first");
+}
+
+/// Review H-1: with a wrapped-SOL quote, SOL sent to the future quote
+/// vault's address before graduation ends up counted in the vault.
+/// Graduation must still work, and the pool must hold at least its quote.
+#[test]
+fn sol_sent_to_cpmms_future_quote_vault_does_not_block_graduation() {
+    let mut env = Env::native();
+    let config = env.config(&cpmm_params(0, false));
+    let (l, k, left) = env.sold_out_cpmm_launch(&config, 0);
+    let quote_vault = if k.mint0 == native_mint() { k.vault0 } else { k.vault1 };
+    let donor = env.user();
+    env.send(&[transfer(&donor.pubkey(), &quote_vault, 1_000_000_000)], &[&donor]).unwrap();
+    let payer = env.user();
+    let ix = env.graduate_cpmm_ix(&l, &payer.pubkey(), &left, &k);
+    env.send(&[ix], &[&payer]).unwrap();
+    let c = Config::new(cpmm_params(0, false)).unwrap();
+    let pool_quote = c.threshold - c.threshold * 200 / 10_000;
+    assert!(env.amount(&quote_vault) >= pool_quote, "the pool holds at least its quote");
+}
+
+/// Review M-1: if CPMM graduation becomes impossible (Raydium disables
+/// pool creation, raises its fee, changes its program), a CPMM launch can
+/// still graduate: into pool v3, once it has waited a day sold out, at
+/// 0.25%. Not before.
+#[test]
+fn a_cpmm_launch_falls_back_to_pool_v3_after_a_day_sold_out() {
+    let mut env = Env::new();
+    let config = env.config(&cpmm_params(0, false));
+    let c = Config::new(cpmm_params(0, false)).unwrap();
+    let (l, k, left) = env.sold_out_cpmm_launch(&config, 0);
+    let mut want = env.curve(&l);
+    assert!(want.sold_out_slot > 0 && want.sold_out_slot <= env.slot(), "the sell-out slot is recorded");
+    // Raydium disables pool creation on the AmmConfig: graduate_cpmm can't run.
+    let mut amm = env.svm.get_account(&k.amm_config).unwrap();
+    amm.data[9] = 1;
+    env.svm.set_account(k.amm_config, amm).unwrap();
+    let payer = env.user();
+    expect_code(env.send(&[env.graduate_cpmm_ix(&l, &payer.pubkey(), &left, &k)], &[&payer]), WRONG_CONFIG, "pool creation disabled");
+    env.warp(216_000 - 10);
+    expect_code(env.send(&[env.graduate_ix(&l, &payer.pubkey(), &left)], &[&payer]), WRONG_CONFIG, "pool v3 before the wait");
+    assert_eq!(want.clone().graduate(&c, env.slot()).unwrap_err(), model::Error::WrongConfig);
+    env.warp(20);
+    let g = want.graduate(&c, env.slot()).unwrap();
+    env.send(&[env.graduate_ix(&l, &payer.pubkey(), &left)], &[&payer]).unwrap();
+    let pool = read_pool(&env.data(&l.pool().pool));
+    assert_eq!((pool.quote, pool.base, pool.fee_bps), (g.pool_quote, g.pool_tokens, 25), "pool v3 with the pool's amounts, at 0.25%");
+    let got = env.curve(&l);
+    assert_eq!((got.state, got.creator_fees, got.platform_fees), (want.state, want.creator_fees, want.platform_fees), "the books match the model");
+    expect_code(env.send(&[env.graduate_cpmm_ix(&l, &payer.pubkey(), &left, &k)], &[&payer]), ALREADY_GRADUATED, "then not into CPMM");
+}
+
+/// Review L-1: tokens sent to the authority's associated accounts are swept
+/// in without a CPMM collect (which CPMM refuses when it owes nothing).
+#[test]
+fn claim_cpmm_fees_can_sweep_without_collecting() {
+    let mut env = Env::new();
+    let config = env.config(&cpmm_params(0, false));
+    let c = Config::new(cpmm_params(0, false)).unwrap();
+    let (l, k) = env.traded_cpmm_launch(&config, 4_000_000_000);
+    let anyone = env.user();
+    env.send(&[env.claim_cpmm_fees_ix(&l, &k)], &[&anyone]).unwrap();
+    let q = env.quote_mint;
+    let (aq, ab) = (ata(&l.authority, &q), ata(&l.authority, &l.mint));
+    env.set_token(&aq, &q, &l.authority, 7_000_000);
+    env.set_token(&ab, &l.mint, &l.authority, 3_000_000);
+    expect_code(env.send(&[env.claim_cpmm_fees_ix(&l, &k)], &[&anyone]), 6014, "collecting when CPMM owes nothing");
+    let mut sweep = env.claim_cpmm_fees_ix(&l, &k);
+    sweep.data = words(18, &[1]);
+    let mut want = env.curve(&l);
+    env.send(&[sweep.clone()], &[&anyone]).unwrap();
+    want.book_cpmm_fees(&c, 3_000_000, 7_000_000).unwrap();
+    let got = env.curve(&l);
+    assert_eq!((got.creator_fees, got.platform_fees, got.creator_base_fees, got.platform_base_fees), (want.creator_fees, want.platform_fees, want.creator_base_fees, want.platform_base_fees), "swept and booked");
+    expect_code(env.send(&[sweep.clone()], &[&anyone]), NOTHING_TO_CLAIM, "nothing left to sweep");
+    let mut bad = sweep;
+    bad.data = words(18, &[2]);
+    expect_code(env.send(&[bad], &[&anyone]), 7, "an unknown mode");
 }

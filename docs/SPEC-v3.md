@@ -141,6 +141,7 @@ The config is 344 + 16 × 32 = 856 bytes.
 | 352 | holder_fees: quote owed to stakers |
 | 360 | holder_vault_bump |
 | 368 | holder_inactive: tokens staked, not yet active |
+| 376 | sold_out_slot: the slot the sale sold out in (0 before; set by the trade that sells out) |
 | 376..384 | reserved, zero |
 
 **Source hash.** The build writes two constants into `programs/v3/ids.rt`
@@ -287,7 +288,7 @@ positions: the creator's `⌊L · lp_creator_bps / 10,000⌋` and the
 platform's (the fee recipient's) `L −` that, where `L` is the pool's
 initial liquidity. State becomes 2.
 
-## Graduation to Raydium CPMM (built and tested in LiteSVM; not deployed)
+## Graduation to Raydium CPMM (built, reviewed and fixed, tested in LiteSVM; not deployed)
 
 A config may send its launches to Raydium's CPMM (constant-product AMM)
 instead of the pool v3 program. This section is the contract for that
@@ -306,11 +307,13 @@ checked on chain 2026-12-19).**
   2,500 (0.25%, per million), creator fee 2,500 (0.25%), create-pool fee
   150,000,000 lamports (0.15 SOL), 236 bytes.
 - Create-pool fee receiver (devnet) `3oE58BKVt8KuYkGxx8zBojugnymWmBiyafWgMrnb6eYy`.
-- PDAs under CPMM: authority `("vault_and_lp_mint_auth_seed")`, pool
-  `("pool", amm_config, token0, token1)` with the mints in byte order, LP
-  mint `("pool_lp_mint", pool)`, vaults `("pool_vault", pool, mint)`,
+- PDAs under CPMM: authority `("vault_and_lp_mint_auth_seed")`, LP mint
+  `("pool_lp_mint", pool)`, vaults `("pool_vault", pool, mint)`,
   observation `("observation", pool)`, creator fee share
-  `("creator_fee_share", creator, amm_config)`.
+  `("creator_fee_share", creator, amm_config)`. CPMM's canonical pool
+  address is `("pool", amm_config, token0, token1)`, but it also accepts
+  any pool-state address that signs the call; the launchpad uses its own
+  (below).
 - `initialize_v2`, discriminator `[67,153,175,39,218,16,38,32]`
   (documented, and equal to Anchor's `sha256("global:initialize_v2")[..8]`),
   args `init_amount_0, init_amount_1, open_time` (u64) and
@@ -348,6 +351,13 @@ the entrypoint takes up to 22 accounts).
 - The curve's authority PDA `("authority", curve)` is CPMM's `creator`
   and signs with its seeds; the curve's own vaults are
   `creator_token_0/1`, so the pool's amounts move straight from them.
+- The pool state is the launchpad's PDA `("cpmm_pool", curve)`, signing
+  the call with its own seeds (two signer seed sets in the one call). Only
+  the launchpad can create a pool there, so nobody can take the address
+  first. CPMM's canonical address for the two mints, which anyone holding
+  a little of the token could create first for 0.15 SOL, would have
+  blocked graduation for good (review C-1). Anyone may still make another
+  pool for the same mints; it doesn't touch this one.
 - CPMM's creator pays the create-pool fee and rents in lamports, so the
   payer first lends the authority `create_pool_fee + 0.05 SOL` (the
   rents measured are 0.0156 SOL); after the call everything the
@@ -364,17 +374,31 @@ the entrypoint takes up to 22 accounts).
   the payer signing, writability, the mints, the CPMM, system and
   Associated Token programs, the fee receiver; the AmmConfig (owned by
   CPMM, 236 bytes, the address of the config's index, not disabled), and
-  every CPMM address (authority, pool, LP mint, both vaults, observation)
+  the pool state (the launch's own address) and every CPMM address
+  (authority, LP mint, both vaults, observation)
   and the LP account (the curve authority's associated account for the
   LP mint), each derived here rather than taken on trust. After it: CPMM's
-  vaults hold exactly the two amounts, the curve's quote and base books
-  are unchanged (the same surplus checks as `graduate`), and the LP
-  account holds LP.
+  vaults hold at least the two amounts (not exactly: a wrapped-SOL vault
+  counts lamports anyone sent its predictable address before, which would
+  otherwise fail every graduation, review H-1), the curve's quote and base
+  books are unchanged (the same surplus checks as `graduate`, which prove
+  exactly what left the curve), and the LP account holds LP.
 - The LP: CPMM mints it to the curve authority's associated account. By
   default it stays there: no launchpad instruction moves it, so the
   liquidity is locked for good. With BURN_LP the launchpad burns all of
   it in the same instruction (the LP mint's supply is then 0).
 - Compute: 128,732 units with an LP burn (about 84,000 of it CPMM's).
+
+**If CPMM graduation becomes impossible (review M-1).** Raydium controls
+CPMM: it can disable pool creation on an AmmConfig, raise its fee, or
+upgrade the program so this launchpad's call no longer fits. A sold-out
+CPMM launch would then wait with its funds in its vaults. So once a CPMM
+launch has been sold out for `CPMM_FALLBACK_SLOTS` (216,000 slots, about
+a day), `graduate` (8) accepts it too, into pool v3 with the same
+amounts; pool v3 takes 0.25% (`FALLBACK_POOL_FEE_BPS`) on it, as the
+config has no pool fee. Whichever runs first wins; the other then
+refuses (ALREADY_GRADUATED). The trust assumption that remains: for a
+day after sell-out the launch depends on CPMM working as tested.
 
 **Fees after graduation: `claim_cpmm_fees` (18).** Accounts: curve w,
 config, curve authority w, base vault w, quote vault w, mint, quote mint,
@@ -398,7 +422,10 @@ authority's quote account w, Associated Token program, creator fee share.
   (address and token account of the right mint), the fee share address.
   The curve's books are unchanged by the call (the surplus checks).
 - With nothing to collect CPMM refuses, and the call fails with its
-  error (6014).
+  error (6014). Data may add a mode word: 0 (the default) collects then
+  sweeps, 1 only sweeps what the two accounts already hold, so tokens
+  sent there are booked even when CPMM owes nothing (review L-1); other
+  modes are BAD_DATA, and a sweep of nothing is NOTHING_TO_CLAIM.
 - Compute: 72,804 units.
 
 **Model.** `Curve::graduate_cpmm` (the same amounts as `graduate`, the

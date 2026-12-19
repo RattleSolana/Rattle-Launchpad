@@ -378,6 +378,25 @@ curve's `holder_inactive` at 368, `holder_settle` (now activates), the
 holder vault's books (`held ≥ holder_staked + holder_inactive`), the
 claim that only activates, and the relative minimum in the trade's split.
 
+## Raydium CPMM graduation review (independent, focused)
+
+An independent review of `graduate_cpmm` and `claim_cpmm_fees` at
+`004ce96` (before any devnet deployment), run with the real CPMM program
+dumped from devnet. Each finding is fixed with a VM test against that
+program; C-1 and H-1's tests failed on `004ce96` (C-1: CPMM's "already in
+use", custom 0; H-1: ACCOUNTING, 16).
+
+| # | Finding | Severity | Fix | Test |
+|---|---|---|---|---|
+| C-1 | Anyone holding a little of the launch's token could create CPMM's canonical pool for its two mints (`("pool", amm_config, mint0, mint1)`, 0.15 SOL) before graduation: `graduate_cpmm` then failed (the address in use) and `graduate` refused the CPMM config, so the curve stayed sold out for good with everything it raised | Critical | The pool state is the launchpad's own PDA `("cpmm_pool", curve)`, passed to CPMM as a signer and signed with its seeds (CPMM accepts any signed pool state); LP mint, vaults and observation follow from it | `a_pool_created_first_at_cpmms_canonical_address_does_not_block_graduation` |
+| H-1 | With a wrapped-SOL quote, SOL sent to CPMM's future quote vault address (predictable, also after C-1's fix) is counted in the vault once CPMM makes it a token account, so the exact-equality check after the call failed every graduation | High | The vaults must hold at least their amounts; what left the curve is proved exactly by the surplus checks | `sol_sent_to_cpmms_future_quote_vault_does_not_block_graduation` |
+| M-1 | Raydium can make CPMM graduation impossible (disable pool creation, raise the fee, change the program, the AmmConfig size or the fee receiver), stranding sold-out launches | Medium | The curve records `sold_out_slot`; after 216,000 slots (about a day) sold out, `graduate` takes a CPMM launch into pool v3 with the same amounts, at 0.25% (pool v3 uses that when a config's pool fee is 0). The day of dependence on CPMM is documented (SPEC-v3) | `a_cpmm_launch_falls_back_to_pool_v3_after_a_day_sold_out` (pool creation disabled: refused before the wait, pool v3 after it); `cpmm_launches_fall_back_to_pool_v3_after_the_wait` (model) |
+| L-1 | `claim_cpmm_fees` fails (CPMM's 6014) when CPMM owes nothing, so tokens sent straight to the authority's accounts waited for the next CPMM fee | Low | A sweep-only mode (data word 1) books what the accounts hold without a CPMM call; the page uses it when they hold anything | `claim_cpmm_fees_can_sweep_without_collecting` |
+| I-1 | The instructions use up to about 135,000 compute units | Info | The client sets limits (400,000 for graduation, 300,000 for the collect) | — |
+
+The fallback changes pool v3 (`pool.rt`: the 0.25% for a config without a
+pool fee), so deploying this needs both programs upgraded.
+
 ## Trust model and known limitations
 
 * **The upgrade authority can change everything.** Both v3 programs are

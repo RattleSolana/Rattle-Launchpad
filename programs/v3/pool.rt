@@ -478,7 +478,12 @@ fn open(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     p.quote = quote;
     p.base = base;
     p.shares = l;
+    // A CPMM config has no pool fee: its launches come here only after the
+    // CPMM fallback wait (launchpad review M-1), at 0.25%.
     p.fee_bps = cfg.pool_fee_bps;
+    if p.fee_bps == 0 {
+        p.fee_bps = FALLBACK_POOL_FEE_BPS;
+    }
     p.magic = POOL_MAGIC;
     if token_amount(quote_vault) != quote_before + quote || token_amount(base_vault) != base_before + base {
         return ACCOUNTING;

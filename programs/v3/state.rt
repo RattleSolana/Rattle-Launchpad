@@ -96,6 +96,9 @@ pub struct Curve {
     holder_fees: u64,
     holder_vault_bump: u64,
     holder_inactive: u64,
+    // The slot the sale sold out in (0 before; curves sold out before this
+    // field existed read 0).
+    sold_out_slot: u64,
 }
 
 pub const CURVE_SIZE: u64 = 384;
@@ -122,6 +125,12 @@ pub fn holder_share_bps(fee_mode: u64) -> u64 {
 pub const GRADUATE_CPMM: u64 = 64;
 pub const BURN_LP: u64 = 128;
 pub const CPMM_INDEX_SHIFT: u64 = 32;
+/// A CPMM launch sold out this many slots ago (about a day) may graduate
+/// into pool v3 instead, if CPMM graduation hasn't happened (review M-1).
+pub const CPMM_FALLBACK_SLOTS: u64 = 216_000;
+/// Pool v3's fee for such a launch, whose config has no pool fee (0.25%,
+/// CPMM AmmConfig 0's).
+pub const FALLBACK_POOL_FEE_BPS: u64 = 25;
 pub const MAX_HOLDER_SHARE_BPS: u64 = 5_000;
 /// No holder share is taken while fewer tokens than MIN_STAKED, or than
 /// MIN_STAKE_BPS of the sale, are staked and active (review H-2).

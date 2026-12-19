@@ -54,7 +54,7 @@
 //!        quote mint, leftover account w, token, system, cpmm program, amm config,
 //!        cpmm authority, pool state w, lp mint w, lp account w, pool vault 0 w,
 //!        pool vault 1 w, create-pool fee receiver w, observation w, associated token program]
-//!  18 claim_cpmm_fees()
+//!  18 claim_cpmm_fees([mode]: 0 collect and sweep, 1 sweep only)
 //!       [curve w, config, authority w, base vault w, quote vault w, mint, quote mint,
 //!        token, system, cpmm program, cpmm authority, pool state w, amm config,
 //!        pool vault 0 w, pool vault 1 w, authority's base account w,
@@ -894,6 +894,7 @@ fn trade_core(
         }
         if new_sold == cfg.sale_amount {
             cur.state = SOLD;
+            cur.sold_out_slot = slot();
             log("sold out");
         }
     } else if buy {
@@ -911,6 +912,7 @@ fn trade_core(
         }
         if new_sold == cfg.sale_amount {
             cur.state = SOLD;
+            cur.sold_out_slot = slot();
             log("sold out");
         }
     } else {
@@ -1170,8 +1172,10 @@ fn graduate(input: u64, data_len: u64, program_id: u64) -> u64 {
     if cur.state == GRADUATED {
         return ALREADY_GRADUATED;
     }
-    // A CPMM config's launches graduate with graduate_cpmm only.
-    if cfg.fee_mode & GRADUATE_CPMM != 0 {
+    // A CPMM config's launches graduate with graduate_cpmm; into pool v3
+    // only once they have waited CPMM_FALLBACK_SLOTS sold out, in case
+    // CPMM graduation has become impossible (review M-1).
+    if cfg.fee_mode & GRADUATE_CPMM != 0 && slot() < cur.sold_out_slot + CPMM_FALLBACK_SLOTS {
         return WRONG_CONFIG;
     }
     if !signer(payer) {
@@ -1294,6 +1298,8 @@ const AMM_CONFIG_CREATE_POOL_FEE: u64 = 36;
 const AMM_CONFIG_SIZE: u64 = 236;
 /// Scratch for the AmmConfig index's two big-endian bytes.
 const CPMM_INDEX_BYTES: u64 = SCRATCH + 1024;
+/// Scratch for the bump of the pool state's address.
+const CPMM_POOL_BUMP: u64 = SCRATCH + 1032;
 
 /// Whether the 32 bytes at `a` sort before those at `b` (CPMM orders a
 /// pool's mints so).
@@ -1433,14 +1439,16 @@ fn graduate_cpmm(input: u64, data_len: u64, program_id: u64) -> u64 {
         return WRONG_CONFIG;
     }
     let create_pool_fee = load_u64(amm_config + ACC_DATA + AMM_CONFIG_CREATE_POOL_FEE);
-    // The pool and its LP mint, derived here.
-    cpi_seed(0, "pool".as_ptr(), 4);
-    cpi_seed(1, amm_config + ACC_KEY, 32);
-    cpi_seed(2, mint_0 + ACC_KEY, 32);
-    cpi_seed(3, mint_1 + ACC_KEY, 32);
-    if !is_found_address(pool, 4, cpmm_program_id()) {
+    // The pool state is this launch's own address ("cpmm_pool", curve),
+    // which only this program can sign for, not CPMM's canonical address
+    // for the two mints, which anyone could take first (review C-1). Its
+    // LP mint, vaults and observation follow from it.
+    cpi_seed(0, "cpmm_pool".as_ptr(), 9);
+    cpi_seed(1, curve + ACC_KEY, 32);
+    if !is_found_address(pool, 2, program_id) {
         return WRONG_ADDRESS;
     }
+    store_u8(CPMM_POOL_BUMP, load_u8(CPI_BUMP));
     cpi_seed(0, "pool_lp_mint".as_ptr(), 12);
     cpi_seed(1, pool + ACC_KEY, 32);
     if !is_found_address(lp_mint, 2, cpmm_program_id()) {
@@ -1504,7 +1512,7 @@ fn graduate_cpmm(input: u64, data_len: u64, program_id: u64) -> u64 {
     cpi_meta(0, authority + ACC_KEY, true, true);
     cpi_meta(1, amm_config + ACC_KEY, false, false);
     cpi_meta(2, cpmm_authority + ACC_KEY, false, false);
-    cpi_meta(3, pool + ACC_KEY, true, false);
+    cpi_meta(3, pool + ACC_KEY, true, true);
     cpi_meta(4, mint_0 + ACC_KEY, false, false);
     cpi_meta(5, mint_1 + ACC_KEY, false, false);
     cpi_meta(6, lp_mint + ACC_KEY, true, false);
@@ -1538,8 +1546,21 @@ fn graduate_cpmm(input: u64, data_len: u64, program_id: u64) -> u64 {
     cpi_info(15, ata_program);
     cpi_info(16, system);
     cpi_info(17, cpmm);
+    // Two signers: the authority (seeds 0..3) and the pool state (3..6).
     authority_seeds(curve);
-    if cpi_call(cpmm + ACC_KEY, 19, 34, 18, 3) != 0 {
+    cpi_seed(3, "cpmm_pool".as_ptr(), 9);
+    cpi_seed(4, curve + ACC_KEY, 32);
+    cpi_seed(5, CPMM_POOL_BUMP, 1);
+    store_u64(CPI_SIGNERS, CPI_SEEDS);
+    store_u64(CPI_SIGNERS + 8, 3);
+    store_u64(CPI_SIGNERS + 16, CPI_SEEDS + 48);
+    store_u64(CPI_SIGNERS + 24, 3);
+    store_u64(CPI_IX, cpmm + ACC_KEY);
+    store_u64(CPI_IX + 8, CPI_METAS);
+    store_u64(CPI_IX + 16, 19);
+    store_u64(CPI_IX + 24, CPI_DATA);
+    store_u64(CPI_IX + 32, 34);
+    if invoke_signed(CPI_IX, CPI_INFOS, 18, CPI_SIGNERS, 2) != 0 {
         return CALL_FAILED;
     }
     // What CPMM didn't spend goes back to the caller: all the authority
@@ -1550,8 +1571,10 @@ fn graduate_cpmm(input: u64, data_len: u64, program_id: u64) -> u64 {
     if back > 0 && system_transfer(system, authority, payer, back, 3) != 0 {
         return CALL_FAILED;
     }
-    // CPMM took exactly the pool's amounts, into the pool's vaults.
-    if token_amount(pool_vault_0) != amount_0 || token_amount(pool_vault_1) != amount_1 {
+    // The pool's vaults hold at least the pool's amounts: a wrapped-SOL
+    // vault counts lamports anyone sent its address before (review H-1).
+    // What left the curve is proved exactly by the surplus checks below.
+    if token_amount(pool_vault_0) < amount_0 || token_amount(pool_vault_1) < amount_1 {
         return ACCOUNTING;
     }
     if base_surplus(base_vault, cfg.vest_amount + leftover + base_fees_owed(curve + ACC_DATA)) != base_before {
@@ -1634,12 +1657,23 @@ fn is_authority_ata(acc: u64, authority: u64, mint: u64) -> bool {
 /// (anyone can create them); this moves all they hold into the curve's
 /// vaults and books it as fees, split by `lp_creator_bps`, claimed with the
 /// usual fee claims.
-fn claim_cpmm_fees(input: u64, data_len: u64, program_id: u64) -> u64 {
+fn claim_cpmm_fees(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     if load_u64(input) != 19 {
         return WRONG_ACCOUNT_COUNT;
     }
-    if data_len != 8 {
+    // Data: the tag, then optionally a mode: 0 (the default) collects from
+    // CPMM first; 1 only sweeps what the accounts already hold, for when
+    // CPMM owes nothing (it then refuses a collect) (review L-1).
+    if data_len != 8 && data_len != 16 {
         return BAD_DATA;
+    }
+    let mut sweep_only = false;
+    if data_len == 16 {
+        let mode = load_u64(data + 8);
+        if mode > 1 {
+            return BAD_DATA;
+        }
+        sweep_only = mode == 1;
     }
     let curve = account(input, 0);
     let config = account(input, 1);
@@ -1724,6 +1758,7 @@ fn claim_cpmm_fees(input: u64, data_len: u64, program_id: u64) -> u64 {
     }
 
     // collect_creator_fee, signed by the authority (the pool's creator).
+    if !sweep_only {
     store_u64(CPI_DATA, CPMM_COLLECT_CREATOR_FEE);
     cpi_meta(0, authority + ACC_KEY, true, true);
     cpi_meta(1, cpmm_authority + ACC_KEY, false, false);
@@ -1758,6 +1793,7 @@ fn claim_cpmm_fees(input: u64, data_len: u64, program_id: u64) -> u64 {
     authority_seeds(curve);
     if cpi_call(cpmm + ACC_KEY, 15, 8, 15, 3) != 0 {
         return CALL_FAILED;
+    }
     }
     // All the accounts hold goes into the curve's vaults, booked as fees.
     let base = token_amount(base_account);
@@ -2392,7 +2428,7 @@ fn entrypoint(input: u64) -> u64 {
         return graduate_cpmm(input, data_len, program_id);
     }
     if tag == 18 {
-        return claim_cpmm_fees(input, data_len, program_id);
+        return claim_cpmm_fees(input, data, data_len, program_id);
     }
     UNKNOWN_INSTRUCTION
 }

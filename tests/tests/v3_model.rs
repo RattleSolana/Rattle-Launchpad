@@ -795,3 +795,24 @@ fn cpmm_fees_are_booked_whole() {
         assert_eq!(cb, (base as u128 * c.p.lp_creator_bps as u128 / 10_000) as u64);
     }
 }
+
+/// Review M-1: a CPMM launch may graduate into pool v3 exactly from
+/// CPMM_FALLBACK_SLOTS after it sold out, with the same amounts.
+#[test]
+fn cpmm_launches_fall_back_to_pool_v3_after_the_wait() {
+    let mut rng = Rng(0x5eed_00c3);
+    for _ in 0..cases() {
+        let mut c = random_config(&mut rng);
+        c.p.base_fees = false;
+        c.p.pool_fee_bps = 0;
+        c.p.cpmm = Some(Cpmm { amm_config_index: 0, burn_lp: false });
+        let c = Config::new(c.p).unwrap();
+        let mut curve = Curve::launch(0);
+        let sold_at = rng.range(1, 1 << 40);
+        curve.trade(&c, Kind::BuyExactOut, c.sale_amount, u64::MAX, sold_at, false).unwrap();
+        assert_eq!((curve.state, curve.sold_out_slot), (1, sold_at));
+        assert_eq!(curve.clone().graduate(&c, sold_at + CPMM_FALLBACK_SLOTS - 1).unwrap_err(), Error::WrongConfig);
+        let via_cpmm = curve.clone().graduate_cpmm(&c, sold_at).unwrap();
+        assert_eq!(curve.graduate(&c, sold_at + CPMM_FALLBACK_SLOTS).unwrap(), via_cpmm);
+    }
+}

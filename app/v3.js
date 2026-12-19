@@ -979,7 +979,11 @@ function showCpmm(o) {
 $("cpmm-collect").onclick = async () => {
   const o = open;
   if (!o) return;
-  if (await send(v3.claimCpmmFeesTx(o.keys, o.config, wallet.publicKey), `Collect pool fees for ${o.name}`)) await reshow(o);
+  // A collect sweeps the launch's accounts too, so they hold tokens only if
+  // someone sent them some: then sweep those in (CPMM refuses a collect
+  // when it owes nothing); otherwise collect from CPMM.
+  const held = (await Promise.all([o.keys.mint, o.config.quoteMint].map((m) => patient(() => v3.fetchBalance(conn, o.keys.authority, m))))).some((n) => n > 0n);
+  if (await send(v3.claimCpmmFeesTx(o.keys, o.config, wallet.publicKey, held), `Collect pool fees for ${o.name}`)) await reshow(o);
 };
 
 $("graduate").onclick = async () => {
