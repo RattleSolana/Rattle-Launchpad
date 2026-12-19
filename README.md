@@ -1,33 +1,47 @@
 # Rattle Launchpad
 
-Token launches on bonding curves, as a Solana program written in
-[Rattle](https://github.com/anthropics/rattle) and compiled straight to sBPF v3
-by [rattle-svm](https://github.com/RattleSolana/Rattle-Svm): no Rust compiler,
-no LLVM.
+A token launchpad for Solana whose on-chain program is written in
+[Rattle](https://github.com/anthropics/rattle) and compiled straight to sBPF
+by [rattle-svm](https://github.com/RattleSolana/Rattle-Svm): no Rust
+compiler, no LLVM.
+
+Tokens launch on a bonding curve: the price follows x · y = k over virtual
+reserves, and every trade pays a fee that is split between the token's
+creator and the platform.
 
 ## Design
 
-* **Bonding curves.** Price follows a constant product over virtual
-  reserves, x · y = k. Each launch chooses its virtual SOL, virtual tokens and
-  supply for sale, within bounds the program enforces.
-* **Creator rewards.** Each launch sets a creator fee (up to the platform's
-  cap) on every buy and sell; the creator claims it at any time.
-* **Platform fee.** A global config sets the platform's fee and its
-  recipient. A launch keeps the fee it started with.
-* **Anti-sniper fee.** A launch can add a fee that starts high and falls
-  linearly to zero over its first slots, so the opening buys aren't cheap for
-  bots. It goes to the platform, so a creator gains nothing by sniping their
-  own launch.
-* **Graduation.** When the last token for sale is bought, the curve
-  graduates: buys stop, the SOL raised is recorded, and sells stay open so no
-  one is locked in. Migrating the liquidity to an AMM pool needs
-  cross-program calls, which rattle-svm doesn't support yet.
+**Platform config.** One account, set by the platform's admin: the fee
+recipient, the platform's fee (default 0.3%), and the most a creator may
+charge. Changes apply to new launches only; each launch keeps the terms it
+started with.
+
+**Launches.** Each token picks its own curve within safe bounds: virtual SOL
+and token reserves, the tokens for sale, and its creator fee (default 0.7%).
+
+**Creator rewards.** Every trade's fee is split: the creator's share and the
+platform's share accrue separately in the curve, and each side claims its own.
+
+**Anti-sniper fee.** A launch can add a fee that starts high and falls to
+zero over its first slots, so bots buying in the opening block pay for it.
+It goes to the platform, so a creator gains nothing by sniping their own
+token.
+
+**Graduation.** When every token for sale is sold, the curve closes to buys
+and records the SOL raised. Holders can still sell, so nothing is ever
+stuck. Moving the liquidity into an AMM pool comes next.
+
+**Safety.** Every account is checked for its owner, its type, its signer and
+writable flags, and duplicates; accounts can't be initialized twice; all
+arithmetic is checked; and after every trade the curve's SOL must equal its
+rent plus its reserves plus both fee balances.
 
 ## Status
 
-Under construction, on devnet only. Not audited. Tokens are balances held by
-the program, not SPL tokens yet. The contracts in the source are written for
-Rattle's prover but haven't been machine-checked.
+In development, on devnet. Not audited. Tokens are balances held by the
+program, not SPL tokens yet; that, and migration, need cross-program calls in
+rattle-svm. The contracts in the source have not yet been checked by Rattle's
+prover.
 
 ## License
 

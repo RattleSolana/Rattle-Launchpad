@@ -1,4 +1,4 @@
 target/
-*.so
 node_modules/
+*.so
 .DS_Store
