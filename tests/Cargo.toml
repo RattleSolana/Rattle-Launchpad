@@ -22,3 +22,8 @@ solana-message = "4"
 solana-rent = "4"
 solana-signer = "3"
 solana-transaction = "4"
+
+# CI runs the tests with --release; keep arithmetic overflow a panic there
+# too, so an overflowing assertion fails instead of wrapping silently.
+[profile.release.package.rattle-launchpad-tests]
+overflow-checks = true

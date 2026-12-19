@@ -494,12 +494,14 @@ fn swap(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     // LP's share of its fee into the reserve at once (third review, L-1:
     // fees left unswept until the next LP instruction moved the price
     // there in one step, which a sandwich could take).
+    //
+    // The ninth account is accepted (and ignored) before LP is enabled too,
+    // so an integrator that always passes the LP state's address keeps
+    // working when anyone enables LP (review U, L/I-1). With LP enabled it
+    // is required: eight accounts are refused.
     let lp_on = load_u8(account(input, 0) + ACC_DATA + POOL_LP_FLAG) != 0;
-    let mut want: u64 = 8;
-    if lp_on {
-        want = 9;
-    }
-    if load_u64(input) != want {
+    let count = load_u64(input);
+    if count != 9 && (lp_on || count != 8) {
         return WRONG_ACCOUNT_COUNT;
     }
     if data_len != 32 {

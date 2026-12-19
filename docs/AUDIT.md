@@ -344,6 +344,19 @@ medium issues. Its findings and what was done:
 | T-4 (I-2) | The app closed the wallet's wrapped-SOL account after a SOL trade even if the wallet already had one, unwrapping SOL it held there; the verified badge was cached by commit alone; a comment in `ids.rt` described `source_hash()` wrongly | Info | The page leaves a wrapped-SOL account it didn't open alone, and says so; the badge is kept per commit and per the slots both programs were last deployed in, so any upgrade asks again; the comment says it holds the commit | page, comment |
 | T-5 (I-3) | The upgrade-authority risk should be restated for v3 | Info | Restated under the trust model below | docs |
 
+## Fourth review (independent, focused)
+
+A focused independent review of the referrer allow-list (`b2c62fa`) and
+of swaps sweeping LP fees (`bf90e03`) found no critical, high or medium
+issues. Its findings and what was done:
+
+| # | Finding | Severity | Fix | Test |
+|---|---|---|---|---|
+| U-1 | `random_launches_match_the_model` overflowed u128 in the test's own assertion that the pool opens no cheaper than the curve closed (`pool_quote · rest²` can pass 2^128). CI never saw it: CI runs the tests with `--release`, where Rust wraps on overflow instead of panicking, so the assertion compared wrapped numbers. The program was not affected | Test | The comparison is exact in 256 bits (`mul256`, with its own test). The tests crate now keeps overflow checks on in release builds, so CI's run panics on any overflow. That turned up a second silent one, in the model test of trading: sells drew from every token sold, base fees included, though traders don't hold the base fees. Sells are now bounded by what traders hold | `mul256_multiplies`; `random_launches_match_the_model`; `trading_is_path_independent_and_cannot_be_farmed`; the whole suite, also at 3,000 model and 150 VM cases, with overflow checks |
+| U-2 (L/I-1) | A swap's account count changes from 8 to 9 when anyone calls the permissionless `enable_lp`, breaking integrators that send a fixed 8 accounts, and swaps in flight | Low / Info | Before LP is enabled the swap accepts the LP state as an optional ninth account and ignores it, so a client that always sends nine works on both sides of `enable_lp`. With LP enabled, nine stay required (the sweep needs the LP state, T-1). The spec says to always send nine, or to read the pool's byte 249 | `swaps_sweep_so_lp_instructions_move_no_price`: nine and eight accounts before LP, the same nine after, ten refused |
+| U-3 (I-3) | `check_lp` and `check_referrer_entry` derive the account's address although the owner, magic and stored fields already identify it (only `enable_lp` and `allow_referrer` write those magics, at the derived address) | Info | Not changed. Measured: dropping the LP state's derivation saves 1,617 compute units a swap with LP (13,278 to 11,661), but then a program-owned copy of an LP state at another address is accepted (the substitution matrix in `lp_instructions_refuse_every_substitution` fails). Such a copy can't be made on chain, but nothing else in the account refuses it without a layout change (the account doesn't hold its own address), so the derivation stays | `lp_instructions_refuse_every_substitution`, `only_allowed_referrers_are_paid` |
+| U-4 | The review's remaining finding | | Recorded when its text is in hand | |
+
 ## Trust model and known limitations
 
 * **The upgrade authority can change everything.** Both v3 programs are

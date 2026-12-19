@@ -810,6 +810,51 @@ fn random_wrapped_sol_launches_match_the_model() {
     random_launches(true, 0x7633_5017);
 }
 
+/// The exact product of `factors` as a 256-bit number, most significant
+/// limb first (so arrays compare as numbers); panics past 256 bits.
+fn mul256(factors: &[u128]) -> [u64; 4] {
+    // Little-endian limbs times a 64-bit number, shifted up `shift` limbs.
+    fn times(le: &[u64; 4], m: u64, shift: usize) -> [u64; 4] {
+        let mut out = [0u64; 4];
+        let mut carry = 0u128;
+        for i in 0..4 {
+            let v = le[i] as u128 * m as u128 + carry; // < 2^128
+            if i + shift < 4 {
+                out[i + shift] = v as u64;
+            } else {
+                assert!(v as u64 == 0, "the product passes 256 bits");
+            }
+            carry = v >> 64;
+        }
+        assert!(carry == 0, "the product passes 256 bits");
+        out
+    }
+    fn add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+        let mut out = [0u64; 4];
+        let mut carry = 0u128;
+        for i in 0..4 {
+            let v = a[i] as u128 + b[i] as u128 + carry;
+            out[i] = v as u64;
+            carry = v >> 64;
+        }
+        assert!(carry == 0, "the product passes 256 bits");
+        out
+    }
+    let mut le = [1u64, 0, 0, 0];
+    for &f in factors {
+        le = add(times(&le, f as u64, 0), times(&le, (f >> 64) as u64, 1));
+    }
+    [le[3], le[2], le[1], le[0]]
+}
+
+#[test]
+fn mul256_multiplies() {
+    assert_eq!(mul256(&[u128::MAX, 2]), [0, 1, u64::MAX, u64::MAX - 1]);
+    assert_eq!(mul256(&[1 << 100, 1 << 100]), [1 << 8, 0, 0, 0]);
+    assert_eq!(mul256(&[3, 5, 7]), [0, 0, 0, 105]);
+    assert!(mul256(&[u128::MAX, u128::MAX]) > mul256(&[u128::MAX, u128::MAX - 1]));
+}
+
 fn random_launches(native: bool, seed: u64) {
     let mut rng = Rng(seed);
     for case in 0..cases() {
@@ -1008,7 +1053,8 @@ fn random_launches(native: bool, seed: u64) {
         let last = c.seg.last().unwrap();
         let len = last.end - if c.seg.len() > 1 { c.seg[c.seg.len() - 2].end } else { 0 };
         let rest = (last.vt - len) as u128;
-        assert!(g.pool_quote as u128 * rest * rest >= g.pool_tokens as u128 * last.vq as u128 * last.vt as u128);
+        // Both sides take up to about 2^183: compared exactly in 256 bits.
+        assert!(mul256(&[g.pool_quote as u128, rest, rest]) >= mul256(&[g.pool_tokens as u128, last.vq as u128, last.vt as u128]));
 
         // Platform fees, including the migration fee.
         if m.platform_fees > 0 {
@@ -2292,19 +2338,29 @@ fn only_allowed_referrers_are_paid() {
 
 /// Third review, L-1: with LP enabled, a swap sweeps unstaked LP's share of
 /// its fee at once, so no LP instruction finds fees waiting and moves the
-/// price with them; a swap without the LP state is refused, and one with
-/// it on a pool without LP too.
+/// price with them; a swap without the LP state is refused. Before LP is
+/// enabled the ninth account is optional (review U, L/I-1): a client that
+/// always passes the LP state's address works before and after enable_lp.
 #[test]
 fn swaps_sweep_so_lp_instructions_move_no_price() {
     let mut env = Env::new();
     let (l, _, _, t, _) = graduated(&mut env);
     let p = l.pool();
     let k = lp_keys(&l);
-    let mut with = env.swap_ix(&l, &t, 0, 1 << 30, 0);
-    with.accounts.push(AccountMeta::new(k.state, false));
-    expect_code(env.send(&[with], &[&t.kp]), 2, "an LP state on a pool without LP");
+    let always_nine = |env: &Env| {
+        let mut i = env.swap_ix_without_lp(&l, &t, 0, 1 << 30, 0);
+        i.accounts.push(AccountMeta::new(k.state, false));
+        i
+    };
+    env.send(&[always_nine(&env)], &[&t.kp]).unwrap(); // before LP: the ninth is ignored
+    env.send(&[env.swap_ix_without_lp(&l, &t, 1, 1 << 40, 0)], &[&t.kp]).unwrap(); // and eight still work
+    let mut ten = always_nine(&env);
+    ten.accounts.push(AccountMeta::new_readonly(Address::new_unique(), false));
+    expect_code(env.send(&[ten], &[&t.kp]), 2, "ten accounts");
     let payer = env.user();
     env.send(&[env.enable_lp_ix(&l, &payer.pubkey())], &[&payer]).unwrap();
+    env.svm.expire_blockhash();
+    env.send(&[always_nine(&env)], &[&t.kp]).unwrap(); // the same nine accounts after LP
     let h = env.holder(&l, &t, 1 << 45);
     env.send(&[env.add_lp_ix(&l, &h, 1 << 34, 1 << 45, 0)], &[&h.t.kp]).unwrap(); // unstaked LP
     expect_code(env.send(&[env.swap_ix_without_lp(&l, &t, 0, 1 << 30, 0)], &[&t.kp]), 2, "a swap without the LP state");

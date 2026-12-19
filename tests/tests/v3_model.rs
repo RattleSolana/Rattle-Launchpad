@@ -62,12 +62,15 @@ fn trading_is_path_independent_and_cannot_be_farmed() {
             let (a, b) = match kind {
                 Kind::BuyExactIn => (rng.wide(c.threshold.max(2) * 2), 0),
                 Kind::BuyExactOut => (rng.wide((c.sale_amount - curve.sold).max(1)), u64::MAX),
-                Kind::SellExactIn => (rng.wide(curve.sold.max(1)), 0),
+                // Traders hold the tokens sold less the base fees (those are owed to the creator and platform).
+                Kind::SellExactIn => (rng.wide((tokens_held as u64).max(1)), 0),
                 Kind::SellExactOut => (rng.wide(curve.reserve.max(1)), u64::MAX),
             };
             let with_ref = rng.below(2) == 0;
             let before = curve;
             match curve.trade(&c, kind, a, b, now, with_ref) {
+                // A sell of more than the traders hold: the token program would refuse it.
+                Ok(t) if !matches!(kind, Kind::BuyExactIn | Kind::BuyExactOut) && t.tokens as u128 > tokens_held => curve = before,
                 Ok(t) => {
                     assert_eq!(t.creator + t.referral + t.platform, t.fee, "fees add up");
                     assert!(t.tokens > 0 && (t.quote > 0 || curve.state == 1), "only the last buy may be free");

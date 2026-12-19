@@ -388,7 +388,7 @@ Instructions (tag, then u64 numbers):
 | Tag | Instruction | Accounts |
 |---:|---|---|
 | 0 | open(quote, base) | pool w, authority, base vault w, quote vault w, creator's locked position w, platform's locked position w, base mint, quote mint, curve, config, curve authority s, curve base vault w, curve quote vault w, payer w s, system, token |
-| 1 | swap(side, amount_in, min_out) | pool w, authority, base vault w, quote vault w, trader s, trader quote w, trader base w, token, (LP state w, once LP is enabled) |
+| 1 | swap(side, amount_in, min_out) | pool w, authority, base vault w, quote vault w, trader s, trader quote w, trader base w, token, LP state w (required once LP is enabled, optional and ignored before) |
 | 2 | add_liquidity(max_quote, max_base, min_shares) | pool w, position w, owner w s, owner quote w, owner base w, base vault w, quote vault w, system, token |
 | 3 | remove_liquidity(shares, min_quote, min_base) | pool w, position w, owner s, owner quote w, owner base w, base vault w, quote vault w, authority, token |
 | 4 | claim_fees() | pool w, position w, owner s, owner quote w, quote vault w, authority, token |
@@ -396,6 +396,15 @@ Instructions (tag, then u64 numbers):
 * **open**: `L = ⌊√(quote · base)⌋` shares; the creator's locked position
   gets `⌊L · lp_creator_bps / 10,000⌋`, the platform's the rest. The pool
   takes `quote` and `base` from the curve's vaults.
+* **swap accounts.** Anyone can enable LP on a pool at any time (and it
+  can't be undone), and from then on a swap must carry the LP state as its
+  ninth account. So a client should always pass the LP state's address,
+  `("lp-state", pool)`, ninth: before LP is enabled the program accepts and
+  ignores it, so the same instruction works on both sides of `enable_lp`.
+  A client that sends eight accounts must read the pool's byte 249 (1 once
+  LP is enabled) and add the LP state when it is set; a swap built with
+  eight accounts and still in flight when LP is enabled fails with
+  WRONG_ACCOUNT_COUNT and must be rebuilt.
 * **swap**, side 0 (buy base): `fee = ⌈in · fee_bps / 10,000⌉`,
   `net = in − fee`, `out = ⌊base · net / (quote + net)⌋`. Side 1 (sell
   base): `gross = ⌊quote · in / (base + in)⌋`, `fee = ⌈gross · fee_bps /
