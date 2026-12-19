@@ -69,6 +69,13 @@ jobs:
         run: |
           mkdir -p "$SHOTS"
           npm run -s e2e:local 2>&1 | tee "$SHOTS/e2e-local.log"
+      - name: Summarize a passing run (as an annotation, readable without signing in)
+        if: success()
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/shots/e2e-local.log"
+          { echo "$(grep -c "✓" "$log") checks passed, $(grep -c "page error" "$log") page errors"; grep -E "^ok" "$log" | cut -c1-200; } \
+            | python3 -c 'import sys; t = sys.stdin.read().replace("%", "%25").replace("\r", "").replace("\n", "%0A"); print("::notice title=e2e:local::" + t)'
       - name: Show the end of a failed run's log (as an annotation, readable without signing in)
         if: failure()
         shell: bash
