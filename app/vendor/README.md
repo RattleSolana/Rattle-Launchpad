@@ -1,6 +1,6 @@
 # vendor
 
-Unchanged copies from [rattle-svm](https://github.com/RattleSolana/Rattle-Svm)
+Unchanged copies from [rattlec](https://github.com/RattleSolana/rattlec) (then named rattle-svm; the file names keep that name)
 `playground/` at commit `3805811` (380581199daf0183171718ee26489de43bab185a), the compiler the v3 programs are
 pinned to in `tests/Cargo.toml`:
 

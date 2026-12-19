@@ -150,7 +150,7 @@ Both programs were then upgraded in place on devnet.
 | R2 | Low | SOL sent to a mint's address before its launch made CreateAccount fail, so anyone who saw a curve's key first could block that launch for good. | `create_at_address`: if the address already holds SOL, top it up, then Allocate and Assign, signed by its seeds. Used for the mint and the config. (847b3bf) | `a_prefunded_mint_address_does_not_block_a_launch` |
 | R3 | Low | The pool takes whatever its vault holds, so whoever graduated a curve could put tokens in the vault first and open the pool below the curve's closing price (the test saw 1,000 extra tokens go in). | `graduate` refuses a vault that isn't empty (error 26). (c94f700) | `graduation_refuses_a_vault_with_tokens_in_it` |
 | R4 | Info | The pool didn't check its vault's delegate, close authority or state. Not exploitable while reserves can't reach zero. | `create` requires no delegate, no close authority, and an initialized account that isn't frozen (error 26). (a26e058) | `a_pool_vault_must_be_a_plain_token_account` |
-| R5 | Info | After a call resized an account (the mint, at launch), the helpers found the next account's header from the new length; the only value read from there was the rent epoch passed on in later calls, which the runtime ignores. | Walk the input by each account's original length, recorded in its header padding, as `lib/cpi.rt` in Rattle-Svm does. No test can observe it, since the runtime ignores that field. (971e88d) | the whole suite, unchanged |
+| R5 | Info | After a call resized an account (the mint, at launch), the helpers found the next account's header from the new length; the only value read from there was the rent epoch passed on in later calls, which the runtime ignores. | Walk the input by each account's original length, recorded in its header padding, as `lib/cpi.rt` in the compiler (rattlec) does. No test can observe it, since the runtime ignores that field. (971e88d) | the whole suite, unchanged |
 
 ## Known limitations
 
@@ -181,7 +181,7 @@ Both programs were then upgraded in place on devnet.
 
 v3 is two new programs, [`programs/v3/launchpad.rt`](../programs/v3/launchpad.rt)
 and [`programs/v3/pool.rt`](../programs/v3/pool.rt), specified in
-[`docs/SPEC-v3.md`](SPEC-v3.md), built with rattle-svm at commit `3805811`. v2 above is
+[`docs/SPEC-v3.md`](SPEC-v3.md), built with rattlec at commit `3805811`. v2 above is
 unchanged and stays deployed. The same caveat holds: **nobody has audited
 v3**, it runs on devnet only, and its contracts are not machine-checked.
 The review below is the author's own, not an independent one.

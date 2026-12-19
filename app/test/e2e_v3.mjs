@@ -60,7 +60,7 @@ let failed = false;
 try {
   const page = await browser.newPage();
   page.setDefaultTimeout(120_000);
-  page.on("pageerror", (e) => { console.error("page error:", e.message); failed = true; });
+  page.on("pageerror", (e) => { console.error("page error:", e.stack || e.message); failed = true; });
   await page.exposeFunction("__testSign", (message) => sign(null, Buffer.from(message, "base64"), key).toString("base64"));
   await page.evaluateOnNewDocument((pubkey) => {
     window.solana = {
@@ -85,7 +85,24 @@ try {
   }, keypair.publicKey.toBase58());
 
   const state = JSON.parse(readFileSync(join(appDir, "devnet_v3.json"), "utf8"));
-  const conn = new Connection("https://api.devnet.solana.com", "confirmed");
+  // The test's own reads back off longer than web3.js does when the public
+  // RPC rate-limits (429), so a busy minute doesn't fail a step.
+  const conn = new Proxy(new Connection("https://api.devnet.solana.com", "confirmed"), {
+    get(target, name) {
+      const v = target[name];
+      if (typeof v !== "function") return v;
+      return async (...args) => {
+        for (let i = 0; ; i++) {
+          try {
+            return await v.apply(target, args);
+          } catch (e) {
+            if (i >= 6 || !/429|rate limit/i.test(String(e?.message ?? e))) throw e;
+            await new Promise((r) => setTimeout(r, 2_000 * 2 ** i));
+          }
+        }
+      };
+    },
+  });
   await page.goto(`http://localhost:${port}/v3.html`, { waitUntil: "networkidle0" });
 
   /** Waits for a toast containing `text`; fails on an error toast. */
@@ -110,11 +127,16 @@ try {
     await page.type(`#${id}`, value);
   }
   const text = (id) => page.$eval(`#${id}`, (el) => el.textContent);
+  // The page re-reads a launch after each action; wait until it has, or it
+  // may redraw the form under the next step.
+  const settled = () => page.waitForFunction(() => !document.body.dataset.loading, { timeout: 120_000, polling: 200 });
   async function tradeOnce(sideName, modeName, amount, done) {
+    await settled();
     await page.click(`.tab[data-side="${sideName}"]`);
     if (modeName) await page.click(`.tab[data-mode="${modeName}"]`);
     await type("amount", amount);
     await new Promise((r) => setTimeout(r, 300)); // let the page re-quote
+    await settled();
     await page.waitForSelector("#trade:not([disabled])");
     console.log("  quote:", await text("quote"));
     await page.click("#trade");

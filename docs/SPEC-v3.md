@@ -1,6 +1,6 @@
 # Rattle Launchpad v3: specification
 
-Two programs written in Rattle and compiled by rattle-svm: the **launchpad**
+Two programs written in Rattle and compiled by rattlec: the **launchpad**
 (`programs/v3/launchpad.rt`) and the **pool** (`programs/v3/pool.rt`) that
 graduated launches move into. This document is the contract the programs,
 the reference model (`tests/src/model.rs`) and the tests are checked
@@ -53,7 +53,7 @@ not machine-checked yet (the prover run awaits a Linux build machine).
   the program: the git commit the build was made from (20 bytes, then 12
   zero bytes), which the build writes into `source_hash()` in
   `programs/v3/ids.rt` (zero in the repository). The app shows it and can
-  rebuild the program from that commit's sources with the rattle-svm
+  rebuild the program from that commit's sources with the rattlec
   WebAssembly compiler, the same commit written in, and compare the bytes
   with the deployed program.
 

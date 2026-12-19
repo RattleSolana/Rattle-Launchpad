@@ -467,7 +467,20 @@ $("launch").onclick = async () => {
 
 // ------------------------------------------------------------------ detail
 
+// While a launch is being (re)read, <body data-loading> is set: the page's
+// form is about to be redrawn (the browser test waits for it to clear).
+let loading = 0;
 async function showDetail(address) {
+  loading++;
+  document.body.dataset.loading = "1";
+  try {
+    return await showDetailNow(address);
+  } finally {
+    if (--loading === 0) delete document.body.dataset.loading;
+  }
+}
+
+async function showDetailNow(address) {
   const [info, s] = await Promise.all([freshAccount(address), conn.getSlot()]);
   slot = BigInt(s);
   const curve = v3.decodeCurve(info.data, address);
@@ -1614,7 +1627,7 @@ function updateNewConfig() {
   $("cfg-error").textContent = err ? `✗ ${err}` : "";
   $("cfg-create").disabled = !!err || !wallet;
   $("cfg-create").textContent = wallet ? "Create config" : "Connect a wallet to create";
-  if (r.error) return;
+  if (r.error || !r.quote) return; // (a typed quote mint's details may still be loading)
   const c = { ...r.p, ...r.checked, quote: r.quote, quoteMint: r.quoteMint };
   $("cfg-unit").textContent = `${c.quote.symbol} per token`;
   drawCurve($("cfg-curve"), c, null);
@@ -1693,13 +1706,26 @@ await loadLaunches();
 if (["launch", "dashboard", "platform"].includes(params.get("view"))) showView(params.get("view"));
 const link = params.get("curve");
 if (link) await showDetail(new PublicKey(link));
+// The last slot the RPC gave, and when: while it refuses (rate limits), the
+// slot is estimated from the time since, counting slowly (0.5 s a slot;
+// they come about every 0.4 s), so a countdown never ends early.
+let slotSeen = { slot: 0n, at: 0 };
 setInterval(async () => {
-  slot = BigInt(await conn.getSlot().catch(() => Number(slot)));
+  try {
+    slot = BigInt(await conn.getSlot());
+    slotSeen = { slot, at: Date.now() };
+  } catch {
+    if (slotSeen.at) {
+      const est = slotSeen.slot + BigInt(Math.floor((Date.now() - slotSeen.at) / 500));
+      if (est > slot) slot = est;
+    }
+  }
+  // Each part on its own: one that fails mustn't stop the others.
   const o = open;
-  if (o && o.curve.state === 0) {
+  if (o && o.curve.state === 0) try {
     $("d-fee").textContent = pct(v3.rate(o.config, o.curve, slot));
     updateQuote();
-  }
+  } catch (e) { console.warn("fee and quote:", e); }
   // The activation wait and the unstake lock count down with the slot.
-  if (stake?.pos && !$("stake-box").hidden) showStakeState();
+  if (stake?.pos && !$("stake-box").hidden) try { showStakeState(); } catch (e) { console.warn("staking:", e); }
 }, 4_000);
