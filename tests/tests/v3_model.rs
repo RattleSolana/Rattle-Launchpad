@@ -816,3 +816,22 @@ fn cpmm_launches_fall_back_to_pool_v3_after_the_wait() {
         assert_eq!(curve.graduate(&c, sold_at + CPMM_FALLBACK_SLOTS).unwrap(), via_cpmm);
     }
 }
+
+/// Token-2022 launches (design): the config bit, and the mint's size agrees
+/// with what Token-2022 itself allocates (tests/v3_token2022.rs measures it).
+#[test]
+fn token_2022_configs_encode_and_size_their_mint() {
+    let mut rng = Rng(0x5eed_0c22);
+    for _ in 0..cases() {
+        let mut p = random_config(&mut rng).p;
+        let plain = p.numbers()[10];
+        p.token_2022 = true;
+        assert_eq!(p.numbers()[10], plain | TOKEN_2022, "bit 8 of fee_mode");
+        assert!(Config::new(p).is_ok(), "allowed with any other option");
+    }
+    for (n, s, u) in [(0, 0, 0), (32, 10, 200), (11, 5, 26)] {
+        let (name, symbol, uri) = ("n".repeat(n), "s".repeat(s), "u".repeat(u));
+        assert_eq!(token_2022_mint_size(&name, &symbol, &uri) as usize, rattle_launchpad_tests::token2022::mint_size(&name, &symbol, &uri));
+    }
+    assert_eq!((token_2022_mint_size("", "", ""), token_2022_mint_size(&"n".repeat(32), &"s".repeat(10), &"u".repeat(200))), (318, 560));
+}

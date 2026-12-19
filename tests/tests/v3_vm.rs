@@ -644,6 +644,7 @@ fn simple_params() -> ConfigParams {
         referral_share_bps: 2_000,
         segments,
         cpmm: None,
+        token_2022: false,
     };
     p.total_supply = 1 << 62;
     let c = Config::new(p.clone()).unwrap();

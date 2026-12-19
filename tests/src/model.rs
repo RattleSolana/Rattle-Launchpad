@@ -110,6 +110,9 @@ pub struct ConfigParams {
     /// Graduate into Raydium's CPMM on this AmmConfig instead of pool v3
     /// (`pool_fee_bps` must then be 0).
     pub cpmm: Option<Cpmm>,
+    /// Launch the tokens as Token-2022 mints, their metadata in the mint
+    /// (SPEC-v3, Token-2022 launch tokens; design, the program not yet).
+    pub token_2022: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +123,14 @@ pub struct Cpmm {
 }
 
 pub const GRADUATE_CPMM: u64 = 64;
+pub const TOKEN_2022: u64 = 256;
+
+/// A Token-2022 launch mint's size: the mint padded to an account's 165
+/// bytes, the account-type byte, the metadata pointer (4 + 64) and the
+/// metadata (4 + 32 + 32 + three length-prefixed strings + an empty list).
+pub fn token_2022_mint_size(name: &str, symbol: &str, uri: &str) -> u64 {
+    (318 + name.len() + symbol.len() + uri.len()) as u64
+}
 pub const BURN_LP: u64 = 128;
 pub const CPMM_INDEX_SHIFT: u64 = 32;
 /// Slots a CPMM launch waits sold out before it may graduate into pool v3 (review M-1).
@@ -145,6 +156,7 @@ impl ConfigParams {
                 | if self.base_fees { BASE_FEES } else { 0 }
                 | if self.referrer_allowlist { REFERRER_ALLOWLIST } else { 0 }
                 | self.holder_share_bps << HOLDER_SHARE_SHIFT
+                | if self.token_2022 { TOKEN_2022 } else { 0 }
                 | match self.cpmm {
                     None => 0,
                     Some(m) => GRADUATE_CPMM | if m.burn_lp { BURN_LP } else { 0 } | (m.amm_config_index as u64) << CPMM_INDEX_SHIFT,

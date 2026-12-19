@@ -3,6 +3,7 @@
 pub mod fixtures;
 pub mod gen;
 pub mod model;
+pub mod token2022;
 
 fn byte_literal(b: &[u8]) -> String {
     b.iter().map(|b| format!("\\x{b:02x}")).collect()

@@ -320,3 +320,44 @@ fn cpmm_collects_only_into_associated_accounts() {
     assert!(env.send(&[ix], &[&creator]).unwrap_err().contains("Custom(3005)"), "the fee share is required");
     env.send(&[collect_creator_fee(&p, &creator.pubkey())], &[&creator]).unwrap();
 }
+
+/// What Token-2022 launches rely on: CPMM takes a Token-2022 mint with the
+/// metadata pointer and metadata in it (and its mint authority removed),
+/// with Token-2022 as that side's token program.
+#[test]
+fn cpmm_takes_a_token_2022_mint_with_metadata() {
+    use rattle_launchpad_tests::token2022 as t22;
+    let mut env = Env::new();
+    let creator = Keypair::new();
+    env.svm.airdrop(&creator.pubkey(), 10 * SOL).unwrap();
+    let me = creator.pubkey();
+    // The Token-2022 mint, as a launch would make it, and an account with the supply.
+    let mint = Keypair::new();
+    let (name, symbol, uri) = ("Rattle Test", "RTEST", "https://example.com/t.json");
+    let lamports = env.svm.minimum_balance_for_rent_exemption(t22::mint_size(name, symbol, uri));
+    let holder = Keypair::new();
+    let acc_rent = env.svm.minimum_balance_for_rent_exemption(165);
+    env.send(&[
+        t22::create_account(&me, &mint.pubkey(), lamports, t22::MINT_WITH_POINTER as u64, &t22::token_2022()),
+        t22::init_metadata_pointer(&mint.pubkey(), &Address::default()),
+        t22::init_mint2(&mint.pubkey(), 6, &me),
+        t22::init_metadata(&mint.pubkey(), &me, &me, name, symbol, uri),
+        t22::create_account(&me, &holder.pubkey(), acc_rent, 165, &t22::token_2022()),
+        t22::init_account3(&holder.pubkey(), &mint.pubkey(), &me),
+        t22::mint_to(&mint.pubkey(), &holder.pubkey(), &me, 1_000_000_000_000),
+        t22::remove_mint_authority(&mint.pubkey(), &me),
+    ], &[&creator, &mint, &holder]).unwrap();
+    let quote = env.mint(6);
+    let tq = env.token(&quote, &me, 1_000_000_000_000);
+    let p = pool_of(&mint.pubkey(), &quote);
+    let (from0, from1) = if p.mint0 == quote { (tq, holder.pubkey()) } else { (holder.pubkey(), tq) };
+    let mut ix = initialize_v2(&p, &me, &from0, &from1, 1_000_000_000_000, 1_000_000_000_000, Some(0));
+    // That side's token program, and its vault (an associated-style PDA, the same seeds).
+    let side = if p.mint0 == mint.pubkey() { 15 } else { 16 };
+    ix.accounts[side] = AccountMeta::new_readonly(t22::token_2022(), false);
+    env.send(&[ix], &[&creator]).unwrap();
+    let vault = if p.mint0 == mint.pubkey() { p.vault0 } else { p.vault1 };
+    let v = env.svm.get_account(&vault).unwrap();
+    assert_eq!(v.owner, t22::token_2022(), "the Token-2022 side's vault is a Token-2022 account");
+    assert_eq!(u64_at(&v.data, 64), 1_000_000_000_000);
+}
