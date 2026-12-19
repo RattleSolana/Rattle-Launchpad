@@ -23,9 +23,18 @@ addEventListener("unhandledrejection", (e) => {
     toast("The RPC is busy (rate-limited): the numbers here may be a moment old. Reopen the launch to refresh.", null, true);
   }
 });
-const RPC = params.get("rpc") ?? "https://api.devnet.solana.com";
+const DEVNET_RPC = "https://api.devnet.solana.com";
+const RPC = params.get("rpc") ?? DEVNET_RPC;
+/** The test scripts' state file (their quote token and config): ?state=<name>.json in this folder, for a local validator. */
+const STATE = /^[\w-]+\.json$/.test(params.get("state") ?? "") ? params.get("state") : "devnet_v3.json";
 /** A referrer from a link (?ref=<wallet>): they get the config's referral share of fees. */
 const REF = (() => { try { return params.get("ref") ? new PublicKey(params.get("ref")) : null; } catch { return null; } })();
+/** The query parameters a launch's link keeps: the referrer, and a non-default RPC and state file. */
+const kept = () => [
+  REF ? `ref=${REF.toBase58()}` : "",
+  params.get("rpc") ? `rpc=${encodeURIComponent(RPC)}` : "",
+  params.get("state") ? `state=${encodeURIComponent(STATE)}` : "",
+].filter(Boolean);
 
 async function retryingFetch(url, init) {
   for (let i = 0; ; i++) {
@@ -37,7 +46,7 @@ async function retryingFetch(url, init) {
 }
 const conn = new Connection(RPC, { commitment: "confirmed", fetch: retryingFetch, disableRetryOnRateLimit: true });
 const $ = (id) => document.getElementById(id);
-const explorer = (kind, id) => `https://explorer.solana.com/${kind}/${id}?cluster=devnet`;
+const explorer = (kind, id) => `https://explorer.solana.com/${kind}/${id}?${RPC === DEVNET_RPC ? "cluster=devnet" : `cluster=custom&customUrl=${encodeURIComponent(RPC)}`}`;
 
 let wallet = null;
 let configs = []; // decoded configs, with .quote = { decimals, symbol }
@@ -49,6 +58,8 @@ let side = "buy";
 let mode = "in";
 
 $("program-link").href = explorer("address", v3.PROGRAM_ID.toBase58());
+// Another RPC (a local validator, ?rpc=): say so, not devnet.
+if (RPC !== DEVNET_RPC) $("cluster-pill").textContent = `v3 · ${/^https?:\/\/(127\.0\.0\.1|localhost)[:/]/.test(RPC) ? "local" : new URL(RPC).host}`;
 
 // ----------------------------------------------------------------- format
 
@@ -200,7 +211,7 @@ async function loadConfigs() {
   // Filled in full before it replaces the list: the forms read configs (and
   // their option indexes) while this awaits.
   const fresh = await v3.fetchConfigs(conn);
-  const known = await fetch("devnet_v3.json").then((r) => (r.ok ? r.json() : {})).catch(() => ({}));
+  const known = await fetch(STATE).then((r) => (r.ok ? r.json() : {})).catch(() => ({}));
   for (const c of fresh) {
     c.quote = await quoteInfo(c.quoteMint);
     if (known.quoteMint && c.quoteMint.toBase58() === known.quoteMint) c.quote.symbol = "tUSDC";
@@ -575,7 +586,7 @@ async function showDetailNow(address) {
   updateQuote();
   showStaking(open).catch((e) => toast(`Holder rewards: ${explain(e)}`, null, true));
   if (!$("detail").open) $("detail").showModal();
-  history.replaceState(null, "", `?curve=${address.toBase58()}${REF ? `&ref=${REF.toBase58()}` : ""}${params.get("rpc") ? `&rpc=${encodeURIComponent(RPC)}` : ""}`);
+  history.replaceState(null, "", `?${[`curve=${address.toBase58()}`, ...kept()].join("&")}`);
 }
 
 // The token page's chart: the curve, or the trades read from the program's log.
@@ -845,7 +856,7 @@ $("close").onclick = () => $("detail").close();
 $("detail").addEventListener("close", () => {
   open = null;
   if (!$("view-dashboard").hidden) loadDashboard();
-  history.replaceState(null, "", location.pathname + (REF || params.get("rpc") ? `?${[REF ? `ref=${REF.toBase58()}` : "", params.get("rpc") ? `rpc=${encodeURIComponent(RPC)}` : ""].filter(Boolean).join("&")}` : ""));
+  history.replaceState(null, "", location.pathname + (kept().length ? `?${kept().join("&")}` : ""));
 });
 
 // The priority level, remembered between visits.

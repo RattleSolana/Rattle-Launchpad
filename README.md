@@ -125,7 +125,28 @@ cd app && KEYPAIR=devnet.json npm run devnet:v3:base      # fees in both tokens
 cd app && KEYPAIR=devnet.json npm run e2e:v3              # each flow of the page, in Chrome
 cd app && ONLY=platform KEYPAIR=devnet.json npm run e2e:v3  # just the platform console
 cd app && node test/layout_v3.mjs                           # layout: cards, console, token page; sends nothing
+cd app && npm run e2e:local                                 # all of it on a local validator: no devnet SOL
 ```
+
+`npm run e2e:local` ([`app/test/local_v3.sh`](app/test/local_v3.sh)) runs
+everything above on a local validator, so it costs no devnet SOL and anyone
+can run it. It builds both programs at a commit on main in a throwaway
+worktree, then starts `solana-test-validator` with them at their devnet
+ids. Token Metadata and devnet's Raydium CPMM program, AmmConfig 0 and
+create-pool fee receiver are loaded from `tests/fixtures` at genesis. It
+funds a throwaway wallet from the validator's faucet and runs the setup
+(`devnet_v3.mjs`). Then it runs the browser test with every part on: the
+wizard, the token page, Verify, the pool page, LP tokens, the dashboard,
+the console and referrers, holder rewards and CPMM graduation. It also
+collects and sweeps CPMM's creator fee and pays a priority fee. Last, it
+restarts the validator a day of slots later and graduates a sold-out CPMM
+launch into this launchpad's pool through the page. When the run ends,
+it deletes the ledger, the wallet and the worktree. It needs a validator
+that loads sBPF v3 programs (Agave 4.x, tested with 4.5.0-rc.1; set
+`SOLANA_TEST_VALIDATOR` if it isn't on your PATH), plus the solana CLI,
+cargo, node and Chrome. `COMMIT=<sha>` picks the programs' commit; the
+default is the freeze candidate. The page itself takes `?rpc=<url>&state=<file>.json`
+for a local cluster.
 
 The holder-rewards steps of the browser test (`HOLDERS=1`, or
 `ONLY=holders`) create a config with a holders' share, launch on it,

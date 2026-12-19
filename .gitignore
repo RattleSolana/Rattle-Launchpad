@@ -3,3 +3,4 @@ node_modules/
 *.so
 .DS_Store
 tests/fixtures/
+app/local_v3.json
