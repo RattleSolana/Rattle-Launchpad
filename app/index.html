@@ -35,12 +35,14 @@
       <label for="name">Name</label>
       <input id="name" maxlength="32" placeholder="Up to 32 bytes" autocomplete="off">
       <div class="options">
+        <div><label for="symbol">Symbol</label><input id="symbol" maxlength="10" placeholder="Up to 10 bytes" autocomplete="off"></div>
+        <div><label for="uri">Metadata URI</label><input id="uri" maxlength="200" placeholder="Optional, https://…" autocomplete="off"></div>
         <div><label for="creator-fee">Your fee (%)</label><input id="creator-fee" value="0.7" inputmode="decimal"></div>
         <div><label for="sale">For sale (M tokens)</label><input id="sale" value="793.1" inputmode="decimal"></div>
         <div><label for="sniper-fee">Anti-sniper fee (%)</label><input id="sniper-fee" value="20" inputmode="decimal"></div>
         <div><label for="sniper-slots">…falling over (slots)</label><input id="sniper-slots" value="150" inputmode="numeric"></div>
       </div>
-      <p class="hint" id="launch-hint">Costs only the account's rent. 150 slots is about a minute.</p>
+      <p class="hint" id="launch-hint">Costs only rent for the curve, mint and metadata. The metadata can never be changed. 150 slots is about a minute.</p>
       <button id="launch" class="btn primary" disabled>Launch</button>
     </aside>
 
@@ -80,6 +82,7 @@
       <p class="quote" id="quote">&nbsp;</p>
       <button id="trade" class="btn primary" disabled>Buy</button>
       <p class="muted" id="holding"></p>
+      <button id="graduate" class="btn" hidden>Graduate into its pool</button>
     </div>
     <div class="fees">
       <div class="line"><span>Creator fees: <strong id="d-cfees"></strong> <span class="muted" id="d-cterms"></span></span>

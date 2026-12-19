@@ -7,9 +7,11 @@ compiler, no LLVM.
 
 Tokens launch on a bonding curve: the price follows x · y = k over virtual
 reserves, and every trade pays a fee that is split between the token's
-creator and the platform. Every launch is a real SPL token, held in
-ordinary token accounts, that wallets and other programs can use as they
-would any other.
+creator and the platform. Every launch is a real SPL token with metadata,
+held in ordinary token accounts, that wallets and other programs can use as
+they would any other. When a curve sells out, it graduates into a
+constant-product pool, also written in Rattle, whose liquidity is locked
+for good.
 
 ## Design
 
@@ -37,9 +39,31 @@ zero over its first slots, so bots buying in the opening block pay for it.
 It goes to the platform, so a creator gains nothing by sniping their own
 token.
 
-**Graduation.** When every token for sale is sold, the curve closes to buys
-and records the SOL raised. Holders can still sell, so nothing is ever
-stuck. Moving the liquidity into an AMM pool comes next.
+**Token metadata.** A launch creates its token's metadata (name, symbol and
+URI) through the Token Metadata program, so wallets show more than a mint
+address. The metadata is immutable, and its update authority is the curve's
+program address, so nobody can change it.
+
+**Graduation.** When every token for sale is sold, the curve sells out: it
+records the SOL raised and closes. Anyone may then call `graduate`, which
+moves the SOL raised (fees stay behind for their owners) and the pool's
+token allotment into a new pool of [`programs/pool.rt`](programs/pool.rt),
+then removes the mint's authority, so the supply is fixed for good at the
+tokens for sale plus the pool allotment. The page sends it right after the
+buy that sells a launch out.
+
+**Price continuity.** The pool's allotment is fixed at launch. With V0
+virtual tokens and S for sale, the curve sells out at V1 = V0 − S virtual
+tokens, and the pool gets ⌊V1 · S / V0⌋ tokens, which makes its opening
+price the curve's closing price, to within rounding. The derivation is at
+the top of [`programs/launchpad.rt`](programs/launchpad.rt).
+
+**The pool.** SOL is held as the pool account's own lamports, tokens in an
+SPL token vault owned by the pool's program address. Swaps go both ways
+with a 0.25% fee that stays in the pool, so x · y never falls. There are no
+LP tokens and no withdraw instruction: the liquidity can't be pulled. Only a
+mint's own mint authority can create a pool for it, so nobody can open a
+pool for a launch's token early and set its price.
 
 **Safety.** Every account is checked for its owner, its type, its signer and
 writable flags, and duplicates; accounts can't be initialized twice; all
@@ -50,36 +74,59 @@ curve's SOL always covers its rent, reserves and both fee balances, and no
 instruction changes what lies beyond that, so SOL sent to a curve unasked
 can neither be claimed nor block trading. As with any SPL token, a delegate
 an owner approves may sell the delegated tokens.
+[`docs/AUDIT.md`](docs/AUDIT.md) lists every invariant with the tests that
+check it, the trust model, and the known limitations.
 
 ## Live on devnet
 
-* Program: [`H2kFhnUoupgexVgoF2qNBJjovqxwGzdAWLA1QU8FeGCH`](https://explorer.solana.com/address/H2kFhnUoupgexVgoF2qNBJjovqxwGzdAWLA1QU8FeGCH?cluster=devnet)
-  (76,672 bytes, from [`programs/launchpad.rt`](programs/launchpad.rt);
-  deployed in [`3nDzG8wT…`](https://explorer.solana.com/tx/3nDzG8wTi9N1442NTq9eFttkXK2haxJ4DWEm2rN7DXNUzdbrZzX3eeHtTa9qntnnbxGVQSogRp4qsHhrfUAC3bkd?cluster=devnet))
-* Config: [`4yourJMcPGT12Xym2TS4iwFBdrkxmQByjvYveyMcrNSg`](https://explorer.solana.com/address/4yourJMcPGT12Xym2TS4iwFBdrkxmQByjvYveyMcrNSg?cluster=devnet):
-  a 0.3% platform fee, creators may charge up to 2%.
-* A launched token's mint: [`9TX5vr6R9XztySUAvickcyh2bhMZv4eph8qmQ79dWF3K`](https://explorer.solana.com/address/9TX5vr6R9XztySUAvickcyh2bhMZv4eph8qmQ79dWF3K?cluster=devnet)
+* Launchpad program: [`Aaae9YegJgeWkEDgeTiZinYLqcp1TX1e4RQKSt1ZYoiu`](https://explorer.solana.com/address/Aaae9YegJgeWkEDgeTiZinYLqcp1TX1e4RQKSt1ZYoiu?cluster=devnet)
+  (98,408 bytes, from [`programs/launchpad.rt`](programs/launchpad.rt);
+  deployed in [`21sNpvcS…`](https://explorer.solana.com/tx/21sNpvcSKqqJCGompBwuukyb6kET4coeWaMM4HmwCGRq33ah6VaZpHaWNo2UqhUvRvhbNEo25rPTLqKt5Biuo3hc?cluster=devnet))
+* Pool program: [`CTwqqteERsMoPD4v4UDi1ZQyaRcve4wvrJpCUD99aPk8`](https://explorer.solana.com/address/CTwqqteERsMoPD4v4UDi1ZQyaRcve4wvrJpCUD99aPk8?cluster=devnet)
+  (48,056 bytes, from [`programs/pool.rt`](programs/pool.rt);
+  deployed in [`2w7hoNYz…`](https://explorer.solana.com/tx/2w7hoNYzNgdFQudQsii68T7sdjPzidnaHQEBUtak21tBt2avaY1jv6DwjqDuozqVYcnvXcWG6xjqQ1V6CAfX94qa?cluster=devnet))
+* Config: [`CC8bRfHxuPmB2xy3r1TLb9GgYqo23hL7FyDAzRDKSMp9`](https://explorer.solana.com/address/CC8bRfHxuPmB2xy3r1TLb9GgYqo23hL7FyDAzRDKSMp9?cluster=devnet): a 0.3% platform fee, creators may charge up to 2%.
+* A launched token's mint: [`Hu51XrArtBZwL9Y23WEfAZ3FxyGjjRefh76wkPQC2Q11`](https://explorer.solana.com/address/Hu51XrArtBZwL9Y23WEfAZ3FxyGjjRefh76wkPQC2Q11?cluster=devnet),
+  with its metadata at [`CtCKKyNm343s8PrfeE4b4v7zbeRLCXL54tS143p7dMUY`](https://explorer.solana.com/address/CtCKKyNm343s8PrfeE4b4v7zbeRLCXL54tS143p7dMUY?cluster=devnet)
+* A graduated token's mint: [`8DsFWfgMsSMaaJL6sU6dvY8ytoFNUyPvKqgCBXc5R9ak`](https://explorer.solana.com/address/8DsFWfgMsSMaaJL6sU6dvY8ytoFNUyPvKqgCBXc5R9ak?cluster=devnet),
+  and its pool: [`AxXcCCMnJrTq91BuBAM6UZRCZhfnowoMS4a4GxjwswKm`](https://explorer.solana.com/address/AxXcCCMnJrTq91BuBAM6UZRCZhfnowoMS4a4GxjwswKm?cluster=devnet)
 
 Every instruction, run by [`app/test/devnet.mjs`](app/test/devnet.mjs) and
-checked against the app's quotes and the SPL token accounts:
+checked against the app's quotes, the SPL token accounts and the metadata:
 
 | Step | Transaction |
 |---|---|
-| Create the config | [`5jV35v9a…`](https://explorer.solana.com/tx/5jV35v9a1nPtVB1LDZmKEtEz3tPKueJ3E5NwSY7wXgKAfCniW6aYKhSSm2EbUgTmSx3oduWDa5N5vvzm3ZgEg4Us?cluster=devnet) |
-| Launch "Rattle": the curve, and its SPL mint with the program address as mint authority | [`4bstwAPD…`](https://explorer.solana.com/tx/4bstwAPDZ9HGsmENKrzuULP1Rw7kaotvfW1C6Y4FNroZjWygQzdPvRs41egcoJt7w21PTE5iViTG2Hb8K6pdxuKq?cluster=devnet) |
-| Buy for 0.5 SOL: 17,417,117.56 tokens minted to the buyer's token account; 0.0035 SOL to the creator, 0.0015 SOL to the platform | [`2gGLpdvF…`](https://explorer.solana.com/tx/2gGLpdvFLpmsS5mWCAJ9fbp8NW6AvreDaNetY4GawaUo8S9whVVWMVKby3mL3Eg3ZNabNQYzeHh7CwxtsxfB5wpE?cluster=devnet) |
-| Send a quarter to a new wallet with SPL Token itself | [`2MAHnKD9…`](https://explorer.solana.com/tx/2MAHnKD9FamanDpq5VV9fucYj23ZakLTy3GSS3gKmK9mKid2cWMDKeg1BLeBEqkxpmaRAz7ZiXSYCUbhdbUdvfyR?cluster=devnet) |
-| The new wallet sells them back: burned, paid the quoted SOL | [`39fhQVPX…`](https://explorer.solana.com/tx/39fhQVPX3ahpjtDRewxy7GFZm7gwfKsuwevePY8H5QPPoHQjutUVLECYvaEWw7BjfpJJnFENPURoVfTqFgce4ikR?cluster=devnet) |
-| Sell half of the rest | [`24wrSfDG…`](https://explorer.solana.com/tx/24wrSfDGUjZhzoxZTFvGCaoLbDxM8kZVxn2WgjPMSNqoJPhYRCFAGNtuRT4kcapQXSa6VzdNTmutJHqkJdNummAC?cluster=devnet) |
-| Creator claims | [`2yKZxv9x…`](https://explorer.solana.com/tx/2yKZxv9xxiZ95gh9wTatfBepVsxKKRJ1GMZHk915VdWb7J5RhQUL7W969dLBfji2mKUzFgD44gMWnCEfn94gPjNZ?cluster=devnet) |
-| Platform claims | [`4iHk3bhC…`](https://explorer.solana.com/tx/4iHk3bhCut9TxGn2vgYNF9EzPvSohvzGWcMoxZJNQcwxMP32G7CqFNHw4C14Fg9WCQuQksAjkZ9xgZ6jaMkGbQdC?cluster=devnet) |
-| Launch with a 20% anti-sniper fee over 150 slots | [`437d6xQ2…`](https://explorer.solana.com/tx/437d6xQ28suc7zJQxQMEMfWygYij9HojTSCWegNM5TYFTyymPDpSJEuEksASiK6vJn46vNcrb24C9iDKjss21bLi?cluster=devnet) |
-| An early buy pays 20.6%; the creator still gets only 0.7% | [`3WtWWnEi…`](https://explorer.solana.com/tx/3WtWWnEioHcQ7gagfnJtPu5e5N3U7ZMdMFqpbZgBUuE815XidvcJB22SkSXZHS9RKMbbPfxjjcqtmfDyCRkcKbNd?cluster=devnet) |
+| Create the config | [`1h8ezZ9N…`](https://explorer.solana.com/tx/1h8ezZ9N68taxwsLccPLHFnUQvfedsbCdHXsuZHV7K89NzTuvhjMbZaot7AaKbqU6X8d93arE8QoDPZHceJwt31?cluster=devnet) |
+| Launch "Rattle" (RTL): the curve, its SPL mint with the program address as mint authority, and its immutable metadata | [`52QFeg3x…`](https://explorer.solana.com/tx/52QFeg3x6ET9Tjc6cZzvcpuVp7kjHyyQsGkZejpovBtmgvax2UNsFGwgrWMoe9h8QXHkSZgCE6omSoK6soZabE6j?cluster=devnet) |
+| Buy for 0.1 SOL: 3,529,253.46 tokens minted to the buyer's token account; 0.0007 SOL to the creator, 0.0003 SOL to the platform | [`4e9D8MQR…`](https://explorer.solana.com/tx/4e9D8MQRvYAderczosA8zEkVi9H8CBQaMWofHQYQWoMcnR4G6myoieogkujRyEXoarhhdSkLLVfRauc4goqbGaqF?cluster=devnet) |
+| Send a quarter to a new wallet with SPL Token itself | [`WsREUHS4…`](https://explorer.solana.com/tx/WsREUHS4HFZRxknnjwycUUy3vFTLBhmjHy2NtiZYRtmEND4FV1Z9bj2KYiwEfADUQAC8Lc7yVVoSRr9DXkyGPpL?cluster=devnet) |
+| The new wallet sells them back: burned, paid the quoted SOL | [`4R4whUg3…`](https://explorer.solana.com/tx/4R4whUg3ajWhuVktabqenXeZDb9ndUn5amBaQf7hVFScf6Ft6n5biLpaEfVJmonvD3NWwYKDG8Z9CF2fbbYV6tZu?cluster=devnet) |
+| Sell half of the rest | [`5F4bTGoG…`](https://explorer.solana.com/tx/5F4bTGoGZyeFJq6fRcwZ6sQH2mFynrepaFRBnWmAAQmmUFPLMsdiVsyzdwLf45rhmcpyN1nRBnLw5EVj5jtMzGe3?cluster=devnet) |
+| Creator claims | [`4nfVYrgB…`](https://explorer.solana.com/tx/4nfVYrgBGUN4bJe3dEsTJPeakajnYkji8Q9afSznz3LhbL3zcgzd6adpCEAZRoeesb93veoQTVuSW1zYwzZpkjrT?cluster=devnet) |
+| Platform claims | [`5BwtLzHZ…`](https://explorer.solana.com/tx/5BwtLzHZ1V1FhiDfL7H8ePukNLm9YBGWv9F52Ca6rhELLUi2dmuML4EswP5WR1qgQuDKHstyYMQhHoRdB5cBMvqJ?cluster=devnet) |
+| Launch with a 20% anti-sniper fee over 150 slots | [`33LxTsVB…`](https://explorer.solana.com/tx/33LxTsVB43BCnRxwX4utkreotugE19BXhMF4APCA6PYiFpfAqvYsg6F2hVEiEeeSKrZKCNtq5XwG7RFyc7g12r3c?cluster=devnet) |
+| An early buy pays 20.47%; the creator still gets only 0.7% | [`42UNCe38…`](https://explorer.solana.com/tx/42UNCe38ekKo4uFVusdbgsy5tA9boEktN15srdjbbjpnpDteWsuo4Ldu2VKDoteJBEaCvyaXHkajuEJ1hQmLJZBi?cluster=devnet) |
+| Launch a small sale (1% of a billion tokens), so it sells out cheaply | [`58hSfJQW…`](https://explorer.solana.com/tx/58hSfJQWxFHiQa9VWPxoNK4fGXtGPYk9m7Tuyw88uyQaYiYigGgQKAqNNUQduUWWbgHwfJvn5n6Zyjz9uSsCKupQ?cluster=devnet) |
+| Buy the rest: sold out, 0.0101 SOL raised | [`57DgnLNt…`](https://explorer.solana.com/tx/57DgnLNt4vZYNbaj9KHJCe7AHqPL6fPnvTh38p1XacucuKvo19dna9334xHXULSRWDBwfpgPpcmRW5rE6B2fyHv6?cluster=devnet) |
+| Graduate: 0.010101011 SOL and 9,900,000 tokens into a new pool, the mint authority removed; the pool opens within 9 × 10⁻⁸ of the curve's closing price | [`2KzUytee…`](https://explorer.solana.com/tx/2KzUyteegedTYTjh541g7DM8eHzPZGepYPuRzxF2yaDCQfyyH8sxnAno7fdddP47wjaapqERQ7t8ntfQQXmCYycn?cluster=devnet) |
+| Buy from the pool for 0.002 SOL | [`4vtAFAjM…`](https://explorer.solana.com/tx/4vtAFAjMdAfvmyFKfG68ZBdRi9aNcJVVnEkKJQucmwUiFZpTJWwHNoejNMECXgGAoZJi8mWAZL793GJYazdA3wUz?cluster=devnet) |
+| Sell half the tokens held into the pool | [`5q3mZJ1p…`](https://explorer.solana.com/tx/5q3mZJ1pt8SHfVEgPDDWyUinxsE7Lsor7cXm83SLNBNwSqhiwsfXve6RKMVE4E6FSNsZJZuet9QoTduWYEAX8yHm?cluster=devnet) |
 
-After each step the script checks that the curve's books balance and that
-the mint's supply equals the tokens sold.
+After each step the script checks that the curve's and the pool's books
+balance, that the mint's supply equals the tokens sold (and, once
+graduated, the tokens for sale plus the pool allotment), that the vault
+holds the pool's token reserve, and that k never fell.
 
-### The first version, without SPL tokens
+### Earlier versions
+
+The second version (SPL tokens, no metadata or pool; graduation only closed
+buys) is still deployed at
+[`H2kFhnUoupgexVgoF2qNBJjovqxwGzdAWLA1QU8FeGCH`](https://explorer.solana.com/address/H2kFhnUoupgexVgoF2qNBJjovqxwGzdAWLA1QU8FeGCH?cluster=devnet), with config
+[`4yourJMcPGT12Xym2TS4iwFBdrkxmQByjvYveyMcrNSg`](https://explorer.solana.com/address/4yourJMcPGT12Xym2TS4iwFBdrkxmQByjvYveyMcrNSg?cluster=devnet). Its source is
+[`programs/launchpad.rt` at 4f492e0](https://github.com/RattleSolana/Rattle-Launchpad/blob/4f492e0/programs/launchpad.rt),
+with the devnet transactions its README lists there.
+
+#### The first version, without SPL tokens
 
 Still deployed, from [`programs/launchpad_v1.rt`](programs/launchpad_v1.rt):
 token balances were records kept by the program, and buys paid by a SOL
@@ -105,50 +152,56 @@ checked against the app's quotes:
 
 ## In the repository
 
-* [`programs/launchpad.rt`](programs/launchpad.rt): the program, in Rattle,
-  with its account layouts and instructions documented at the top.
+* [`programs/launchpad.rt`](programs/launchpad.rt): the launchpad, in
+  Rattle, with its account layouts and instructions documented at the top.
+* [`programs/pool.rt`](programs/pool.rt): the pool launches graduate into.
+* [`docs/AUDIT.md`](docs/AUDIT.md): every invariant mapped to the tests
+  that check it, the trust model and the known limitations.
 * [`programs/launchpad_v1.rt`](programs/launchpad_v1.rt): the first
   version, still deployed, kept so its program can be checked against its
   source.
-* [`tests/`](tests): compiles the program with rattle-svm and runs it in
-  Solana's VM ([litesvm](https://github.com/LiteSVM/litesvm), mainnet
-  features) with the real SPL Token and associated token account programs,
-  against a reference model. Eleven tests: random trading through the
-  anti-sniper window matches the model to the lamport and the token, with
-  the books balanced, k never falling, and the mint's supply equal to the
-  tokens sold after every step; the mint's terms (program-address authority,
-  no freeze authority, 6 decimals); bought tokens moved with SPL Token and
-  sold back by their new holder; the fee split and both claims; the
-  anti-sniper fee's decay, slot by slot; round trips never profit;
-  graduation, charging only what the last tokens cost, with buys closed and
-  sells open; config updates by the admin alone, with launches keeping their
-  terms; every bad launch parameter refused, and the extreme allowed ones
-  still exact; stray SOL neither blocking trades nor claimable; and attacks
-  refused without changing anything: burning someone else's tokens, missing
-  signatures, another launch's mint or token account, a fake token account,
-  fake token and system programs, a mint authority that isn't the program
-  address, launching with the attacker's own mint or as mint authority, a
-  buyer without the SOL, fake curves and configs, one account type posing as
-  another, duplicate accounts, initializing twice, launching into someone
-  else's account, a second config, a fake fee recipient, either side claiming
-  the other's fees, selling what isn't held, slippage, and bad instruction
-  data. [`tests/tests/launchpad_v1.rs`](tests/tests/launchpad_v1.rs) keeps
-  the first version's nine tests running.
-* [`app/`](app): a static web page to launch tokens, trade them and claim
-  fees with a browser wallet, showing balances from your SPL token account,
-  and the devnet scripts above.
+* [`tests/`](tests): compiles both programs with rattle-svm and runs them
+  in Solana's VM ([litesvm](https://github.com/LiteSVM/litesvm), mainnet
+  features) with the real SPL Token, associated token account and Token
+  Metadata programs (the last fetched from devnet by
+  [`tests/fetch-fixtures.sh`](tests/fetch-fixtures.sh)), against reference
+  models. Eighteen tests: random trading through the anti-sniper window
+  matches the model to the lamport and the token, with the books balanced,
+  k never falling, and the mint's supply equal to the tokens sold after
+  every step; the mint's terms; the metadata's exact name, symbol and URI,
+  immutable, and its bounds; bought tokens moved with SPL Token and sold
+  back by their new holder; the fee split and both claims; the anti-sniper
+  fee's decay; round trips never profit; selling out, charging only what
+  the last tokens cost and closing the curve; graduation moving exactly the
+  SOL raised and the allotment fixed at launch, at the curve's closing
+  price, with the mint authority removed and fees still claimable; no
+  graduation before selling out or twice; random pool swaps matching the
+  model with k never falling; config updates by the admin alone; every bad
+  launch parameter refused, and the extreme allowed ones still exact
+  through graduation; stray SOL neither blocking trading nor claimable; and
+  attacks refused without changing anything, on the curve, the metadata,
+  graduation and the pool (fake programs, accounts and vaults, another
+  launch's mint, missing signatures, duplicates, initializing twice,
+  opening a pool for someone else's mint, withdrawing liquidity, slippage,
+  and more; the full list is in [`docs/AUDIT.md`](docs/AUDIT.md)).
+  [`tests/tests/launchpad_v1.rs`](tests/tests/launchpad_v1.rs) keeps the
+  first version's nine tests running.
+* [`app/`](app): a static web page to launch tokens with metadata, trade
+  them on the curve and then in their pool, graduate them and claim fees
+  with a browser wallet, and the devnet scripts above.
 
 ```console
-cd tests && cargo test --release        # the program in Solana's VM
+cd tests && ./fetch-fixtures.sh && cargo test --release   # both programs in Solana's VM
 cd app && python3 -m http.server 8080   # the page, with a wallet on devnet
 ```
 
 ## Status
 
-In development, on devnet. Not audited. The contracts in the source have
-not yet been checked by Rattle's prover. Next: token metadata (name, symbol
-and image through the metadata program, so wallets show more than the mint
-address), and moving a graduated curve's liquidity into an AMM pool.
+In development, on devnet only; never deployed to mainnet. Not audited:
+[`docs/AUDIT.md`](docs/AUDIT.md) is a map for reviewers, not an audit. The
+contracts in the source have not yet been checked by Rattle's prover. Both
+programs' upgrade authority is a single devnet key; it must become a
+multisig (or the programs immutable) before any mainnet use.
 
 ## License
 

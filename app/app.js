@@ -13,6 +13,7 @@ let wallet = null; // the wallet's provider, once connected
 let config = null;
 let slot = 0n; // the cluster's slot, refreshed with the page
 let open = null; // the curve shown in the dialog
+let pool = null; // its pool, once it graduated
 let held = 0n; // the wallet's balance of its token, from its SPL token account
 let side = "buy";
 
@@ -147,7 +148,7 @@ async function loadLaunches() {
     bar.append(fill);
     card.append(h, by,
       row("Market cap", sol(BigInt(Math.round(lp.marketCapSol(c) * 1e9)))),
-      row(c.graduated ? "Graduated" : "Sold", c.graduated ? sol(c.raisedSol) : `${(lp.progress(c) * 100).toFixed(2)}%`),
+      row(c.graduated ? "Graduated, raised" : c.soldOut ? "Sold out, raised" : "Sold", c.soldOut ? sol(c.raisedSol) : `${(lp.progress(c) * 100).toFixed(2)}%`),
       row("Creator earns", pct(c.creatorBps)),
       bar);
     card.onclick = () => showDetail(c.key);
@@ -178,6 +179,17 @@ async function launch() {
     toast("A name is 1 to 32 bytes.", null, true);
     return;
   }
+  const symbol = $("symbol").value.trim();
+  const uri = $("uri").value.trim();
+  const bytes = (s) => new TextEncoder().encode(s).length;
+  if (!symbol || bytes(symbol) > lp.META_LIMITS.symbol) {
+    toast("A symbol is 1 to 10 bytes.", null, true);
+    return;
+  }
+  if (bytes(uri) > lp.META_LIMITS.uri) {
+    toast("A metadata URI is at most 200 bytes.", null, true);
+    return;
+  }
   const params = launchParams();
   if (typeof params === "string") {
     toast(params, null, true);
@@ -185,9 +197,11 @@ async function launch() {
   }
   $("launch").disabled = true;
   try {
-    const built = await lp.launchTx(conn, wallet.publicKey, name, params);
+    const built = await lp.launchTx(conn, wallet.publicKey, name, params, { symbol, uri });
     if (await send(built, `Launch ${name}`)) {
       $("name").value = "";
+      $("symbol").value = "";
+      $("uri").value = "";
       await loadLaunches();
       await showDetail(built.curve);
     }
@@ -231,17 +245,20 @@ async function showDetail(key) {
   }
   open = c;
   slot = s;
+  pool = c.graduated ? await lp.fetchPool(conn, c.pool) : null;
   history.replaceState(null, "", `?token=${c.key.toBase58()}`);
   $("d-name").textContent = c.name || "(unnamed)";
   const badge = $("d-badge");
   const sniping = lp.sniperBps(c, slot);
-  badge.className = c.graduated ? "badge grad" : sniping > 0n ? "badge snipe" : "";
-  badge.textContent = c.graduated ? "graduated" : sniping > 0n ? `anti-sniper +${pct(sniping)}` : "";
+  badge.className = c.soldOut ? "badge grad" : sniping > 0n ? "badge snipe" : "";
+  badge.textContent = c.graduated ? "in its pool" : c.soldOut ? "sold out" : sniping > 0n ? `anti-sniper +${pct(sniping)}` : "";
   $("d-key").textContent = c.key.toBase58();
-  $("d-price").textContent = `${lp.priceSol(c).toPrecision(3)} SOL`;
-  $("d-mcap").textContent = sol(BigInt(Math.round(lp.marketCapSol(c) * 1e9)));
-  $("d-sol").textContent = sol(c.realSol);
-  $("d-fee").textContent = pct(lp.feeBps(c, slot));
+  const price = pool ? lp.poolPriceSol(pool) : lp.priceSol(c);
+  $("d-price").textContent = `${price.toPrecision(3)} SOL`;
+  $("d-mcap").textContent = sol(BigInt(Math.round(price * Number(c.startVirtualTokens) / 1e6 * 1e9)));
+  $("d-sol").textContent = pool ? `${sol(pool.sol)} (pool)` : sol(c.realSol);
+  $("d-fee").textContent = pool ? pct(lp.POOL_FEE_BPS) : pct(lp.feeBps(c, slot));
+  $("graduate").hidden = !(wallet && c.soldOut && !c.graduated);
   drawChart(c);
   held = wallet ? await lp.tokenBalance(conn, c.key, wallet.publicKey) : 0n;
   $("holding").textContent = wallet ? `You hold ${tokens(held)} tokens (SPL mint ${c.mint.toBase58()}).` : "Connect a wallet to trade.";
@@ -275,8 +292,13 @@ function currentQuote() {
   if (!open) return null;
   const amount = parseAmount($("amount").value, side === "buy" ? 9 : 6);
   if (amount === null || amount === 0n) return null;
+  if (open.soldOut && !pool) return { amount, error: "Sold out: graduate it into its pool to keep trading." };
+  if (pool) {
+    if (side === "sell" && amount > held) return { amount, error: "You don't hold that many tokens." };
+    const out = side === "buy" ? lp.quotePoolBuy(pool, amount) : lp.quotePoolSell(pool, amount);
+    return out && { amount, out, min: lp.withSlippage(out), fee: lp.bpsUp(amount, lp.POOL_FEE_BPS), unspent: 0n, inPool: true };
+  }
   if (side === "buy") {
-    if (open.graduated) return { amount, error: "This launch graduated: buys are closed." };
     const q = lp.quoteBuy(open, amount, slot);
     return q && { amount, out: q.tokensOut, min: lp.withSlippage(q.tokensOut), unspent: q.refund, fee: q.fee };
   }
@@ -292,6 +314,10 @@ function updateQuote() {
     el.textContent = "\u00a0";
   } else if (q.error) {
     el.textContent = q.error;
+  } else if (q.inPool) {
+    el.textContent = side === "buy"
+      ? `≈ ${tokens(q.out)} tokens from the pool (at least ${tokens(q.min)}); fee ${sol(q.fee)}, kept by the pool`
+      : `≈ ${sol(q.out)} from the pool (at least ${sol(q.min)}); fee ${tokens(q.fee)} tokens, kept by the pool`;
   } else if (side === "buy") {
     el.textContent = `≈ ${tokens(q.out)} tokens (at least ${tokens(q.min)}); fee ${sol(q.fee)}${q.unspent > 0n ? `; the sale sells out, so ${sol(q.unspent)} of it stays in your wallet` : ""}`;
   } else {
@@ -304,14 +330,32 @@ async function trade() {
   const q = currentQuote();
   if (!q || q.error || !wallet) return;
   $("trade").disabled = true;
-  if (side === "buy") {
+  if (pool) {
+    await send(side === "buy"
+      ? lp.poolBuyTx(wallet.publicKey, pool.key, open.mint, q.amount, q.min)
+      : lp.poolSellTx(wallet.publicKey, pool.key, open.mint, q.amount, q.min), `${side === "buy" ? "Buy" : "Sell"} ${open.name} in its pool`);
+  } else if (side === "buy") {
     await send(lp.buyTx(wallet.publicKey, open.key, q.amount, q.min), `Buy ${open.name}`);
   } else {
     await send(lp.sellTx(wallet.publicKey, open.key, q.amount, q.min), `Sell ${open.name}`);
   }
   $("amount").value = "";
   await showDetail(open.key);
+  // The buy that sells out a launch is followed straight away by its graduation.
+  if (open.soldOut && !open.graduated) await graduate();
   loadLaunches();
+}
+
+/** Moves a sold-out launch into its pool; anyone may, paying the pool's rent. */
+async function graduate() {
+  $("graduate").disabled = true;
+  try {
+    const built = await lp.graduateTx(conn, wallet.publicKey, open.key);
+    await send(built, `Graduate ${open.name} into its pool`);
+    await showDetail(open.key);
+  } finally {
+    $("graduate").disabled = false;
+  }
 }
 
 async function claim(which) {
@@ -332,6 +376,7 @@ $("refresh").onclick = loadLaunches;
 $("close").onclick = () => { $("detail").close(); open = null; history.replaceState(null, "", location.pathname); };
 $("amount").oninput = updateQuote;
 $("trade").onclick = trade;
+$("graduate").onclick = graduate;
 $("claim-creator").onclick = () => claim("creator");
 $("claim-platform").onclick = () => claim("platform");
 document.querySelectorAll(".tab").forEach((t) => (t.onclick = () => setSide(t.dataset.side)));
