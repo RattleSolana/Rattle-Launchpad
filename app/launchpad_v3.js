@@ -22,6 +22,21 @@ export const BURN_LP = 128n;
 export const CPMM_INDEX_SHIFT = 32n;
 /** What graduate_cpmm lends the curve's authority beyond the create-pool fee; the change comes back. */
 export const CPMM_RENT_ALLOWANCE = 50_000_000n;
+/**
+ * A CPMM launch sold out this many slots ago (about a day) may graduate
+ * into pool v3 instead (state.rt, CPMM_FALLBACK_SLOTS); curves sold out
+ * before `soldOutSlot` existed read 0, so they may at once.
+ */
+export const CPMM_FALLBACK_SLOTS = 216_000n;
+export const cpmmFallbackOpen = (curve, slot) => curve.state === 1 && BigInt(slot) >= curve.soldOutSlot + CPMM_FALLBACK_SLOTS;
+/** The fallback pool's fee (state.rt, FALLBACK_POOL_FEE_BPS). */
+export const FALLBACK_POOL_FEE_BPS = 25n;
+/**
+ * Whether a graduated launch went into Raydium CPMM: its curve records
+ * the pool it went into, which on a CPMM config is pool v3's after the
+ * fallback.
+ */
+export const inCpmm = (config, curve) => config.graduateCpmm && curve.state === 2 && !curve.pool.equals(poolKeys(curve.mint).pool);
 export const SOURCE_REPO = "https://github.com/RattleSolana/Rattle-Launchpad";
 
 export const CONFIG_SIZE = 856;

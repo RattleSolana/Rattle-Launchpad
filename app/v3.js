@@ -197,12 +197,15 @@ async function quoteInfo(mint) {
 }
 
 async function loadConfigs() {
-  configs = await v3.fetchConfigs(conn);
+  // Filled in full before it replaces the list: the forms read configs (and
+  // their option indexes) while this awaits.
+  const fresh = await v3.fetchConfigs(conn);
   const known = await fetch("devnet_v3.json").then((r) => (r.ok ? r.json() : {})).catch(() => ({}));
-  for (const c of configs) {
+  for (const c of fresh) {
     c.quote = await quoteInfo(c.quoteMint);
     if (known.quoteMint && c.quoteMint.toBase58() === known.quoteMint) c.quote.symbol = "tUSDC";
   }
+  configs = fresh;
   const sel = $("config");
   sel.textContent = "";
   for (const [i, c] of configs.entries()) {
@@ -540,7 +543,9 @@ async function showDetailNow(address) {
   $("d-mcap").textContent = p === null ? "…" : priceText(c, p * (Number(c.totalSupply) / 10 ** Number(c.tokenDecimals)));
   $("d-raised").textContent = quoteText(c, curve.state === 2 ? c.threshold : curve.reserve);
   $("d-sold").textContent = `${((Number(curve.sold) / Number(c.saleAmount)) * 100).toFixed(1)}%`;
-  $("d-fee").textContent = curve.state === 0 ? pct(v3.rate(c, curve, slot)) : c.graduateCpmm ? "Raydium CPMM" : `pool ${pct(c.poolFeeBps)}`;
+  $("d-fee").textContent = curve.state === 0 ? pct(v3.rate(c, curve, slot))
+    : !c.graduateCpmm ? `pool ${pct(c.poolFeeBps)}`
+    : curve.state === 1 || v3.inCpmm(c, curve) ? "Raydium CPMM" : `pool ${pct(v3.FALLBACK_POOL_FEE_BPS)}`; // after the fallback: pool v3
   open.trades = null;
   showChart(open);
   loadHolders(open);
@@ -736,11 +741,21 @@ async function refreshWalletNow() {
   o.quoteBal = c.quoteMint.equals(v3.NATIVE_MINT) && me ? BigInt(await conn.getBalance(me)) : quoteBal;
   o.baseBal = baseBal;
   if (open !== o) return;
-  $("holding").textContent = me ? `You hold ${tokenText(c, baseBal)} ${open.symbol} and ${quoteText(c, open.quoteBal)}.` : "Connect a wallet to trade.";
+  if (me) $("holding").textContent = `You hold ${tokenText(c, baseBal)} ${open.symbol} and ${quoteText(c, open.quoteBal)}.`;
+  // The header's button is behind this dialog (a launch's link opens it first): connect from here too.
+  else $("holding").replaceChildren(Object.assign(document.createElement("button"), { id: "detail-connect", className: "linkish", textContent: "Connect a wallet", onclick: () => $("connect").onclick() }), " to trade.");
   $("graduate").hidden = !(me && curve.state === 1);
   $("graduate").textContent = c.graduateCpmm ? "Graduate into Raydium CPMM" : "Graduate into its pool";
   $("graduate-cost").hidden = !(me && curve.state === 1 && c.graduateCpmm);
   if (me && curve.state === 1 && c.graduateCpmm) showCpmmCost(o).catch(() => {});
+  // Sold out a day ago and not graduated into CPMM: anyone may graduate it
+  // into pool v3 instead (SPEC-v3, Graduation to Raydium CPMM).
+  $("graduate-fallback").hidden = true;
+  if (me && curve.state === 1 && c.graduateCpmm) {
+    patient(() => conn.getSlot("confirmed")).then((slot) => {
+      if (open === o) $("graduate-fallback").hidden = !v3.cpmmFallbackOpen(curve, slot);
+    }).catch(() => {});
+  }
   showCpmm(o);
   $("mode-out").hidden = curve.state === 2; // the pool swaps exact in
 
@@ -979,14 +994,14 @@ async function showCpmmCost(o) {
   if (open !== o || !a) return;
   const fee = v3.cpmmCreatePoolFee(a.data);
   o.cpmmFee = fee;
-  $("graduate-cost").textContent = `Graduating creates the pool on Raydium's CPMM. Whoever graduates pays its create-pool fee, ${sol(fee)} SOL, and about 0.016 SOL of rent for its accounts, and gets nothing back for it: the platform or the creator is expected to. (The transaction lends ${sol(fee + v3.CPMM_RENT_ALLOWANCE)} SOL and gives back what CPMM doesn't use.) If nobody graduates it within about a day, anyone can graduate it into this launchpad's own pool instead, with its liquidity locked.`;
+  $("graduate-cost").textContent = `Graduating creates the pool on Raydium's CPMM. Whoever graduates pays its create-pool fee, ${sol(fee)} SOL, and about 0.042 SOL of rent for its accounts (the pool, its observations, LP mint and vaults, and the locked LP's account), and gets nothing back for it: the platform or the creator is expected to. (The transaction lends ${sol(fee + v3.CPMM_RENT_ALLOWANCE)} SOL and gives back what CPMM doesn't use.) If nobody graduates it within about a day, anyone can graduate it into this launchpad's own pool instead, with its liquidity locked.`;
 }
 const sol = (lamports) => (Number(lamports) / 1e9).toLocaleString("en-US", { maximumFractionDigits: 4 });
 
 /** A CPMM launch's pool, once graduated: a link to it, and the creator fee anyone may collect into the curve. */
 function showCpmm(o) {
   const c = o.config, curve = o.curve;
-  const shown = c.graduateCpmm && curve.state === 2;
+  const shown = v3.inCpmm(c, curve); // not after the fallback into pool v3
   $("cpmm-box").hidden = !shown;
   if (!shown) return;
   $("cpmm-link").href = v3.raydiumPoolUrl(curve.pool);
@@ -1002,6 +1017,15 @@ $("cpmm-collect").onclick = async () => {
   // when it owes nothing); otherwise collect from CPMM.
   const held = (await Promise.all([o.keys.mint, o.config.quoteMint].map((m) => patient(() => v3.fetchBalance(conn, o.keys.authority, m))))).some((n) => n > 0n);
   if (await send(v3.claimCpmmFeesTx(o.keys, o.config, wallet.publicKey, held), `Collect pool fees for ${o.name}`)) await reshow(o);
+};
+
+$("graduate-fallback").onclick = async () => {
+  const o = open;
+  if (!o) return;
+  if (await send(v3.graduateTx(o.keys, o.config, wallet.publicKey), `Graduate ${o.name} into this launchpad's pool`)) {
+    await loadLaunches();
+    await reshow(o);
+  }
 };
 
 $("graduate").onclick = async () => {
@@ -1633,8 +1657,9 @@ function applyTemplate() {
   F("mig-creator").value = bpsText(t.migrationCreatorBps);
   F("lp-creator").value = bpsText(t.lpCreatorBps);
   F("pool-fee").value = bpsText(t.poolFeeBps);
-  F("graduate").value = t.cpmm ? (t.cpmm.burnLp ? "cpmm-burn" : "cpmm") : "own";
-  F("pool-fee").disabled = !!t.cpmm;
+  // A config read from the chain says graduateCpmm and burnLp (DEFAULT_TERMS: neither).
+  F("graduate").value = t.graduateCpmm ? (t.burnLp ? "cpmm-burn" : "cpmm") : "own";
+  F("pool-fee").disabled = !!t.graduateCpmm;
   F("vest").value = whole(t.vestAmount, td);
   F("cliff").value = String(t.vestCliff);
   F("duration").value = String(t.vestDuration);
