@@ -18,6 +18,8 @@ export const SOURCE_REPO = "https://github.com/RattleSolana/Rattle-Launchpad";
 
 export const CONFIG_SIZE = 856;
 export const CURVE_SIZE = 384;
+export const REFERRER_ENTRY_SIZE = 80;
+const REFERRER_MAGIC = 0x0033_5646_4552_5452n;
 export const POOL_SIZE = 256;
 export const POSITION_SIZE = 128;
 export const MINT_SIZE = 82;
@@ -396,6 +398,61 @@ function shareOf(delta, shares) {
 /** Fees a position can claim now. */
 export const claimable = (pool, pos) => pos.pending + shareOf(pool.acc - pos.snapshot, pos.shares);
 
+/**
+ * Checks every rule the program's validate_config checks, in words, then
+ * the segments (previewConfig). Returns previewConfig's fields or { error }.
+ */
+export function checkConfig(p) {
+  const fm = p.feeMode;
+  const bad = (cond, why) => (cond ? why : null);
+  const why =
+    bad(p.tokenDecimals < 6n || p.tokenDecimals > 9n, "token decimals must be 6 to 9") ??
+    bad(p.totalSupply <= 0n || p.totalSupply >= 1n << 63n, "the total supply is out of range") ??
+    bad(p.migrationFeeBps > 1_000n, "the migration fee is at most 10%") ??
+    bad(p.migrationCreatorBps > BPS || p.lpCreatorBps > BPS, "a share is at most 100%") ??
+    bad(p.poolFeeBps === 0n || p.poolFeeBps > 1_000n, "the pool fee is above 0 and at most 10%") ??
+    bad(p.metadataPolicy > 2n, "unknown metadata policy") ??
+    bad(fm > 2n, "unknown fee schedule") ??
+    bad(p.feeStartBps > 5_000n, "the starting fee is at most 50%") ??
+    bad(p.feeEndBps > p.feeStartBps, "the ending fee can't be above the starting fee") ??
+    bad(fm === 0n && p.feeEndBps !== p.feeStartBps, "a fixed fee starts and ends the same") ??
+    bad(fm !== 0n && p.feePeriod === 0n, "a falling fee needs a period") ??
+    bad(fm === 2n && (p.feeReductionBps === 0n || p.feeReductionBps >= BPS), "each step must cut the fee by more than 0% and less than 100%") ??
+    bad(p.dynMaxBps > 2_000n, "the volatility fee is at most 20%") ??
+    bad(p.dynFactor > 100_000n, "the volatility factor is at most 100,000") ??
+    bad(p.dynMaxBps > 0n && p.dynHalfLife === 0n, "a volatility fee needs a half-life") ??
+    bad(p.creatorShareBps > BPS, "the creator's share is at most 100%") ??
+    bad(p.referralShareBps > 5_000n, "the referral share is at most 50%") ??
+    bad(p.vestAmount === 0n && (p.vestCliff !== 0n || p.vestDuration !== 0n), "a cliff or duration needs a vesting amount") ??
+    bad(!p.segments.length || p.segments.length > 16, "one to sixteen segments") ??
+    null;
+  if (why) return { error: why };
+  const out = previewConfig(p);
+  if (out.error) return out;
+  if (out.poolTokens >= 1n << 63n) return { error: "the pool would be too large" };
+  if (out.needed > p.totalSupply) {
+    const whole = (Number(out.needed) / 10 ** Number(p.tokenDecimals)).toLocaleString("en-US", { maximumFractionDigits: 2 });
+    return { error: `the supply is too small: the sale, the pool and vesting need ${whole} tokens` };
+  }
+  return out;
+}
+
+/**
+ * One segment from simple terms: `sale` token units sold from `startPrice`
+ * (quote units per token unit) until they have raised `raise` quote units.
+ * The segment is the constant product vq·vt with vq/vt the start price:
+ * selling `sale` raises vq·sale/(vt − sale), so vt = raise·sale/(raise − startPrice·sale).
+ * Returns [end, vq, vt], or null when the raise is no more than the sale at the start price.
+ */
+export function segmentFor(sale, startPrice, raise) {
+  const r = Number(raise), n = Number(sale);
+  if (!(n > 0) || !(startPrice > 0) || !(r > startPrice * n)) return null;
+  const vt = (r * n) / (r - startPrice * n);
+  const vq = startPrice * vt;
+  if (!Number.isFinite(vt) || vq < 1 || vt > 2 ** 60) return null;
+  return [sale, BigInt(Math.round(vq)), BigInt(Math.ceil(vt))];
+}
+
 /** Validates a config the way the program does; returns its computed fields or { error }. */
 export function previewConfig(p) {
   const segments = [];
@@ -465,6 +522,19 @@ export async function launchTx(conn, creator, config, meta, firstBuy) {
     if (config.quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(ata(creator, NATIVE_MINT), creator));
   }
   return { tx, curve, keys: k };
+}
+
+export function decodeReferrerEntry(data, address) {
+  if (!data || data.length < REFERRER_ENTRY_SIZE || u64(data, 0) !== REFERRER_MAGIC) return null;
+  return { address, config: key(data, 8), owner: key(data, 40) };
+}
+
+/** The allow-list entries of a config (one read, filtered on the chain). */
+export async function fetchReferrerEntries(conn, config) {
+  const list = await rateLimited(() => conn.getProgramAccounts(PROGRAM_ID, {
+    filters: [{ dataSize: REFERRER_ENTRY_SIZE }, { memcmp: { offset: 8, bytes: config.toBase58() } }],
+  }));
+  return list.map(({ pubkey, account }) => decodeReferrerEntry(account.data, pubkey)).filter(Boolean);
 }
 
 /** A config's allow-list entry for referrer accounts owned by `owner`. */

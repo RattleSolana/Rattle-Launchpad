@@ -41,7 +41,7 @@ export function compact(x) {
  * price spans more than 30x, so early segments don't flatten into the axis.
  * Hovering shows the price at that point.
  */
-export function drawCurve(svg, { points, marks = [], sold = null, unit = "", end = "" }) {
+export function drawCurve(svg, { points, marks = [], sold = null, unit = "", end = "", start = "0% sold", tip: tipText = null }) {
   const W = svg.viewBox.baseVal.width, H = svg.viewBox.baseVal.height;
   const L = 58, R = 12, T = 14, B = 26;
   const prices = points.map((p) => p[1]).filter((p) => p > 0);
@@ -61,7 +61,7 @@ export function drawCurve(svg, { points, marks = [], sold = null, unit = "", end
     svg.append(el("line", { x1: L, x2: W - R, y1: y, y2: y, stroke: COLORS.grid }));
     svg.append(el("text", { x: L - 6, y: y + 4, "text-anchor": "end", "font-size": 11, fill: COLORS.text }, compact(p)));
   }
-  svg.append(el("text", { x: L, y: H - 8, "font-size": 11, fill: COLORS.text }, "0% sold"));
+  svg.append(el("text", { x: L, y: H - 8, "font-size": 11, fill: COLORS.text }, start));
   svg.append(el("text", { x: W - R, y: H - 8, "font-size": 11, fill: COLORS.text, "text-anchor": "end" }, end || "100% sold"));
   if (unit) svg.append(el("text", { x: L, y: T - 2, "font-size": 11, fill: COLORS.text }, `${unit}${log ? " · log scale" : ""}`));
 
@@ -93,7 +93,7 @@ export function drawCurve(svg, { points, marks = [], sold = null, unit = "", end
     const s = Math.min(1, Math.max(0, (x - L) / (W - L - R)));
     const p = points.reduce((a, b) => (Math.abs(b[0] - s) < Math.abs(a[0] - s) ? b : a));
     cross.setAttribute("x1", X(p[0])); cross.setAttribute("x2", X(p[0]));
-    tip.textContent = `${(p[0] * 100).toFixed(1)}% sold · ${compact(p[1])} ${unit}`;
+    tip.textContent = tipText ? tipText(p) : `${(p[0] * 100).toFixed(1)}% sold · ${compact(p[1])} ${unit}`;
     const right = X(p[0]) > W * 0.6;
     tip.setAttribute("x", X(p[0]) + (right ? -6 : 6));
     tip.setAttribute("text-anchor", right ? "end" : "start");

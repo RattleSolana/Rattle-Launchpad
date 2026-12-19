@@ -20,6 +20,7 @@
     <button class="nav-tab active" data-view="explore">Explore</button>
     <button class="nav-tab" data-view="launch">Launch</button>
     <button class="nav-tab" data-view="dashboard">Dashboard</button>
+    <button class="nav-tab" data-view="platform">Platform</button>
   </nav>
   <div><a href="index.html" class="btn ghost">v2</a> <button id="connect" class="btn">Connect wallet</button></div>
 </header>
@@ -125,6 +126,113 @@
     </div>
     <div class="tiles" id="dash-tiles"></div>
     <div id="dash-list" class="dash-list"><p class="muted">Connect a wallet to see the launches you created and the rewards they earn.</p></div>
+  </section>
+  <!-- Platform console --------------------------------------------- -->
+  <section id="view-platform" class="view" hidden>
+    <div class="tokens-head">
+      <div>
+        <h2>Platform console</h2>
+        <p class="muted" id="plat-who">Connect the wallet that owns your configs.</p>
+      </div>
+      <button id="plat-refresh" class="btn ghost">Refresh</button>
+    </div>
+    <div class="tiles" id="plat-tiles"></div>
+    <div id="plat-configs" class="dash-list"></div>
+
+    <h2 class="plat-h">New config</h2>
+    <div class="wizard plat-new">
+      <div class="card">
+        <form id="cfg-form" autocomplete="off">
+          <label for="cf-template">Start from</label>
+          <select id="cf-template"></select>
+
+          <fieldset>
+            <legend>Token and quote</legend>
+            <div class="options">
+              <div><label for="cf-quote">Quote</label><select id="cf-quote"></select></div>
+              <div><label for="cf-decimals">Token decimals</label><input id="cf-decimals" inputmode="numeric"></div>
+            </div>
+            <label for="cf-quote-other" id="cf-quote-other-label" hidden>Quote mint</label>
+            <input id="cf-quote-other" hidden placeholder="Mint address">
+            <label for="cf-supply">Total supply (tokens)</label>
+            <input id="cf-supply" inputmode="decimal">
+          </fieldset>
+
+          <fieldset>
+            <legend>Price curve</legend>
+            <div class="options three">
+              <div><label for="cf-sale">For sale (tokens)</label><input id="cf-sale" inputmode="decimal"></div>
+              <div><label for="cf-start">Start price</label><input id="cf-start" inputmode="decimal"></div>
+              <div><label for="cf-raise">Raise</label><input id="cf-raise" inputmode="decimal"></div>
+            </div>
+            <details>
+              <summary>Segments (exact)</summary>
+              <p class="hint">One per line: end vq vt, in base units. The three fields above write one segment here; a template may bring several.</p>
+              <textarea id="cf-segments" rows="3" spellcheck="false"></textarea>
+            </details>
+          </fieldset>
+
+          <fieldset>
+            <legend>Trading fee</legend>
+            <div class="options three">
+              <div><label for="cf-schedule">Schedule</label><select id="cf-schedule"><option value="0">fixed</option><option value="1">linear</option><option value="2">exponential</option></select></div>
+              <div><label for="cf-fee-start">Start %</label><input id="cf-fee-start" inputmode="decimal"></div>
+              <div><label for="cf-fee-end">End %</label><input id="cf-fee-end" inputmode="decimal"></div>
+              <div><label for="cf-period">Period (slots)</label><input id="cf-period" inputmode="numeric"></div>
+              <div><label for="cf-reduction">Cut per step %</label><input id="cf-reduction" inputmode="decimal"></div>
+              <div><label for="cf-dyn-max">Volatility fee, max %</label><input id="cf-dyn-max" inputmode="decimal"></div>
+              <div><label for="cf-dyn-factor">Volatility factor</label><input id="cf-dyn-factor" inputmode="numeric"></div>
+              <div><label for="cf-dyn-half">Half-life (slots)</label><input id="cf-dyn-half" inputmode="numeric"></div>
+            </div>
+            <div class="options three">
+              <div><label for="cf-creator">Creator share %</label><input id="cf-creator" inputmode="decimal"></div>
+              <div><label for="cf-referral">Referral share %</label><input id="cf-referral" inputmode="decimal"></div>
+            </div>
+            <label class="toggle"><input type="checkbox" id="cf-allowlist"> Pay only referrers on my allow-list</label>
+            <label class="toggle"><input type="checkbox" id="cf-base-fees"> Buys pay their fee in the token bought</label>
+          </fieldset>
+
+          <fieldset>
+            <legend>Graduation and vesting</legend>
+            <div class="options three">
+              <div><label for="cf-mig-fee">Migration fee %</label><input id="cf-mig-fee" inputmode="decimal"></div>
+              <div><label for="cf-mig-creator">Creator's part %</label><input id="cf-mig-creator" inputmode="decimal"></div>
+              <div><label for="cf-lp-creator">Creator's locked LP %</label><input id="cf-lp-creator" inputmode="decimal"></div>
+              <div><label for="cf-pool-fee">Pool fee %</label><input id="cf-pool-fee" inputmode="decimal"></div>
+              <div><label for="cf-vest">Vesting (tokens)</label><input id="cf-vest" inputmode="decimal"></div>
+              <div><label for="cf-cliff">Cliff (slots)</label><input id="cf-cliff" inputmode="numeric"></div>
+              <div><label for="cf-duration">Duration (slots)</label><input id="cf-duration" inputmode="numeric"></div>
+              <div class="span2"><label for="cf-policy">Metadata</label><select id="cf-policy"><option value="0">immutable</option><option value="1">creator can update</option><option value="2">platform can update</option></select></div>
+            </div>
+          </fieldset>
+
+          <fieldset>
+            <legend>Where money goes</legend>
+            <label for="cf-recipient">Platform fees to</label>
+            <input id="cf-recipient" class="mono" placeholder="Your wallet">
+            <label for="cf-leftover">Unsold leftover tokens to</label>
+            <input id="cf-leftover" class="mono" placeholder="Your wallet">
+          </fieldset>
+          <p id="cfg-error" class="cfg-error" hidden></p>
+          <button id="cfg-create" type="submit" class="btn primary">Create config</button>
+          <p class="hint">A config can't change once created. Its rent (about 0.007 SOL) comes from your wallet.</p>
+        </form>
+      </div>
+
+      <div class="card preview-card">
+        <div class="preview-head">
+          <h2>Price as the supply sells</h2>
+          <span class="muted" id="cfg-unit"></span>
+        </div>
+        <svg id="cfg-curve" viewBox="0 0 640 260" role="img" aria-label="The new config's price curve"></svg>
+        <div class="preview-head">
+          <h2>Trading fee after launch</h2>
+          <span class="muted" id="cfg-fee-unit">% of each trade</span>
+        </div>
+        <svg id="cfg-fee" viewBox="0 0 640 180" role="img" aria-label="The new config's fee over time"></svg>
+        <div class="facts" id="cfg-facts"></div>
+      </div>
+    </div>
   </section>
 </main>
 

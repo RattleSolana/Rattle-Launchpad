@@ -4,7 +4,7 @@
 // launchpad_v3.js, which computes exactly what the program does. Names come
 // from the chain, so they are only ever set as text.
 
-import { Connection, PublicKey } from "@solana/web3.js";
+import { Connection, PublicKey, Transaction } from "@solana/web3.js";
 import * as v3 from "./launchpad_v3.js";
 import { rawSourcesAt, sourceSha256, sourcesAt, verify } from "./verify_v3.js";
 import * as charts from "./charts.js";
@@ -95,6 +95,7 @@ $("connect").onclick = async () => {
     await showBalance();
     if (!$("view-launch").hidden) goStep(step);
     if (!$("view-dashboard").hidden) loadDashboard();
+    if (!$("view-platform").hidden) loadPlatform();
     if (open) await showDetail(open.curve.address);
   } catch (e) {
     toast(`Wallet: ${e.message ?? e}`, null, true);
@@ -159,10 +160,9 @@ async function loadConfigs() {
   showConfig();
 }
 
-function showConfig() {
-  const c = configs[Number($("config").value)];
-  if (!c) return;
-  const lines = [
+/** A config's terms in words: its policy, as the wizard and the console show it. */
+function configLines(c) {
+  return [
     `Quote: ${c.quote.symbol} · supply ${tokenText(c, c.totalSupply)} (${c.tokenDecimals} decimals), ${tokenText(c, c.saleAmount)} for sale in ${c.segments.length} segment${c.segments.length > 1 ? "s" : ""}`,
     `Fee: ${c.feeMode === 0n ? pct(c.feeStartBps) : `${pct(c.feeStartBps)} falling ${v3.FEE_MODES[Number(c.feeMode)]}ly to ${pct(c.feeEndBps)} over ${c.feePeriod}${c.feeMode === 2n ? "-slot steps" : " slots"}`}${c.dynMaxBps > 0n ? `, plus up to ${pct(c.dynMaxBps)} when volatile` : ""}`,
     ...(c.baseFees ? ["Buys pay their fee in the tokens bought, sells in the quote: fees accrue in both"] : []),
@@ -171,6 +171,12 @@ function showConfig() {
     c.vestAmount > 0n ? `Creator vesting: ${tokenText(c, c.vestAmount)} tokens over ${c.vestDuration} slots after a ${c.vestCliff}-slot cliff, from graduation` : "No creator vesting",
     `Metadata: ${v3.POLICIES[Number(c.metadataPolicy)]}`,
   ];
+}
+
+function showConfig() {
+  const c = configs[Number($("config").value)];
+  if (!c) return;
+  const lines = configLines(c);
   $("terms").replaceChildren(...lines.map((t) => Object.assign(document.createElement("div"), { textContent: t })));
   $("first-buy-label").textContent = `First buy (${c.quote.symbol})`;
   $("meta-note").textContent = c.metadataPolicy === 0n
@@ -269,6 +275,7 @@ function showView(name) {
   document.querySelectorAll(".view").forEach((v) => (v.hidden = v.id !== `view-${name}`));
   document.querySelectorAll(".nav-tab").forEach((t) => t.classList.toggle("active", t.dataset.view === name));
   if (name === "dashboard") loadDashboard();
+  if (name === "platform") loadPlatform();
   if (name === "launch") goStep(step);
 }
 document.querySelectorAll(".nav-tab").forEach((t) => (t.onclick = () => showView(t.dataset.view)));
@@ -1143,11 +1150,415 @@ function platformRow(l) {
   return row;
 }
 
+// -------------------------------------------------------- platform console
+//
+// For a partner: the configs they own (their terms), each config's launches
+// with what they raised, their trade volume and the platform fees owed, the
+// allow-list of a config that has one, and a form for a new config with its
+// curve and fee schedule drawn as it is filled in. ?partner=<wallet> shows
+// another partner's console, read only.
+
+const PARTNER = (() => { try { return params.get("partner") ? new PublicKey(params.get("partner")) : null; } catch { return null; } })();
+const partnerKey = () => PARTNER ?? wallet?.publicKey ?? null;
+const isMe = (k) => !!wallet && k.equals(wallet.publicKey);
+const volumes = new Map(); // curve → quote moved by its trades, as counted
+const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+let platLoading = null;
+
+async function loadPlatform() {
+  if (platLoading) return platLoading;
+  platLoading = (async () => {
+    const me = partnerKey();
+    await loadConfigs();
+    fillTemplates();
+    if (!me) {
+      $("plat-who").textContent = "Connect the wallet that owns your configs, or create your first one below.";
+      $("plat-tiles").textContent = "";
+      $("plat-configs").textContent = "";
+      return;
+    }
+    $("plat-who").textContent = `Configs owned by ${short(me.toBase58())}${isMe(me) ? " (you)" : " · read only"}`;
+    $("plat-configs").replaceChildren(el("p", { className: "muted", textContent: "Loading…" }));
+    await loadLaunches();
+    const mine = configs.filter((c) => c.partner.equals(me)).sort((a, b) => Number(a.id - b.id));
+    const on = (c) => [...(params.has("layout-test") ? layoutTestRows(c) : []), ...launches.filter((l) => l.curve.config.equals(c.address))];
+    const all = mine.flatMap((c) => on(c));
+    $("plat-tiles").replaceChildren(
+      tile("Configs", String(mine.length), `${mine.filter((c) => c.referrerAllowlist).length} with an allow-list`),
+      tile("Launches", String(all.length), `${all.filter((l) => l.curve.state === 0).length} trading · ${all.filter((l) => l.curve.state === 2).length} graduated`),
+      tile("Raised", sumText(all.map((l) => [l.config, raised(l)])), "on your configs' curves"),
+      tile("Platform fees to claim", sumText(all.map((l) => [l.config, l.curve.platformFees])) + (all.some((l) => l.curve.platformBaseFees > 0n) ? " + tokens" : ""), "your share of every trading fee"),
+    );
+    const list = $("plat-configs");
+    list.textContent = "";
+    if (!mine.length) list.append(el("p", { className: "muted", textContent: "No configs yet: create one below." }));
+    for (const c of mine) list.append(configCard(c, on(c)));
+  })();
+  try { await platLoading; } catch (e) { $("plat-configs").textContent = `Couldn't load: ${e.message}`; } finally { platLoading = null; }
+}
+$("plat-refresh").onclick = loadPlatform;
+
+function tile(k, v, sub) {
+  const d = el("div", { className: "tile" }, el("span", { textContent: k }), el("strong", { textContent: v }));
+  if (sub) d.append(el("small", { className: "muted", textContent: sub }));
+  return d;
+}
+
+/** Worst-case rows for the layout test (?layout-test): the longest names, the largest amounts. */
+const layoutTestRows = (c) => [0, 2].map((state) => ({
+  name: ["W".repeat(32), "Ünïcödé naмe wíth wide glyphs ✦✦"][state / 2], symbol: "WWWWWWWWWW", config: c, uri: "",
+  curve: { address: c.address, config: c.address, mint: null, state, reserve: (1n << 62n) + 12345n, platformFees: (1n << 62n) + 6789n, platformBaseFees: state ? (1n << 62n) : 0n },
+}));
+
+/** What a launch has raised: its reserve, or the whole raise once graduated. */
+const raised = (l) => (l.curve.state === 2 ? l.config.threshold : l.curve.reserve);
+
+function configCard(c, ls) {
+  const card = el("div", { className: "dash-row card plat-config" });
+  card.dataset.config = c.address.toBase58();
+  const flags = [c.quote.symbol, ...(c.referrerAllowlist ? ["allow-list"] : []), ...(c.baseFees ? ["fees in both"] : [])];
+  const link = el("a", { className: "mono muted", href: explorer("address", c.address.toBase58()), target: "_blank", rel: "noopener", textContent: short(c.address.toBase58()) });
+  card.append(el("div", { className: "dash-head" },
+    el("h3", {}, `Config #${c.id}`, ...flags.map((f) => el("span", { className: "badge", textContent: f }))), link));
+  const terms = el("details", { className: "plat-terms" }, el("summary", { textContent: "Terms" }),
+    el("div", { className: "terms" }, ...configLines(c).map((t) => el("div", { textContent: t }))));
+  card.append(terms);
+  if (!isMe(c.feeRecipient)) card.append(el("p", { className: "hint", textContent: `Platform fees go to ${short(c.feeRecipient.toBase58())}: that wallet claims them.` }));
+
+  // Launches.
+  const head = el("div", { className: "plat-sub" }, el("h4", { textContent: `Launches (${ls.length})` }));
+  const count = el("button", { className: "btn ghost vol-count", textContent: "Count volume" });
+  if (ls.length) head.append(count);
+  card.append(head);
+  const rows = ls.map((l) => launchRow(c, l));
+  const table = el("div", { className: "plat-launches" }, ...rows.slice(0, 8));
+  if (rows.length > 8) {
+    const more = el("button", { className: "btn ghost", textContent: `Show all ${rows.length}` });
+    more.onclick = () => { table.replaceChildren(...rows); };
+    table.append(more);
+  }
+  card.append(table);
+  count.onclick = async () => {
+    count.disabled = true;
+    // One launch at a time, each transaction read once (the trade cache): gentle on the RPC.
+    for (const [i, l] of ls.entries()) {
+      count.textContent = `Counting ${i + 1}/${ls.length}…`;
+      try {
+        const trades = await v3.fetchTrades(conn, l.curve.address, 100, tradeCache);
+        volumes.set(l.curve.address.toBase58(), trades.reduce((a, t) => a + t.quote, 0n));
+      } catch (e) {
+        toast(`Volume of ${l.name}: ${explain(e)}`, null, true);
+        break;
+      }
+      const cell = card.querySelector(`.plat-launch[data-curve="${l.curve.address.toBase58()}"] .vol`);
+      if (cell) cell.textContent = volumeText(c, l);
+    }
+    count.textContent = "Volume counted";
+    const total = ls.reduce((a, l) => a + (volumes.get(l.curve.address.toBase58()) ?? 0n), 0n);
+    head.querySelector("h4").textContent = `Launches (${ls.length}) · ${quoteText(c, total)} traded`;
+  };
+
+  if (c.referrerAllowlist) card.append(allowList(c));
+  return card;
+}
+
+const volumeText = (c, l) => {
+  const v = volumes.get(l.curve.address.toBase58());
+  return v === undefined ? "—" : `${quoteText(c, v)} traded`;
+};
+
+function launchRow(c, l) {
+  const row = el("div", { className: "plat-launch" });
+  row.dataset.curve = l.curve.address.toBase58();
+  const name = el("button", { className: "linkish", textContent: `${l.name} (${l.symbol})` });
+  name.onclick = () => showDetail(l.curve.address);
+  const owed = l.curve.platformBaseFees > 0n ? `${quoteText(c, l.curve.platformFees)} + ${tokenText(c, l.curve.platformBaseFees)} ${l.symbol}` : quoteText(c, l.curve.platformFees);
+  row.append(
+    el("span", { className: "plat-name" }, name, el("span", { className: `badge state-${l.curve.state}`, textContent: v3.STATES[l.curve.state] })),
+    el("span", { className: "muted", textContent: `raised ${quoteText(c, raised(l))}` }),
+    el("span", { className: "muted vol", textContent: volumeText(c, l) }),
+    el("span", { className: "owed", textContent: `to claim ${owed}` }),
+  );
+  if (isMe(c.feeRecipient) && (l.curve.platformFees > 0n || l.curve.platformBaseFees > 0n)) {
+    const keys = { ...v3.launchKeys(l.curve.address), config: c.address };
+    const b = el("button", { className: "btn claim", textContent: "Claim" });
+    b.onclick = async () => {
+      b.disabled = true;
+      if (await claimBoth(keys, c, l.curve, true)) await loadPlatform();
+      b.disabled = false;
+    };
+    row.append(b);
+  }
+  return row;
+}
+
+function allowList(c) {
+  const box = el("div", { className: "plat-allow" }, el("div", { className: "plat-sub" }, el("h4", { textContent: "Allowed referrers" })));
+  const list = el("div", { className: "plat-entries" }, el("p", { className: "muted", textContent: "Loading…" }));
+  box.append(list);
+  const mine = isMe(c.partner);
+  const show = async () => {
+    let entries;
+    try { entries = await v3.fetchReferrerEntries(conn, c.address); } catch (e) { list.textContent = `Couldn't load: ${explain(e)}`; return; }
+    list.replaceChildren(...(entries.length ? entries.map((e) => {
+      const row = el("div", { className: "plat-entry" }, el("span", { className: "mono", textContent: e.owner.toBase58() }));
+      row.dataset.owner = e.owner.toBase58();
+      if (mine) {
+        const b = el("button", { className: "btn ghost", textContent: "Revoke" });
+        b.onclick = async () => {
+          b.disabled = true;
+          if (await send(v3.revokeReferrerTx(c.address, wallet.publicKey, e.owner), "Revoke referrer")) await show();
+          b.disabled = false;
+        };
+        row.append(b);
+      }
+      return row;
+    }) : [el("p", { className: "muted", textContent: "No one yet: trades on this config pay no referral until you allow a referrer." })]));
+  };
+  if (mine) {
+    const input = el("input", { className: "mono", placeholder: "Referrer's wallet address" });
+    const add = el("button", { className: "btn", textContent: "Allow" });
+    add.onclick = async () => {
+      let owner;
+      try { owner = new PublicKey(input.value.trim()); } catch { return toast("That isn't a wallet address.", null, true); }
+      add.disabled = true;
+      if (await send(v3.allowReferrerTx(c.address, wallet.publicKey, owner), "Allow referrer")) { input.value = ""; await show(); }
+      add.disabled = false;
+    };
+    box.append(el("div", { className: "plat-add" }, input, add),
+      el("p", { className: "hint", textContent: "Each entry holds a little rent (about 0.0015 SOL), returned when you revoke it. Referral pays to token accounts that the allowed wallet owns." }));
+  }
+  show();
+  return box;
+}
+
+// ------------------------------------------------------------- new config
+
+/** The defaults when there's no config to start from: a SOL raise. */
+const DEFAULT_TERMS = {
+  quoteMint: v3.NATIVE_MINT, quote: { decimals: 9n, symbol: "SOL" },
+  tokenDecimals: 6n, totalSupply: 1_100_000_000_000_000n, vestAmount: 0n, vestCliff: 0n, vestDuration: 0n,
+  migrationFeeBps: 200n, migrationCreatorBps: 5_000n, lpCreatorBps: 5_000n, poolFeeBps: 30n, metadataPolicy: 1n,
+  feeMode: 1n, feeStartBps: 500n, feeEndBps: 100n, feePeriod: 1_500n, feeReductionBps: 0n,
+  dynMaxBps: 0n, dynFactor: 0n, dynHalfLife: 0n, creatorShareBps: 3_000n, referralShareBps: 2_000n,
+  baseFees: false, referrerAllowlist: false,
+  // 800M tokens from 0.000000028 SOL each until they raise 80 SOL.
+  segments: [v3.segmentFor(800_000_000_000_000n, 0.000000028 * 1e9 / 1e6, 80_000_000_000n)],
+};
+
+const F = (id) => $(`cf-${id}`);
+let quotes = []; // [{ mint, quote }]
+const quoteOf = () => (F("quote").value === "other" ? null : quotes[Number(F("quote").value)]);
+let otherQuote = null; // { mint, quote } for a typed mint
+
+function fillTemplates() {
+  const sel = F("template");
+  const keep = sel.value;
+  sel.replaceChildren(el("option", { value: "default", textContent: "Defaults (SOL raise)" }),
+    ...configs.map((c, i) => el("option", { value: String(i), textContent: `Config #${c.id} ${short(c.address.toBase58())} · ${c.quote.symbol} · raises ${quoteText(c, c.threshold)}` })));
+  const seen = new Map([[v3.NATIVE_MINT.toBase58(), { mint: v3.NATIVE_MINT, quote: { decimals: 9n, symbol: "SOL" } }]]);
+  for (const c of configs) if (!seen.has(c.quoteMint.toBase58())) seen.set(c.quoteMint.toBase58(), { mint: c.quoteMint, quote: c.quote });
+  quotes = [...seen.values()];
+  const q = F("quote").value;
+  F("quote").replaceChildren(...quotes.map((x, i) => el("option", { value: String(i), textContent: x.quote.symbol })), el("option", { value: "other", textContent: "Other mint…" }));
+  if (q) F("quote").value = q;
+  if ([...sel.options].some((o) => o.value === keep)) sel.value = keep;
+  if (!F("decimals").value) applyTemplate();
+}
+
+const whole = (n, d) => (Number(n) / 10 ** Number(d)).toString();
+const bpsText = (b) => (Number(b) / 100).toString();
+
+function applyTemplate() {
+  const v = F("template").value;
+  const t = v === "default" || !configs[Number(v)] ? DEFAULT_TERMS : configs[Number(v)];
+  const qi = quotes.findIndex((x) => x.mint.equals(t.quoteMint));
+  F("quote").value = qi >= 0 ? String(qi) : "0";
+  showOther();
+  const qd = t.quote.decimals, td = t.tokenDecimals;
+  const segs = t.segments.map((g) => (Array.isArray(g) ? g : [g.end, g.vq, g.vt]));
+  const c = previewOf(t, segs);
+  F("decimals").value = String(td);
+  F("supply").value = whole(t.totalSupply, td);
+  F("sale").value = whole(c.saleAmount, td);
+  F("start").value = String(Number((Number(segs[0][1]) / Number(segs[0][2]) * 10 ** Number(td - qd)).toPrecision(6)));
+  F("raise").value = whole(c.threshold, qd);
+  F("segments").value = segs.map((g) => g.join(" ")).join("\n");
+  F("schedule").value = String(t.feeMode);
+  F("fee-start").value = bpsText(t.feeStartBps);
+  F("fee-end").value = bpsText(t.feeEndBps);
+  F("period").value = String(t.feePeriod);
+  F("reduction").value = bpsText(t.feeReductionBps);
+  F("dyn-max").value = bpsText(t.dynMaxBps);
+  F("dyn-factor").value = String(t.dynFactor);
+  F("dyn-half").value = String(t.dynHalfLife);
+  F("creator").value = bpsText(t.creatorShareBps);
+  F("referral").value = bpsText(t.referralShareBps);
+  F("allowlist").checked = !!t.referrerAllowlist;
+  F("base-fees").checked = !!t.baseFees;
+  F("mig-fee").value = bpsText(t.migrationFeeBps);
+  F("mig-creator").value = bpsText(t.migrationCreatorBps);
+  F("lp-creator").value = bpsText(t.lpCreatorBps);
+  F("pool-fee").value = bpsText(t.poolFeeBps);
+  F("vest").value = whole(t.vestAmount, td);
+  F("cliff").value = String(t.vestCliff);
+  F("duration").value = String(t.vestDuration);
+  F("policy").value = String(t.metadataPolicy);
+  updateNewConfig();
+}
+
+/** previewConfig's numbers, or zeros when the segments don't check (so the form still fills). */
+function previewOf(t, segs) {
+  const out = v3.previewConfig({ ...t, segments: segs });
+  return out.error ? { saleAmount: segs[segs.length - 1][0], threshold: 0n } : out;
+}
+
+function showOther() {
+  const other = F("quote").value === "other";
+  F("quote-other").hidden = other ? false : true;
+  $("cf-quote-other-label").hidden = !other;
+}
+
+/** The form as a config's numbers: { p, quoteMint, quote, error }. */
+function readNewConfig() {
+  const q = F("quote").value === "other" ? otherQuote : quoteOf();
+  if (!q) return { error: "Enter the quote mint's address." };
+  const int = (id, what) => {
+    const t = F(id).value.trim();
+    if (!/^\d+$/.test(t)) throw new Error(`${what}: a whole number, please`);
+    return BigInt(t);
+  };
+  const amount = (id, d, what) => {
+    const n = parseAmount(F(id).value, d);
+    if (n === null) throw new Error(`${what}: that isn't a number (at most ${d} decimals)`);
+    return n;
+  };
+  const bps = (id, what) => amount(id, 2n, what);
+  try {
+    const decimals = int("decimals", "Token decimals");
+    const segments = F("segments").value.trim().split("\n").filter((x) => x.trim()).map((line) => {
+      const parts = line.trim().split(/\s+/);
+      if (parts.length !== 3 || !parts.every((x) => /^\d+$/.test(x))) throw new Error("Segments: three whole numbers per line (end vq vt)");
+      return parts.map(BigInt);
+    });
+    const recipient = F("recipient").value.trim(), leftover = F("leftover").value.trim();
+    const key = (t, what) => { if (!t) return wallet?.publicKey ?? null; try { return new PublicKey(t); } catch { throw new Error(`${what}: that isn't an address`); } };
+    const p = {
+      tokenDecimals: decimals, totalSupply: amount("supply", decimals, "Total supply"),
+      vestAmount: amount("vest", decimals, "Vesting"), vestCliff: int("cliff", "Cliff"), vestDuration: int("duration", "Duration"),
+      migrationFeeBps: bps("mig-fee", "Migration fee"), migrationCreatorBps: bps("mig-creator", "Creator's part"),
+      lpCreatorBps: bps("lp-creator", "Creator's locked LP"), poolFeeBps: bps("pool-fee", "Pool fee"),
+      metadataPolicy: BigInt(F("policy").value),
+      feeMode: BigInt(F("schedule").value), feeStartBps: bps("fee-start", "Start fee"), feeEndBps: bps("fee-end", "End fee"),
+      feePeriod: int("period", "Period"), feeReductionBps: bps("reduction", "Cut per step"),
+      dynMaxBps: bps("dyn-max", "Volatility fee"), dynFactor: int("dyn-factor", "Volatility factor"), dynHalfLife: int("dyn-half", "Half-life"),
+      creatorShareBps: bps("creator", "Creator share"), referralShareBps: bps("referral", "Referral share"),
+      baseFees: F("base-fees").checked, referrerAllowlist: F("allowlist").checked,
+      segments,
+    };
+    const checked = v3.checkConfig(p);
+    return { p, quoteMint: q.mint, quote: q.quote, checked, error: checked.error, feeRecipient: key(recipient, "Platform fees to"), leftoverReceiver: key(leftover, "Leftover tokens to") };
+  } catch (e) {
+    return { error: e.message };
+  }
+}
+
+/** Writes one segment from the three simple fields. */
+function segmentFromFields() {
+  const q = F("quote").value === "other" ? otherQuote : quoteOf();
+  const td = /^\d+$/.test(F("decimals").value.trim()) ? BigInt(F("decimals").value.trim()) : null;
+  if (!q || td === null) return;
+  const sale = parseAmount(F("sale").value, td), raise = parseAmount(F("raise").value, q.quote.decimals);
+  const start = Number(F("start").value) * 10 ** Number(q.quote.decimals - td);
+  const seg = sale !== null && raise !== null ? v3.segmentFor(sale, start, raise) : null;
+  F("segments").value = seg ? seg.join(" ") : "";
+  if (!seg) F("segments").dataset.why = "The raise must be more than selling everything at the start price.";
+  else delete F("segments").dataset.why;
+}
+
+function updateNewConfig() {
+  const r = readNewConfig();
+  const err = r.error ?? F("segments").dataset.why ?? null;
+  $("cfg-error").hidden = !err;
+  $("cfg-error").textContent = err ? `✗ ${err}` : "";
+  $("cfg-create").disabled = !!err || !wallet;
+  $("cfg-create").textContent = wallet ? "Create config" : "Connect a wallet to create";
+  if (r.error) return;
+  const c = { ...r.p, ...r.checked, quote: r.quote, quoteMint: r.quoteMint };
+  $("cfg-unit").textContent = `${c.quote.symbol} per token`;
+  drawCurve($("cfg-curve"), c, null);
+  drawFees($("cfg-fee"), c);
+  const start = priceAt(c, 0n), end = priceAt(c, c.saleAmount);
+  const g = v3.graduation(c);
+  $("cfg-facts").replaceChildren(...[
+    ["Starting price", priceText(c, start)],
+    ["Final price", priceText(c, end)],
+    ["Raises", quoteText(c, c.threshold)],
+    ["Into the pool", `${quoteText(c, g.poolQuote)} + ${tokenText(c, g.poolTokens)} tokens`],
+    ["Leftover tokens", tokenText(c, g.leftover)],
+    ["Platform's part of a fee", pct(10_000n - c.creatorShareBps) + (c.referralShareBps > 0n ? `, less ${pct(c.referralShareBps)} of it for a referrer` : "")],
+  ].map(([k, v]) => el("div", {}, el("span", { textContent: k }), el("strong", { textContent: v }))));
+}
+
+/** The scheduled fee (no volatility) over the slots after launch. */
+function drawFees(svg, c) {
+  const horizon = c.feeMode === 0n ? 100n
+    : c.feeMode === 1n ? (c.feePeriod * 5n) / 4n + 1n
+    : (() => { let r = c.feeStartBps, k = 0n; while (r > c.feeEndBps && k < 64n) { r = (r * (10_000n - c.feeReductionBps) + 9_999n) / 10_000n; k++; } return c.feePeriod * (k + 1n); })();
+  const n = 160;
+  const points = [];
+  for (let i = 0; i <= n; i++) points.push([i / n, Number(v3.baseRate(c, (horizon * BigInt(i)) / BigInt(n))) / 100]);
+  if (points.every((p) => p[1] === 0)) {
+    svg.replaceChildren();
+    svg.insertAdjacentHTML("beforeend", '<text x="320" y="90" text-anchor="middle" font-size="13" fill="#8b93a1">No trading fee</text>');
+    return;
+  }
+  charts.drawCurve(svg, {
+    points, unit: "% fee",
+    start: "launch", end: `${horizon} slots${c.dynMaxBps > 0n ? ` · plus up to ${pct(c.dynMaxBps)} when volatile` : ""}`,
+    tip: (p) => `slot ${Math.round(p[0] * Number(horizon))} · ${p[1].toFixed(2)}%`,
+  });
+}
+
+F("template").onchange = applyTemplate;
+F("quote").onchange = () => { showOther(); segmentFromFields(); updateNewConfig(); };
+F("quote-other").onchange = async () => {
+  otherQuote = null;
+  try {
+    const mint = new PublicKey(F("quote-other").value.trim());
+    const a = await conn.getAccountInfo(mint);
+    if (!a || !a.owner.equals(v3.TOKEN_PROGRAM_ID) || a.data.length !== 82) throw new Error();
+    otherQuote = { mint, quote: await quoteInfo(mint) };
+  } catch { toast("That isn't a token mint on devnet.", null, true); }
+  segmentFromFields();
+  updateNewConfig();
+};
+for (const id of ["decimals", "sale", "start", "raise"]) F(id).addEventListener("input", () => { segmentFromFields(); updateNewConfig(); });
+$("cfg-form").addEventListener("input", (e) => { if (!["cf-decimals", "cf-sale", "cf-start", "cf-raise"].includes(e.target.id)) { if (e.target.id === "cf-segments") delete F("segments").dataset.why; updateNewConfig(); } });
+$("cfg-form").addEventListener("change", (e) => { if (e.target.type === "checkbox" || e.target.tagName === "SELECT") updateNewConfig(); });
+$("cfg-form").onsubmit = async (e) => {
+  e.preventDefault();
+  if (!wallet) return toast("Connect a wallet first.", null, true);
+  const r = readNewConfig();
+  if (r.error) return toast(r.error, null, true);
+  $("cfg-create").disabled = true;
+  try {
+    // The next free id among this wallet's configs.
+    const me = wallet.publicKey;
+    let id = configs.filter((c) => c.partner.equals(me)).reduce((m, c) => (c.id > m ? c.id : m), 0n) + 1n;
+    while (await conn.getAccountInfo(v3.configAddress(me, id))) id++;
+    const tx = new Transaction().add(v3.createConfigIx(me, id, r.quoteMint, r.feeRecipient, r.leftoverReceiver, r.p));
+    if (await send(tx, `Create config #${id}`)) await loadPlatform();
+  } finally {
+    updateNewConfig();
+  }
+};
+
 // ------------------------------------------------------------------- start
 
 await loadConfigs();
 await loadLaunches();
-if (["launch", "dashboard"].includes(params.get("view"))) showView(params.get("view"));
+if (["launch", "dashboard", "platform"].includes(params.get("view"))) showView(params.get("view"));
 const link = params.get("curve");
 if (link) await showDetail(new PublicKey(link));
 setInterval(async () => {

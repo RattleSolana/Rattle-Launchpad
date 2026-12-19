@@ -124,3 +124,38 @@ dialog { width: min(760px, 96vw); max-height: 94vh; }
 .badge.sha { font-variant-numeric: tabular-nums; }
 .badge.sha.ok { color: var(--accent, #6ee7a8); border-color: currentColor; }
 .badge.sha.bad { color: #f87171; border-color: currentColor; }
+
+/* Platform console */
+.plat-h { font-size: 18px; margin: 28px 0 12px; }
+.plat-new fieldset { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px 12px; margin: 14px 0 0; min-width: 0; }
+.plat-new legend { font-size: 13px; font-weight: 600; padding: 0 6px; }
+.plat-new label.toggle { margin-top: 10px; }
+.plat-new .options.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.plat-new .options > div { min-width: 0; }
+.plat-new textarea { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font: 12px/1.4 ui-monospace, monospace; resize: vertical; }
+.plat-new details summary, .plat-terms summary { cursor: pointer; font-size: 13px; color: var(--muted); margin-top: 10px; }
+.plat-new #cfg-create { margin-top: 16px; width: 100%; }
+.plat-new #cfg-fee { margin-top: 6px; }
+.cfg-error { color: var(--danger); font-size: 13px; margin: 12px 0 0; overflow-wrap: anywhere; }
+.plat-config .dash-head { gap: 8px; flex-wrap: wrap; }
+.plat-config h3 .badge { font-size: 11px; }
+.plat-sub { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 6px; }
+.plat-sub h4 { margin: 0; font-size: 14px; }
+.plat-launches, .plat-entries { display: grid; gap: 6px; }
+.plat-launch { display: grid; grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1.2fr)) auto; gap: 10px; align-items: center; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; font-size: 13px; }
+.plat-launch > span { min-width: 0; overflow-wrap: anywhere; }
+.plat-name { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.plat-launch .btn.claim { padding: 5px 12px; border-color: var(--accent); color: var(--accent); }
+.linkish { background: none; border: 0; padding: 0; color: var(--text); font: inherit; font-weight: 600; cursor: pointer; text-align: left; overflow-wrap: anywhere; }
+.linkish:hover { color: var(--accent); }
+.plat-entry { display: flex; justify-content: space-between; align-items: center; gap: 8px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 6px 12px; font-size: 13px; }
+.plat-entry .mono { min-width: 0; overflow-wrap: anywhere; }
+.plat-add { display: flex; gap: 8px; margin-top: 8px; }
+.plat-add input { font-size: 13px; padding: 8px 10px; min-width: 0; }
+@media (max-width: 720px) {
+  .plat-launch { grid-template-columns: 1fr 1fr; }
+  .plat-name { grid-column: 1 / -1; }
+  .plat-new .options.three { grid-template-columns: 1fr 1fr; }
+}
+.plat-new .options .span2 { grid-column: span 2; }
+.tiles > .tile { min-width: 0; } .tile strong, .tile small { overflow-wrap: anywhere; }
