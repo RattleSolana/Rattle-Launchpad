@@ -433,9 +433,19 @@ so; vesting starts at the actual graduation slot.
   runs as a regression test.
 * **Token-2022 launch tokens** (`token-2022` branch, not on `main`):
   SPEC-v3, Token-2022 launch tokens; reviewed, with the findings fixed
-  on the branch (its own AUDIT.md records them).
+  (below).
 
 Devnet is unchanged: both programs at `76564a4`.
+
+### The Token-2022 review (`8eebc67`, this branch)
+
+An independent review of Token-2022 launch tokens found no critical, high
+or medium issues; the branch's full suite passed. Its findings:
+
+| # | Finding | Fix |
+|---|---|---|
+| L-1 | `token_account_of` took any account over 165 bytes whose byte 165 was 2, for both token programs, so a 355-byte Multisig shaped like a token account (its signer keys are its maker's to choose, and a creator can grind the mint's first bytes to fit `m`, `n` and the initialized flag) passed the program's own check; only the token program's CPI refused it. No impact found. | SPL Token accounts only at exactly 165 bytes; Token-2022 accounts at 165, or longer with type byte 2 but never 355. Test first: every token account of every instruction in the substitution matrix, under each token program, replaced in place by such an account; where a wallet holds it, the program refuses it itself (BAD_TOKEN_ACCOUNT). (`c725ed3` test, `33168cf` fix) |
+| I-1 | The mint's rent, and anything sent to the mint before or after the launch, is locked for good: the mint has no close authority, and `WithdrawExcessLamports` needs the mint authority, which is removed. | Stated in SPEC-v3, Token-2022 launch tokens. (`33168cf`) |
 
 ### The rattlec v0.4.0 move review (`eb8d89f`)
 
