@@ -28,7 +28,7 @@ pub fn source_sha256() -> [u8; 32] {
 }
 
 /// Compiles the v3 program whose root file is `root` (`launchpad.rt` or
-/// `pool.rt`) with rattle-svm v0.1.0, writing `revision` into
+/// `pool.rt`) with rattlec v0.4.0, writing `revision` into
 /// `source_hash()` in `ids.rt` in place of its 32 zero bytes, and the
 /// sources' sha256 into `source_sha256()`. This is the
 /// whole build: the app's "verify this program" does the same in the
@@ -49,7 +49,11 @@ pub fn compile_v3(root: &str, revision: &[u8; 32]) -> Vec<u8> {
         Some(src)
     };
     let src = read(root).unwrap_or_else(|| panic!("can't read {dir}/{root}"));
-    let out = rattle_svm_v3::compile_files(root, &src, &mut read, rattle_svm_v3::Options::default())
+    // No warnings either: rattlec's are likely mistakes (such as a store
+    // into the generated code's own heap).
+    let warnings = rattlec::warnings_files(root, &src, &mut read);
+    assert!(warnings.is_empty(), "{root}: {}", warnings.iter().map(|w| w.render()).collect::<Vec<_>>().join("\n"));
+    let out = rattlec::compile_files(root, &src, &mut read, rattlec::Options::default())
         .unwrap_or_else(|e| panic!("{}", e.render()));
-    rattle_svm_v3::elf::write(&out)
+    rattlec::elf::write(&out)
 }

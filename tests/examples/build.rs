@@ -4,9 +4,10 @@
 //!   cargo run --release --example build
 //!
 //! These are the bytes to deploy, and what a deployed program is checked
-//! against. v3 (`launchpad-v3.so`, `pool-v3.so`) is built with rattle-svm
-//! v0.1.0 and records the git commit it was built from, so the v3 sources
-//! must be committed first.
+//! against. v2 uses the rattle-svm version in Cargo.lock; v3
+//! (`launchpad-v3.so`, `pool-v3.so`) is built with rattlec v0.4.0
+//! (`compile_v3`) and records the git commit it was built from, so the v3
+//! sources must be committed first.
 
 fn main() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");

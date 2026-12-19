@@ -6,7 +6,7 @@
 
 import { Connection, PublicKey, Transaction } from "@solana/web3.js";
 import * as v3 from "./launchpad_v3.js";
-import { rawSourcesAt, sourceSha256, sourcesAt, verify } from "./verify_v3.js";
+import { compilerAt, rawSourcesAt, sourceSha256, sourcesAt, verify } from "./verify_v3.js";
 import * as charts from "./charts.js";
 
 const params = new URLSearchParams(location.search);
@@ -834,8 +834,9 @@ $("verify").onclick = async () => {
   $("verify-result").textContent = "Fetching the sources and compiling…";
   try {
     const files = await sourcesAt(commit);
-    const a = await verify(conn, v3.PROGRAM_ID, "launchpad.rt", files);
-    const b = await verify(conn, v3.POOL_PROGRAM_ID, "pool.rt", files);
+    const wasm = await compilerAt(commit);
+    const a = await verify(conn, v3.PROGRAM_ID, "launchpad.rt", files, wasm);
+    const b = await verify(conn, v3.POOL_PROGRAM_ID, "pool.rt", files, wasm);
     $("verify-result").textContent = a.same && b.same
       ? `✓ The deployed launchpad and pool are exactly what commit ${commit.slice(0, 10)} compiles to (${a.size} and ${b.size} bytes).`
       : `✗ Launchpad: ${a.why}; pool: ${b.why}. The programs were upgraded since, or not built from that commit.`;

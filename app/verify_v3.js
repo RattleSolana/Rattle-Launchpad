@@ -1,12 +1,13 @@
 // "Verify this program": rebuilds launchpad v3 or pool v3 from the commit
-// its launch recorded, with the compiler the v3 programs are pinned to
-// (rattle-svm 3805811) built as WebAssembly (vendor/), and compares
+// its launch recorded, with the compiler that commit pins for them in
+// tests/Cargo.toml (rattle-svm 3805811 before the v0.4.0 move, rattlec
+// v0.4.0 f8f0eee after), built as WebAssembly (vendor/), and compares
 // the bytes with the program deployed on chain. The build is the same one
 // tests/src/lib.rs (`compile_v3`) runs: the commit goes into
 // `source_hash()` in programs/v3/ids.rt, in place of its 32 zero bytes,
 // and the sources' sha256 into `source_sha256()`.
 
-import { loadCompiler } from "./vendor/rattle_svm.js";
+import { loadCompiler } from "./vendor/rattlec.js";
 import { fetchProgramBytes, sameProgram } from "./vendor/verify.js";
 
 export const FILES = ["launchpad.rt", "pool.rt", "cpi.rt", "ids.rt", "state.rt", "curve.rt"];
@@ -49,15 +50,32 @@ export async function sourcesAt(commit, fetchText = fetchOk) {
   return files;
 }
 
-let compiler = null;
+/** The compilers the page has, by the commit a launchpad commit pins (tests/Cargo.toml). */
+export const COMPILERS = {
+  "380581199daf0183171718ee26489de43bab185a": "rattle_svm-3805811.wasm",
+  "f8f0eee584b57490a6821973b0a8f91bdc2fa01c": "rattlec-f8f0eee.wasm",
+};
+
+/** The vendor file of the compiler `commit` pins for the v3 programs. */
+export async function compilerAt(commit, fetchText = fetchOk) {
+  const toml = await fetchText(`${RAW}/${commit}/tests/Cargo.toml`);
+  const line = toml.split("\n").find((l) => /^(rattle-svm-v3|rattlec)\s*=/.test(l));
+  const rev = line?.match(/rev = "([0-9a-f]{40})"/)?.[1];
+  if (!rev || !COMPILERS[rev]) throw new Error(`that commit pins a compiler this page doesn't have (${rev ?? "none found"})`);
+  return COMPILERS[rev];
+}
+
+const compilers = {};
 
 /**
- * Compiles `root` ("launchpad.rt" or "pool.rt") from `files` and compares
- * it with the program at `programId`: { same, why, size }.
+ * Compiles `root` ("launchpad.rt" or "pool.rt") from `files` with
+ * `wasm` (a vendor file name from COMPILERS, or the compiler's bytes) and
+ * compares it with the program at `programId`: { same, why, size }.
  */
-export async function verify(conn, programId, root, files, wasmBytes) {
-  compiler ??= await loadCompiler(wasmBytes ?? (await fetch(new URL("./vendor/rattle_svm-3805811.wasm", import.meta.url)).then((r) => r.arrayBuffer())));
-  const r = compiler.compileFiles(root, files);
+export async function verify(conn, programId, root, files, wasm) {
+  const key = typeof wasm === "string" ? wasm : "given";
+  compilers[key] ??= await loadCompiler(typeof wasm === "string" ? await fetch(new URL(`./vendor/${wasm}`, import.meta.url)).then((r) => r.arrayBuffer()) : wasm);
+  const r = compilers[key].compileFiles(root, files);
   if (!r.ok) return { same: false, why: `the source doesn't compile: ${r.error}` };
   const deployed = await fetchProgramBytes(conn, programId);
   return { ...sameProgram(deployed, r.so), size: r.so.length };

@@ -181,7 +181,8 @@ Both programs were then upgraded in place on devnet.
 
 v3 is two new programs, [`programs/v3/launchpad.rt`](../programs/v3/launchpad.rt)
 and [`programs/v3/pool.rt`](../programs/v3/pool.rt), specified in
-[`docs/SPEC-v3.md`](SPEC-v3.md), built with rattlec at commit `3805811`. v2 above is
+[`docs/SPEC-v3.md`](SPEC-v3.md), built with rattlec v0.4.0 (`f8f0eee`; before
+the v0.4.0 move, and in the reviews below, `3805811`). v2 above is
 unchanged and stays deployed. The same caveat holds: **nobody has audited
 v3**, it runs on devnet only, and its contracts are not machine-checked.
 The review below is the author's own, not an independent one.

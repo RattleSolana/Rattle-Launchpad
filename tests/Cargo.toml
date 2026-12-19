@@ -7,10 +7,9 @@ description = "Runs the launchpad program in Solana's VM against a reference mod
 
 [dependencies]
 rattle-svm = { git = "https://github.com/RattleSolana/rattlec" }
-# v3 is built with a pinned compiler commit (u128, structs, modules, the
-# rent sysvar); v2 keeps
-# the version above, so its deployed bytes still match.
-rattle-svm-v3 = { package = "rattle-svm", git = "https://github.com/RattleSolana/rattlec", rev = "380581199daf0183171718ee26489de43bab185a" }
+# v3 is built with rattlec v0.4.0 (f8f0eee); v2 keeps the version above,
+# so its deployed bytes still match.
+rattlec = { git = "https://github.com/RattleSolana/rattlec", rev = "f8f0eee584b57490a6821973b0a8f91bdc2fa01c" }
 litesvm = "0.18.4"
 sha2 = "0.10"
 solana-account = "4"

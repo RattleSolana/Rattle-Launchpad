@@ -16,9 +16,11 @@ for good.
 ## v3 (in development, devnet)
 
 A second generation, in [`programs/v3/`](programs/v3), specified in
-[`docs/SPEC-v3.md`](docs/SPEC-v3.md) and built with rattlec at a pinned
-commit, `3805811` (u128, structs, modules, rent from the rent sysvar). v2
-below stays deployed and unchanged.
+[`docs/SPEC-v3.md`](docs/SPEC-v3.md) and built with rattlec v0.4.0
+(`f8f0eee`; the programs deployed on devnet now were built with its
+earlier commit `3805811`, which the page's "Verify this program" uses for
+launches recorded before the move). v2 below stays deployed and
+unchanged.
 
 * **Platform configs.** Any platform creates its own configs (a program
   address per platform and id), fixed once made: the quote token (SOL, as
