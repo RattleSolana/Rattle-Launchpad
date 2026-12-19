@@ -48,8 +48,20 @@ fn compile(name: &str) -> Vec<u8> {
     rattle_svm::compile(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
-fn program() -> Vec<u8> {
-    compile("launchpad")
+/// The platform admin compiled into the program, as its byte-string literal.
+const DEVNET_ADMIN: &str = "6Edem9xjdFBDThzNe4kR1SbM7DQgSmYQtf3izFxXGSh";
+
+fn byte_literal(a: &Address) -> String {
+    a.as_ref().iter().map(|b| format!("\\x{b:02x}")).collect()
+}
+
+/// The launchpad, compiled with `admin` as its platform admin.
+fn program(admin: &Address) -> Vec<u8> {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../programs/launchpad.rt");
+    let src = std::fs::read_to_string(path).unwrap();
+    let devnet = byte_literal(&Address::from_str(DEVNET_ADMIN).unwrap());
+    assert_eq!(src.matches(&devnet).count(), 1, "the platform admin literal");
+    rattle_svm::compile(&src.replace(&devnet, &byte_literal(admin))).unwrap()
 }
 
 // ------------------------------------------------------------------ model
@@ -292,7 +304,7 @@ struct Env {
     id: Address,
     admin: Keypair,
     recipient: Keypair,
-    config: Keypair,
+    config: Address,
 }
 
 struct User {
@@ -304,7 +316,6 @@ impl Env {
     fn new() -> Env {
         let mut svm = LiteSVM::new().with_mainnet_features();
         let id = Address::new_unique();
-        svm.add_program(id, &program()).unwrap();
         svm.add_program(pool_program(), &compile("pool")).unwrap();
         let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/mpl_token_metadata.so");
         assert!(std::path::Path::new(fixture).exists(), "missing {fixture}: run tests/fetch-fixtures.sh");
@@ -313,17 +324,38 @@ impl Env {
         let recipient = Keypair::new();
         svm.airdrop(&admin.pubkey(), 100 * SOL).unwrap();
         svm.airdrop(&recipient.pubkey(), SOL).unwrap();
-        let config = Keypair::new();
+        svm.add_program(id, &program(&admin.pubkey())).unwrap();
+        let config = Address::find_program_address(&[b"config"], &id).0;
         let mut env = Env { svm, id, admin, recipient, config };
-        let key = env.config.pubkey();
-        env.blank(&key, 96);
-        let ix = env.ix(config_data(0, PLATFORM_BPS, MAX_CREATOR_BPS, &env.recipient.pubkey()), vec![
-            AccountMeta::new(key, true),
-            AccountMeta::new_readonly(env.admin.pubkey(), true),
-        ]);
-        let (admin, config) = (env.admin.insecure_clone(), env.config.insecure_clone());
-        env.send(&[ix], &[&admin, &config]).unwrap();
+        let ix = env.config_ix(&config, &env.admin.pubkey(), PLATFORM_BPS, MAX_CREATOR_BPS, &env.recipient.pubkey());
+        let admin = env.admin.insecure_clone();
+        env.send(&[ix], &[&admin]).unwrap();
         env
+    }
+
+    /// init_config: create `config` with `admin` as its admin and payer.
+    fn config_ix(&self, config: &Address, admin: &Address, platform_bps: u64, max_creator_bps: u64, recipient: &Address) -> Instruction {
+        let mut data = config_data(0, platform_bps, max_creator_bps, recipient);
+        data.extend_from_slice(&self.svm.minimum_balance_for_rent_exemption(96).to_le_bytes());
+        self.ix(data, vec![
+            AccountMeta::new(*config, false),
+            AccountMeta::new(*admin, true),
+            AccountMeta::new_readonly(system_program(), false),
+        ])
+    }
+
+    /// An account of this program shaped like a config, with no platform
+    /// fee and `who` as admin and recipient, but not at the config's address.
+    fn forged_config(&mut self, who: &Address) -> Address {
+        let key = Address::new_unique();
+        let mut data = vec![0u8; 96];
+        data[0..8].copy_from_slice(&0x4749_464e_4f43_5452u64.to_le_bytes());
+        data[8..40].copy_from_slice(who.as_ref());
+        data[40..72].copy_from_slice(who.as_ref());
+        data[80..88].copy_from_slice(&500u64.to_le_bytes());
+        let lamports = self.svm.minimum_balance_for_rent_exemption(96);
+        self.svm.set_account(key, Account { lamports, data, owner: self.id, executable: false, rent_epoch: 0 }).unwrap();
+        key
     }
 
     /// A zeroed, rent-exempt account of `size` bytes owned by the program.
@@ -391,7 +423,7 @@ impl Env {
         let curve = Keypair::new();
         let key = curve.pubkey();
         self.blank(&key, CURVE_SIZE);
-        let ix = self.launch_ix(&key, &self.config.pubkey(), &creator.pubkey(), p);
+        let ix = self.launch_ix(&key, &self.config, &creator.pubkey(), p);
         let r = self.send(&[ix], &[creator, &curve]);
         (curve, r)
     }
@@ -806,7 +838,7 @@ fn the_fee_splits_between_creator_and_platform() {
     assert_eq!(env.lamports(&cr.pubkey()), before + 70_000_000 - TX_FEE);
     let rec = env.recipient.insecure_clone();
     let before = env.lamports(&rec.pubkey());
-    let config = env.config.pubkey();
+    let config = env.config;
     env.claim_platform(&curve, &config, &rec).unwrap();
     assert_eq!(env.lamports(&rec.pubkey()), before + 30_000_000 - TX_FEE);
     let (c, _, _) = env.curve(&curve);
@@ -905,7 +937,7 @@ fn the_admin_alone_updates_the_config_and_launches_keep_their_terms() {
     let cr = funded(&mut env);
     let p = Params::default();
     let old = env.launch(&cr, &p);
-    let config = env.config.pubkey();
+    let config = env.config;
     let new_recipient = Keypair::new();
     env.svm.airdrop(&new_recipient.pubkey(), SOL).unwrap();
     let update = |env: &Env, admin: &Address, platform: u64, max_creator: u64| {
@@ -998,7 +1030,7 @@ fn attacks_are_refused() {
     r.unwrap();
     let curve = curve_kp0.pubkey();
     let other_curve = env.launch(&cr, &p);
-    let config = env.config.pubkey();
+    let config = env.config;
     let victim = env.user();
     let attacker = env.user();
     let (vk, ak) = (victim.kp.pubkey(), attacker.kp.pubkey());
@@ -1109,9 +1141,9 @@ fn attacks_are_refused() {
     // Initialize twice: re-launch a live curve, or re-create the config.
     let ix = env.launch_ix(&curve, &config, &cr.pubkey(), &p);
     assert_eq!(code(env.send(&[ix], &[&cr, &curve_kp0])), 8, "re-launch a live curve");
-    let cfg = env.config.insecure_clone();
-    let ix = env.ix(config_data(0, 0, 500, &ak), vec![AccountMeta::new(config, true), AccountMeta::new_readonly(ak, true)]);
-    assert_eq!(code(env.send(&[ix], &[&attacker.kp, &cfg])), 8, "re-create the config");
+    let admin = env.admin.insecure_clone();
+    let ix = env.config_ix(&config, &admin.pubkey(), 0, 500, &ak);
+    assert_eq!(code(env.send(&[ix], &[&admin])), 8, "re-create the config");
 
     // Launch into someone else's blank account without its signature.
     let blank = Address::new_unique();
@@ -1143,12 +1175,9 @@ fn attacks_are_refused() {
     let ix = env.launch_ix(&ck, &key, &ak, &p);
     assert_eq!(code(env.send(&[ix], &[&attacker.kp, &curve_kp])), NOT_OWNED, "launch against a fake config");
 
-    // A second, real config the attacker controls can't claim this curve's fees.
-    let own_config = Keypair::new();
-    let ok = own_config.pubkey();
-    env.blank(&ok, 96);
-    let ix = env.ix(config_data(0, 0, 500, &ak), vec![AccountMeta::new(ok, true), AccountMeta::new_readonly(ak, true)]);
-    env.send(&[ix], &[&attacker.kp, &own_config]).unwrap();
+    // Another config of this program (like those made before the config
+    // was pinned) can't claim this curve's fees.
+    let ok = env.forged_config(&ak);
     assert_eq!(code(env.claim_platform(&curve, &ok, &attacker.kp)), 19, "claim platform fees through another config");
 
     // A fake fee recipient, and each side claiming the other's fees.
@@ -1233,7 +1262,7 @@ fn launch_creates_immutable_metadata() {
         let curve_kp = Keypair::new();
         let ck = curve_kp.pubkey();
         env.blank(&ck, CURVE_SIZE);
-        let ix = env.launch_ix_meta(&ck, &env.config.pubkey(), &c.pubkey(), &p, &m);
+        let ix = env.launch_ix_meta(&ck, &env.config, &c.pubkey(), &p, &m);
         env.send(&[ix], &[&c, &curve_kp]).unwrap();
         let acc = env.svm.get_account(&metadata_address(&env.mint(&ck))).unwrap();
         let (_, _, name, symbol, uri, _, _) = read_metadata(&acc.data);
@@ -1246,7 +1275,7 @@ fn metadata_bounds_and_attacks_are_refused() {
     let mut env = Env::new();
     let c = funded(&mut env);
     let p = Params::default();
-    let config = env.config.pubkey();
+    let config = env.config;
     let fresh = |env: &mut Env| {
         let kp = Keypair::new();
         env.blank(&kp.pubkey(), CURVE_SIZE);
@@ -1350,7 +1379,7 @@ fn graduation_moves_exact_amounts_into_a_locked_pool() {
     // Fees are still claimable after graduation.
     env.claim_creator(&curve, &cr).unwrap();
     let rec = env.recipient.insecure_clone();
-    let config = env.config.pubkey();
+    let config = env.config;
     env.claim_platform(&curve, &config, &rec).unwrap();
     let (c, base2, lamports) = env.curve(&curve);
     assert_eq!((c.creator_fees, c.platform_fees, lamports), (0, 0, base2));
@@ -1648,4 +1677,51 @@ fn pool_liquidity_cannot_be_withdrawn_and_attacks_are_refused() {
     assert_eq!(env.pool(&pool), snapshot, "an attack changed the pool");
     assert_eq!(env.token_amount(&vault), snapshot.tokens);
     assert_eq!(env.lamports(&pool), snapshot.base + snapshot.sol + SOL);
+}
+
+// --------------------------------------------- findings of the security review
+
+/// Review finding 1: a creator sets up their own config (no platform fee,
+/// themselves as recipient), launches under it with the largest anti-sniper
+/// fee, and collects the fee early buyers pay. The platform's config must be
+/// the only one: nobody else can create a config, and launches name it.
+#[test]
+fn a_creator_cannot_launch_under_their_own_config() {
+    let mut env = Env::new();
+    let attacker = env.user();
+    let ak = attacker.kp.pubkey();
+    let p = Params { creator_bps: MAX_CREATOR_BPS, sniper_bps: 5000, sniper_slots: 1500, ..Params::default() };
+
+    // Nobody but the platform admin creates a config: not at the config's
+    // address, not anywhere else.
+    let config = env.config;
+    let ix = env.config_ix(&config, &ak, 0, 500, &ak);
+    assert_eq!(code(env.send(&[ix], &[&attacker.kp])), 11, "attacker creates the config");
+    let elsewhere = Address::new_unique();
+    let ix = env.config_ix(&elsewhere, &ak, 0, 500, &ak);
+    assert_eq!(code(env.send(&[ix], &[&attacker.kp])), 11, "attacker creates a config elsewhere");
+    let admin = env.admin.insecure_clone();
+    let ix = env.config_ix(&elsewhere, &admin.pubkey(), 0, 500, &ak);
+    assert_eq!(code(env.send(&[ix], &[&admin])), 21, "a config away from its address");
+
+    // A launch under any other account of this program that looks like a
+    // config (made before the config was pinned, say) is refused.
+    let own = env.forged_config(&ak);
+    let curve_kp = Keypair::new();
+    let ck = curve_kp.pubkey();
+    env.blank(&ck, CURVE_SIZE);
+    let ix = env.launch_ix(&ck, &own, &ak, &p);
+    assert_eq!(code(env.send(&[ix], &[&attacker.kp, &curve_kp])), 19, "launch under the attacker's config");
+
+    // The same launch under the platform's config works, and the anti-sniper
+    // fee goes to the platform's recipient.
+    let ix = env.launch_ix(&ck, &config, &ak, &p);
+    env.send(&[ix], &[&attacker.kp, &curve_kp]).unwrap();
+    let victim = env.user();
+    env.buy(&victim, &ck, 10 * SOL, 0).unwrap();
+    assert_eq!(code(env.claim_platform(&ck, &config, &attacker.kp)), 11, "the creator claims the platform's fees");
+    let rec = env.recipient.insecure_clone();
+    let before = env.lamports(&rec.pubkey());
+    env.claim_platform(&ck, &config, &rec).unwrap();
+    assert_eq!(env.lamports(&rec.pubkey()) + TX_FEE - before, bps_up(10 * SOL, 5000 + PLATFORM_BPS + MAX_CREATOR_BPS) - bps_down(10 * SOL, MAX_CREATOR_BPS));
 }

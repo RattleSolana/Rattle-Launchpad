@@ -31,8 +31,10 @@
 //! R / (V1 · S / V0) = X0 · V0 / V1² = X1 / V1. Rounding moves it by at most
 //! a few lamports' worth.
 //!
-//! Accounts this program owns (each created by its user with the system
-//! program, then initialized here):
+//! Accounts this program owns. There is one config, at the program address
+//! for ("config"), created by this program in `init_config` for the
+//! platform admin compiled in below; every launch must name it. Curves are
+//! created by their creators with the system program, then initialized here.
 //!
 //!   Config, 96 bytes          Curve, 328 bytes
 //!    0 magic                    0 magic
@@ -40,7 +42,7 @@
 //!   40 fee recipient (32)      16 virtual tokens
 //!   72 platform fee, bps       24 real SOL
 //!   80 max creator fee, bps    32 real tokens (left for sale)
-//!                              40 creator fees
+//!   88 its bump seed           40 creator fees
 //!                              48 platform fees
 //!                              56 base lamports (rent)
 //!                              64 creator (32)
@@ -68,13 +70,16 @@
 //! so a stray transfer can neither be claimed nor block trading.
 //!
 //! Instructions (data starts with a u64 tag; numbers are u64):
-//!   0 init_config(platform_bps, max_creator_bps, recipient[32])  [config w s, admin s]
+//!   0 init_config(platform_bps, max_creator_bps, recipient[32], config_lamports)
+//!       [config w, admin w s, system]
+//!     Only the platform admin; creates the config at ("config").
 //!   1 update_config(platform_bps, max_creator_bps, recipient[32]) [config w, admin s]
 //!   2 launch(name[32], virtual_sol, virtual_tokens, tokens_for_sale,
 //!            creator_bps, sniper_bps, sniper_slots, mint_lamports,
 //!            name_len, symbol_len, uri_len, symbol[16], uri[200])
 //!       [curve w s, config, creator w s, mint w, mint authority, system, token,
 //!        metadata w, metadata program]
+//!     The config must be the platform's, at ("config").
 //!     name 1..32 bytes, symbol 1..10, URI 0..200 (the metadata program's
 //!     limits); the name is the first name_len bytes of name[32].
 //!   3 buy(sol_in, min_tokens_out)
@@ -96,7 +101,8 @@
 //! tokens are worth, and rounded against the trader. The creator's share is
 //! the creator fee; the platform's share is the platform fee plus the
 //! anti-sniper fee, which falls linearly to zero over the launch's first
-//! slots. The anti-sniper fee goes to the platform, so a creator gains
+//! slots. The anti-sniper fee goes to the platform, and the platform's
+//! config is the only config there is (see above), so a creator gains
 //! nothing by sniping their own launch.
 //!
 //! When the last token for sale is bought, the curve sells out: the SOL
@@ -155,6 +161,7 @@ const ADMIN: u64 = 8;
 const RECIPIENT: u64 = 40;
 const CONFIG_PLATFORM_BPS: u64 = 72;
 const CONFIG_MAX_CREATOR_BPS: u64 = 80;
+const CONFIG_BUMP: u64 = 88;
 const CONFIG_SIZE: u64 = 96;
 
 // Curve fields.
@@ -208,6 +215,14 @@ const TOKEN_ACCOUNT_AMOUNT: u64 = 64;
 const TOKEN_ACCOUNT_SIZE: u64 = 165;
 
 const LOW_32: u64 = 0xffff_ffff;
+
+/// The platform admin, the only key that may create the config
+/// (6Edem9xjdFBDThzNe4kR1SbM7DQgSmYQtf3izFxXGSh, the devnet deployer). It
+/// must become a multisig before any mainnet use. The tests compile this
+/// program with their own admin in its place.
+fn platform_admin() -> u64 {
+    b"\x01\x57\x51\x54\xd2\xa8\xda\xe7\xe6\x5b\xd5\xb8\x33\x93\x82\xd3\x77\x0b\x72\x8a\xb4\x92\x90\x0e\x05\xbf\xea\x1e\xa6\x8a\xdd\x8e".as_ptr()
+}
 
 /// SPL Token's program id.
 fn token_program_id() -> u64 {
@@ -629,21 +644,51 @@ fn set_config(c: u64, data: u64) -> u64 {
 }
 
 fn init_config(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
-    let e = check_accounts(input, 2);
+    let e = check_accounts(input, 3);
     if e != 0 {
         return e;
     }
-    if data_len != 56 {
+    if data_len != 64 {
         return BAD_DATA;
     }
     let config = account(input, 0);
     let admin = account(input, 1);
-    let e = blank_account(config, program_id, CONFIG_SIZE);
-    if e != 0 {
-        return e;
-    }
+    let system = account(input, 2);
     if !signer(admin) {
         return NOT_SIGNER;
+    }
+    if !writable(config) || !writable(admin) {
+        return NOT_WRITABLE;
+    }
+    // Only the platform admin: anyone else's config would let a creator keep
+    // the platform's and the anti-sniper fees.
+    if !key_eq(admin + ACC_KEY, platform_admin()) {
+        return WRONG_OWNER;
+    }
+    if !key_eq(system + ACC_KEY, system_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    cpi_seed(0, "config".as_ptr(), 6);
+    cpi_find_address(1, program_id);
+    if !key_eq(CPI_ADDRESS, config + ACC_KEY) {
+        return WRONG_ADDRESS;
+    }
+    if load_u64(config + ACC_DATA_LEN) != 0 {
+        return ALREADY_INITIALIZED;
+    }
+    // CreateAccount { lamports, space, owner: this program }, signed by the
+    // config's seeds. It fails if the config already exists.
+    store_u32(CPI_DATA, 0);
+    store_u64(CPI_DATA + 4, load_u64(data + 56));
+    store_u64(CPI_DATA + 12, CONFIG_SIZE);
+    memcpy(CPI_DATA + 20, program_id, 32);
+    cpi_meta(0, admin + ACC_KEY, true, true);
+    cpi_meta(1, config + ACC_KEY, true, true);
+    cpi_info(0, admin);
+    cpi_info(1, config);
+    cpi_info(2, system);
+    if cpi_call(system + ACC_KEY, 2, 52, 3, 2) != 0 {
+        return CALL_FAILED;
     }
     let c = config + ACC_DATA;
     let e = set_config(c, data);
@@ -651,9 +696,20 @@ fn init_config(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
         return e;
     }
     copy32(c + ADMIN, admin + ACC_KEY);
+    store_u64(c + CONFIG_BUMP, load_u8(CPI_BUMP) as u64);
     store_u64(c + MAGIC, CONFIG_MAGIC);
     log("config created");
     0
+}
+
+/// Whether `config` is the platform's config, at ("config", its bump).
+fn is_platform_config(config: u64, program_id: u64) -> bool {
+    cpi_seed(0, "config".as_ptr(), 6);
+    cpi_seed(1, config + ACC_DATA + CONFIG_BUMP, 1);
+    if create_program_address(CPI_SEEDS, 2, program_id, CPI_ADDRESS) != 0 {
+        return false;
+    }
+    key_eq(CPI_ADDRESS, config + ACC_KEY)
 }
 
 fn update_config(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
@@ -772,6 +828,9 @@ fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     let e = program_account(config, program_id, CONFIG_MAGIC, CONFIG_SIZE);
     if e != 0 {
         return e;
+    }
+    if !is_platform_config(config, program_id) {
+        return WRONG_CONFIG;
     }
     if !signer(creator) {
         return NOT_SIGNER;

@@ -52,7 +52,7 @@ each is named below by its function name. Run them with
 | # | Invariant | Where | Tests |
 |---|---|---|---|
 | F1 | Fee on a trade = ⌈amount × total bps / 10000⌉; the creator gets ⌊amount × creator bps / 10000⌋ and the platform the rest, so the parts sum to the whole | `split_fee` | `the_fee_splits_between_creator_and_platform` |
-| F2 | The anti-sniper fee starts at the launch's rate and falls linearly to 0 over its window; it goes to the platform, never the creator | `sniper_bps_now` | `the_anti_sniper_fee_decays_to_zero` |
+| F2 | The anti-sniper fee starts at the launch's rate and falls linearly to 0 over its window; it goes to the platform, never the creator. There is one config, at the program address for ("config"), created only by the platform admin compiled into the program, and every launch must name it, so a creator can't route the platform's or the anti-sniper fee to themselves (fixed after review finding R1; before the fix this claim was false) | `sniper_bps_now`, `init_config`, `is_platform_config` | `the_anti_sniper_fee_decays_to_zero`, `a_creator_cannot_launch_under_their_own_config` |
 | F3 | Only the creator claims creator fees; only the config's recipient claims platform fees, through the curve's own config | `claim_creator_fees`, `claim_platform_fees` | `the_fee_splits_between_creator_and_platform`, `attacks_are_refused` |
 | F4 | Fees stay claimable after graduation; graduation moves only the SOL reserve | `graduate` | `graduation_moves_exact_amounts_into_a_locked_pool` |
 | F5 | A launch keeps the platform fee it started with; config changes apply to new launches only | the fee is copied into the curve at launch | `the_admin_alone_updates_the_config_and_launches_keep_their_terms` |
