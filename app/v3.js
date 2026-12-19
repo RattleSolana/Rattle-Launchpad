@@ -103,6 +103,23 @@ $("connect").onclick = async () => {
 };
 
 /** Signs with the wallet, then with any new accounts' keypairs, and sends. */
+// The slot of the last transaction the page landed: reads after it ask the
+// RPC for state at least that new, so a node that is behind can't hand the
+// page the state from before its own trade (and a stale quote).
+let landed = 0;
+
+/** An account as of `landed` or later (retrying while the node catches up). */
+async function freshAccount(address) {
+  for (let i = 0; ; i++) {
+    try {
+      return await conn.getAccountInfo(address, { commitment: "confirmed", minContextSlot: landed });
+    } catch (e) {
+      if (i >= 20 || !/context slot/i.test(String(e?.message ?? e))) throw e;
+      await new Promise((r) => setTimeout(r, 400));
+    }
+  }
+}
+
 async function send(tx, what, signers = []) {
   try {
     // The app unwraps the SOL it wraps for a trade by closing the wrapped-SOL
@@ -124,8 +141,10 @@ async function send(tx, what, signers = []) {
     await conn.confirmTransaction({ signature: sig, blockhash, lastValidBlockHeight }, "confirmed");
     const status = await conn.getSignatureStatus(sig);
     if (status.value?.err) throw new Error(JSON.stringify(status.value.err));
+    if (status.value?.slot) landed = Math.max(landed, status.value.slot);
     toast(`${what}: done.${kept ? " Your wrapped-SOL account was already open, so it stays open (unwrap it in your wallet when you like)." : ""}`, explorer("tx", sig));
-    await showBalance();
+    // The transaction landed: a refresh the RPC refuses (a rate limit) mustn't report it as failed.
+    await showBalance().catch(() => {});
     return sig;
   } catch (e) {
     toast(`${what} failed: ${explain(e)}`, null, true);
@@ -449,7 +468,7 @@ $("launch").onclick = async () => {
 // ------------------------------------------------------------------ detail
 
 async function showDetail(address) {
-  const [info, s] = await Promise.all([conn.getAccountInfo(address), conn.getSlot()]);
+  const [info, s] = await Promise.all([freshAccount(address), conn.getSlot()]);
   slot = BigInt(s);
   const curve = v3.decodeCurve(info.data, address);
   if (!curve) return toast("That isn't a v3 launch.", null, true);
@@ -507,6 +526,8 @@ async function showDetail(address) {
 let chartKind = "curve";
 for (const t of document.querySelectorAll(".tab[data-chart]")) {
   t.onclick = () => {
+    // Trades again: read them again (the RPC may have indexed newer ones).
+    if (open && t.dataset.chart === "trades" && chartKind === "trades") open.trades = null;
     chartKind = t.dataset.chart;
     document.querySelectorAll(".tab[data-chart]").forEach((x) => x.classList.toggle("active", x === t));
     if (open) showChart(open);

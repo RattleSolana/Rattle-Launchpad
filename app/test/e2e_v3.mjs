@@ -92,14 +92,18 @@ try {
   async function waitFor(text) {
     const result = await page.waitForFunction((t) => {
       const toasts = [...document.querySelectorAll(".toast")];
-      const err = toasts.find((el) => el.classList.contains("error"));
+      // The page's rate-limit notice (its numbers may be a moment old) is
+      // not a failed action: the step goes on to its own result.
+      const err = toasts.find((el) => el.classList.contains("error") && !/The RPC is busy/.test(el.textContent));
       if (err) return { error: err.textContent };
-      return toasts.some((el) => el.textContent.includes(t)) ? { ok: true } : false;
+      const hit = toasts.find((el) => el.textContent.includes(t));
+      return hit ? { ok: true, text: hit.textContent } : false;
     }, {}, text);
     const v = await result.jsonValue();
     if (v.error) throw new Error(`the page showed an error: ${v.error}`);
     await page.evaluate(() => document.querySelectorAll(".toast").forEach((el) => el.remove()));
     console.log("✓", text);
+    return v.text;
   }
   async function type(id, value) {
     await page.$eval(`#${id}`, (el) => (el.value = ""));
@@ -184,8 +188,15 @@ try {
     // The trades come from the transactions' logs; the RPC may index the latest a moment late.
     await page.waitForFunction(() => /curve trades? ·/.test(document.getElementById("chart-note").textContent), { timeout: 150_000 })
       .catch(async (e) => { throw new Error(`the trades chart: ${await text("chart-note")} (${e.message})`); });
+    // Not all there yet: click Trades again (it re-reads) for up to a minute.
+    let dots = await count("#chart circle");
+    for (let i = 0; dots < 4 && i < 12; i++) {
+      await new Promise((r) => setTimeout(r, 5_000));
+      await page.click('.tab[data-chart="trades"]');
+      await page.waitForFunction(() => /curve trades? ·|Couldn't read/.test(document.getElementById("chart-note").textContent), { timeout: 60_000 }).catch(() => {});
+      dots = await count("#chart circle");
+    }
     console.log("  chart:", await text("chart-note"));
-    const dots = await count("#chart circle");
     await check(dots >= 4, `the trades chart shows ${dots} trades (of the first buy and four trades so far; the RPC may index the newest a moment late)`);
     await check((await count("#chart rect")) === dots, "a volume bar per trade");
     await page.click('.tab[data-chart="curve"]');
@@ -327,11 +338,12 @@ try {
   await type("cf-fee-end", "1");
   await page.waitForFunction(() => document.getElementById("cfg-error").hidden);
   await page.$eval("#cf-allowlist", (b) => { b.checked = true; b.dispatchEvent(new Event("change", { bubbles: true })); });
-  const before = new Set(await page.$$eval(".plat-config", (cs) => cs.map((c) => c.dataset.config)));
   await page.click("#cfg-create");
-  await waitFor("Create config #");
-  await page.waitForFunction((n) => document.querySelectorAll(".plat-config").length > n, {}, before.size);
-  const made = (await page.$$eval(".plat-config", (cs) => cs.map((c) => c.dataset.config))).find((k) => !before.has(k));
+  // The id from the page's notice, "Create config #<id>: done" (the console's
+  // cards may still be loading, so they can't tell which one is new).
+  const said = await waitFor("Create config #");
+  const made = v3.configAddress(keypair.publicKey, BigInt(said.match(/#(\d+)/)[1])).toBase58();
+  await page.waitForFunction((k) => !!document.querySelector(`.plat-config[data-config="${k}"]`), { timeout: 60_000 }, made);
   const onChain = v3.decodeConfig((await conn.getAccountInfo(new PublicKey(made))).data, new PublicKey(made));
   await check(onChain.referrerAllowlist && onChain.partner.equals(keypair.publicKey), `the new config ${made} is on chain, with an allow-list`);
   await check(Math.abs(Number(onChain.threshold) - 3e9) < 3e9 * 1e-4, `it raises what the form said: ${Number(onChain.threshold) / 1e6} tUSDC`);
@@ -416,7 +428,6 @@ try {
     await page.click("#s-claim");
     await waitFor("Start earning: done");
     pos = v3.decodeHolder((await conn.getAccountInfo(posKey)).data, posKey);
-    const hcfg = v3.decodeConfig((await conn.getAccountInfo(v3.decodeCurve((await conn.getAccountInfo(hcurve)).data, hcurve).config)).data);
     await check(pos.inactive === 0n && pos.staked > 0n, `active: ${Number(pos.staked) / 1e6} tokens earning`);
     await check(pos.staked >= v3.minStaked(hcfg), `at least the minimum stake (${Number(v3.minStaked(hcfg)) / 1e6} tokens, 0.1% of the sale)`);
 

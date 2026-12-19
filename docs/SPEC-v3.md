@@ -333,7 +333,7 @@ BAD_PARAMS on a config without the allow-list) and closes them
 owner, not an account: any of the owner's accounts of the right mint
 qualifies.
 
-## Holder rewards (design; not deployed)
+## Holder rewards (on devnet since `76564a4`)
 
 A config can send a share of each curve trade's fee to the launched
 token's holders who stake it. The design avoids iterating over holders,
