@@ -115,7 +115,7 @@ try {
       if (err) return { error: err.textContent };
       const hit = toasts.find((el) => el.textContent.includes(t));
       return hit ? { ok: true, text: hit.textContent } : false;
-    }, {}, text);
+    }, { timeout: 300_000 }, text); // a rate-limited RPC can hold a transaction minutes
     const v = await result.jsonValue();
     if (v.error) throw new Error(`the page showed an error: ${v.error}`);
     await page.evaluate(() => document.querySelectorAll(".toast").forEach((el) => el.remove()));

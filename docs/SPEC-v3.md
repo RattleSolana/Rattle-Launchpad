@@ -287,6 +287,108 @@ positions: the creator's `⌊L · lp_creator_bps / 10,000⌋` and the
 platform's (the fee recipient's) `L −` that, where `L` is the pool's
 initial liquidity. State becomes 2.
 
+## Graduation to Raydium CPMM (design; not built)
+
+A config may send its launches to Raydium's CPMM (constant-product AMM)
+instead of the pool v3 program. This section is the contract for that
+path; the own-pool path above is unchanged.
+
+**Program and accounts (devnet, from Raydium's program-addresses page,
+checked on chain 2026-12-19).**
+- CPMM program `DRaycpLY18LhpbydsBWbVJtxpNv9oXPgjRSfpF2bWpYb` (mainnet
+  `CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C`). The launchpad compares
+  the program account with a constant in `ids.rt`, one per cluster build.
+- AmmConfig PDA `("amm_config", index as 2 bytes big-endian)`. Index 0 on
+  devnet is `5MxLgy9oPdTC3YgkiePHqr3EoCRD9uLVYRQS2ANAs7wy`: trade fee
+  2,500 (0.25%, per million), creator fee 2,500 (0.25%), create-pool fee
+  150,000,000 lamports (0.15 SOL), 236 bytes.
+- Pool-creation fee receiver (devnet) `3oE58BKVt8KuYkGxx8zBojugnymWmBiyafWgMrnb6eYy`.
+- PDAs under CPMM: authority `("vault_and_lp_mint_auth_seed")`, pool
+  `("pool", amm_config, token0, token1)` with the mints in byte order, LP
+  mint `("pool_lp_mint", pool)`, vaults `("pool_vault", pool, mint)`,
+  observation `("observation", pool)`.
+- Instruction `initialize_v2`, discriminator `[67,153,175,39,218,16,38,32]`
+  (documented, and equal to Anchor's `sha256("global:initialize_v2")[..8]`),
+  args `init_amount_0, init_amount_1, open_time` (u64) and
+  `creator_fee_on: Option<u8>`; 19 accounts: creator (w, s), amm_config,
+  authority, pool_state (w), token_0_mint, token_1_mint, lp_mint (w),
+  creator_token_0 (w), creator_token_1 (w), creator_lp_token (w),
+  token_0_vault (w), token_1_vault (w), create_pool_fee (w),
+  observation_state (w), token_program, token_0_program,
+  token_1_program, associated_token_program, system_program.
+- `collect_creator_fee` (discriminator `sha256("global:collect_creator_fee")[..8]`
+  = `[20,22,86,123,198,28,219,132]`), signed by the pool's creator.
+
+**Config.** `fee_mode` bit 6 (64), GRADUATE_CPMM, chooses this path;
+bits 32–47 hold the AmmConfig index (its trade fee replaces
+`pool_fee_bps`, which must then be 0); bit 7 (128), BURN_LP, burns the LP
+tokens instead of holding them. Other bits stay BAD_PARAMS. Old configs
+have zeros there and graduate as today.
+
+**Who creates the pool.** The curve's authority PDA
+`("authority", curve)` is CPMM's `creator`: it signs with its seeds, and
+the curve's own vaults are `creator_token_0/1` (they are token accounts
+the authority owns), so the pool's amounts move straight from the
+vaults. CPMM's creator also pays the pool's rents and the create-pool fee
+(in lamports, from a system-owned account), so `graduate_cpmm` first
+moves `cost` lamports from the caller to the authority PDA, which never
+holds data; whatever the CPI leaves there goes back to the caller.
+`cost` is read from the AmmConfig (`create_pool_fee`) plus the rents of
+the pool state, LP mint, two vaults, observation and the LP token
+account; the page shows it before the caller signs (about 0.2 SOL on
+devnet). As today, anyone may graduate and pays this.
+
+**Amounts.** Exactly the own-pool amounts: `pool quote = T −
+migration_fee`, `pool tokens` as above, the migration fee split and the
+leftover transfer unchanged. `init_amount_0/1` are those two, ordered by
+mint. `open_time = 0` (open at once). `creator_fee_on = Some(0)`, so the
+pool takes CPMM's creator fee in both tokens.
+
+**The LP.** CPMM mints the LP to the authority's associated token
+account. Default: it stays there. No launchpad instruction moves or
+burns it, and the authority signs only inside `graduate_cpmm` and
+`claim_cpmm_fees`, so the liquidity is locked for good. With BURN_LP the
+launchpad burns all of it in the same instruction (verifiable on chain as
+LP supply held by nobody). Either way nobody can withdraw the liquidity.
+
+**Fees after graduation.** CPMM's LP fees accrue to the pool's reserves,
+so locked or burned LP earns nothing anyone can claim. Its creator fee is
+claimable by the pool's creator, the authority PDA. A new
+`claim_cpmm_fees` (permissionless) collects it through
+`collect_creator_fee` into the curve's vaults and books it as
+`creator_fees` / `platform_fees` (and the base equivalents) split by
+`lp_creator_bps`, claimed with the existing claim instructions. This
+replaces the own pool's locked positions for these launches.
+
+**State.** `curve.pool` holds the CPMM pool state's address; the curve
+gains no other field. A CPMM launch has no pool v3 accounts; its pool page
+links to the pool on Raydium.
+
+**Checks.** The CPMM program, AmmConfig (owner CPMM, magic, index =
+config's, not disabled), fee receiver (the constant), the five PDAs
+(derived here, not taken on trust), mints, the vaults and authority (as
+today), token and associated-token programs, and the lamports: the
+caller's balance falls by at most `cost`, and the authority PDA ends empty.
+Books before and after as in `graduate`: the quote and base vaults lose
+exactly `pool quote` and `pool tokens` plus the transfers above, the
+pool's vaults hold exactly those, and the LP account holds the LP (or the
+LP supply equals what CPMM keeps locked, when burned).
+
+**Tests (litesvm, with CPMM's program and an AmmConfig dumped from devnet
+by `tests/fetch-fixtures.sh`).** Graduation to CPMM for both quote kinds
+(test USDC and wrapped SOL) and both mint orders; the model's amounts and
+the books; a swap on the new pool; `claim_cpmm_fees` after swaps; every
+account substituted (a fake CPMM program, another AmmConfig, a wrong fee
+receiver, vaults and PDAs elsewhere, another launch's accounts, the own
+pool program); BURN_LP; the caller's cost; refusal when the config isn't
+CPMM and vice versa. Then an independent review, then devnet.
+
+**Open questions for the review.** CPMM is upgradeable by Raydium: a
+change to its accounts or checks (as on 2026-09-19 and 2026-10-30) could
+break `graduate_cpmm` until we follow it; launches would then wait sold
+out, with their funds in the vaults. The CPI needs 19 metas and infos,
+beyond the CPI buffers' current 16 and 18, so `cpi.rt`'s heap layout grows.
+
 ## Vesting
 
 After graduation the creator may claim

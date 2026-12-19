@@ -10,6 +10,19 @@ import { rawSourcesAt, sourceSha256, sourcesAt, verify } from "./verify_v3.js";
 import * as charts from "./charts.js";
 
 const params = new URLSearchParams(location.search);
+
+// A background read the public RPC refused (a rate limit) that nothing
+// caught: say the numbers may be a moment old, once a minute at most,
+// rather than fail silently. Anything else is left to surface as an error.
+let busyShown = 0;
+addEventListener("unhandledrejection", (e) => {
+  if (!/\b429\b|rate limit/i.test(String(e.reason?.message ?? e.reason))) return;
+  e.preventDefault();
+  if (Date.now() - busyShown > 60_000 && typeof toast === "function") {
+    busyShown = Date.now();
+    toast("The RPC is busy (rate-limited): the numbers here may be a moment old. Reopen the launch to refresh.", null, true);
+  }
+});
 const RPC = params.get("rpc") ?? "https://api.devnet.solana.com";
 /** A referrer from a link (?ref=<wallet>): they get the config's referral share of fees. */
 const REF = (() => { try { return params.get("ref") ? new PublicKey(params.get("ref")) : null; } catch { return null; } })();
