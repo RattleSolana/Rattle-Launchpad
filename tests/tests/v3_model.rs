@@ -487,7 +487,7 @@ fn holder_share_configs_are_checked() {
     assert_eq!(c.p.numbers()[10] >> HOLDER_SHARE_SHIFT, c.p.holder_share_bps, "carried in fee_mode's bits 16–31");
 }
 
-/// Below MIN_STAKED, or with no share, a trade splits exactly as without
+/// Below the minimum (active) stake, or with no share, a trade splits exactly as without
 /// holder rewards; with a stake, the holder share comes first and the
 /// rest splits as before.
 #[test]
@@ -498,9 +498,16 @@ fn the_split_is_unchanged_without_stakers() {
         let plain = Config::new(ConfigParams { holder_share_bps: 0, ..c.p.clone() }).unwrap();
         let (mut a, mut b) = (Curve::launch(0), Curve::launch(0));
         let mut h = Holder::default();
-        // A stake just under the minimum takes nothing.
-        a.holder_stake(&c, &mut h, MIN_STAKED - 1, 0).unwrap();
-        b.holder_staked = MIN_STAKED - 1;
+        // A stake just under the minimum takes nothing, active or not; the
+        // minimum scales with the sale (review H-2).
+        let min = min_staked(&c);
+        assert!(min >= MIN_STAKED && min >= c.sale_amount / 1000);
+        a.holder_stake(&c, &mut h, min - 1, 0).unwrap();
+        b.holder_inactive = min - 1;
+        if rng.below(2) == 0 {
+            assert!(a.holder_settle(&mut h, HOLDER_ACTIVATION_SLOTS));
+            (b.holder_staked, b.holder_inactive) = (min - 1, 0);
+        }
         for i in 0..20 {
             let amount = rng.wide(c.threshold / 10 + 1);
             let r = rng.below(2) == 0;
@@ -514,7 +521,8 @@ fn the_split_is_unchanged_without_stakers() {
         // With enough staked, the share is taken first.
         let mut a = Curve::launch(0);
         let mut h = Holder::default();
-        a.holder_stake(&c, &mut h, MIN_STAKED, 0).unwrap();
+        a.holder_stake(&c, &mut h, min_staked(&c), 0).unwrap();
+        assert!(a.holder_settle(&mut h, HOLDER_ACTIVATION_SLOTS));
         if let Ok(t) = a.trade(&c, Kind::BuyExactIn, c.threshold / 3 + 1, 0, 5, true) {
             let part = |x: u64, bps: u64| (x as u128 * bps as u128 / BPS as u128) as u64;
             assert_eq!(t.holder, part(t.fee, c.p.holder_share_bps));
@@ -535,7 +543,7 @@ fn the_split_is_unchanged_without_stakers() {
 #[test]
 fn holder_rewards_keep_the_books() {
     let mut rng = Rng(0x5eed_0103);
-    let mut ops = [0u64; 6];
+    let mut ops = [0u64; 7];
     for _ in 0..cases() {
         let c = holder_config(&mut rng);
         let mut curve = Curve::launch(0);
@@ -581,13 +589,16 @@ fn holder_rewards_keep_the_books() {
                         Ok(()) => {
                             wallet[i] -= amount;
                             assert_eq!(hs[i].unlock_slot, now + HOLDER_LOCK_SLOTS);
+                            assert_eq!(hs[i].activate_slot, now + HOLDER_ACTIVATION_SLOTS);
+                            assert!(hs[i].inactive >= amount, "a new stake waits");
                             ops[2] += 1;
                         }
                         Err(_) => assert_eq!((curve, hs[i]), before, "a refused stake changes nothing"),
                     }
                 }
                 4 => {
-                    let amount = rng.wide(hs[i].staked.max(1)).min(hs[i].staked);
+                    let all = hs[i].staked + hs[i].inactive;
+                    let amount = rng.wide(all.max(1)).min(all);
                     match curve.holder_unstake(&mut hs[i], amount, now) {
                         Ok(()) => {
                             wallet[i] += amount;
@@ -596,19 +607,24 @@ fn holder_rewards_keep_the_books() {
                         }
                         Err(e) => {
                             assert_eq!((curve, hs[i]), before, "a refused unstake changes nothing");
-                            if amount > 0 && amount <= hs[i].staked && now < hs[i].unlock_slot {
+                            if amount > 0 && amount <= all && now < hs[i].unlock_slot {
                                 assert_eq!(e, Error::Locked);
                             }
                         }
                     }
                 }
-                _ => match curve.holder_claim(&mut hs[i]) {
+                _ => match curve.holder_claim(&mut hs[i], now) {
                     Ok(x) => {
-                        assert_eq!(x, curve.holder_claimable(&before.1) - 0, "pays what was claimable");
-                        assert!(x > 0);
+                        assert_eq!(x, before.0.holder_claimable(&before.1), "pays what was claimable");
+                        assert_eq!(hs[i].pending, 0);
                         paid += x as u128;
                         vault -= x as u128;
-                        ops[4] += 1;
+                        if x > 0 {
+                            ops[4] += 1;
+                        } else {
+                            assert!(before.1.inactive > 0 && hs[i].inactive == 0, "a claim of nothing activates");
+                            ops[6] += 1;
+                        }
                     }
                     Err(e) => {
                         assert_eq!(e, Error::NothingToClaim);
@@ -623,6 +639,10 @@ fn holder_rewards_keep_the_books() {
             assert!(owed <= curve.holder_fees as u128, "stakers are owed no more than the curve holds for them");
             assert!(curve.holder_fees as u128 - owed <= steps, "the rounding dust is at most one unit a step");
             assert_eq!(hs.iter().map(|h| h.staked).sum::<u64>(), curve.holder_staked);
+            assert_eq!(hs.iter().map(|h| h.inactive).sum::<u64>(), curve.holder_inactive);
+            for h in &hs {
+                assert!(h.inactive == 0 || h.activate_slot <= h.unlock_slot, "the lock outlasts the wait");
+            }
             assert_eq!(vault, curve.quote_owed(), "the quote vault holds the reserve and every fee owed");
         }
     }
@@ -631,8 +651,8 @@ fn holder_rewards_keep_the_books() {
 
 /// Rewards follow stake: two stakers of a and 2a through the same trades
 /// earn in the ratio 1:2 (within rounding); a stake made after a trade
-/// earns nothing from it; and together they get all that was taken, less
-/// dust.
+/// earns nothing from it, nor from trades before it is active (review
+/// H-1); and together they get all that was taken, less dust.
 #[test]
 fn holder_rewards_are_proportional_and_start_at_the_stake() {
     let mut rng = Rng(0x5eed_0104);
@@ -644,27 +664,40 @@ fn holder_rewards_are_proportional_and_start_at_the_stake() {
         let a = rng.range(MIN_STAKED, (c.sale_amount / 8).max(MIN_STAKED + 1));
         curve.holder_stake(&c, &mut h1, a, 0).unwrap();
         curve.holder_stake(&c, &mut h2, 2 * a, 0).unwrap();
+        curve.holder_settle(&mut h1, HOLDER_ACTIVATION_SLOTS);
+        curve.holder_settle(&mut h2, HOLDER_ACTIVATION_SLOTS);
         let mut taken = 0u64;
         let mut n = 0u64;
         for k in 0..30 {
             let kind = if k % 3 == 2 { Kind::SellExactIn } else { Kind::BuyExactIn };
             let amount = if kind == Kind::BuyExactIn { rng.wide(c.threshold / 40 + 1) } else { rng.wide(curve.sold / 4 + 1) };
-            if let Ok(t) = curve.trade(&c, kind, amount, 0, k, false) {
+            if let Ok(t) = curve.trade(&c, kind, amount, 0, HOLDER_ACTIVATION_SLOTS + k, false) {
                 taken += t.holder;
                 n += 1;
             }
         }
         // The late staker joins after every trade so far.
-        curve.holder_stake(&c, &mut late, a, 30).ok();
+        let t0 = HOLDER_ACTIVATION_SLOTS + 30;
+        curve.holder_stake(&c, &mut late, a, t0).ok();
         let (x1, x2) = (curve.holder_claimable(&h1), curve.holder_claimable(&h2));
         assert!(x2.abs_diff(2 * x1) <= 2 * n + 2, "1:2 within rounding: {x1} {x2} over {n} trades");
         if x1 > 0 {
             checked[0] += 1;
         }
-        assert!(x1 + x2 <= taken && taken - (x1 + x2) <= n, "all taken, less dust: {x1} + {x2} of {taken}");
+        assert!(x1 + x2 <= taken && taken - (x1 + x2) <= n + 2, "all taken, less dust (under one a trade, one a position): {x1} + {x2} of {taken}");
         assert_eq!(curve.holder_claimable(&late), 0, "a later stake earns nothing from earlier trades");
         if curve.state == 0 {
-            if let Ok(t) = curve.trade(&c, Kind::BuyExactIn, c.threshold / 40 + 1, 0, 31, false) {
+            // Before it is active: nothing for the late staker, all to the others.
+            let (y1, y2) = (x1, x2);
+            if let Ok(t) = curve.trade(&c, Kind::BuyExactIn, c.threshold / 80 + 1, 0, t0, false) {
+                assert_eq!(curve.holder_claimable(&late), 0, "an inactive stake earns nothing");
+                let more = curve.holder_claimable(&h1) + curve.holder_claimable(&h2) - y1 - y2;
+                assert!(more.abs_diff(t.holder) <= 2, "the active stakers get it all (two roundings): {more} of {}", t.holder);
+            }
+            curve.holder_settle(&mut late, t0 + HOLDER_ACTIVATION_SLOTS);
+        }
+        if curve.state == 0 {
+            if let Ok(t) = curve.trade(&c, Kind::BuyExactIn, c.threshold / 40 + 1, 0, t0 + HOLDER_ACTIVATION_SLOTS, false) {
                 if t.holder > 0 {
                     let got = curve.holder_claimable(&late);
                     let fair = (t.holder as u128 * a as u128 / (4 * a) as u128) as u64;
@@ -675,4 +708,36 @@ fn holder_rewards_are_proportional_and_start_at_the_stake() {
         }
     }
     assert!(checked.iter().all(|&n| n > cases() / 4), "both checks ran often: {checked:?}");
+}
+
+/// Review H-1: staking just before a large trade and claiming right after,
+/// in one slot (one transaction or bundle), earns nothing from that trade;
+/// the stake earns only once active, and from then on.
+#[test]
+fn a_stake_earns_nothing_before_it_is_active() {
+    let mut rng = Rng(0x5eed_0105);
+    let mut checked = 0;
+    for _ in 0..cases() {
+        let c = holder_config(&mut rng);
+        let mut curve = Curve::launch(0);
+        let (mut passive, mut jit) = (Holder::default(), Holder::default());
+        let a = rng.range(min_staked(&c), (c.sale_amount / 8).max(min_staked(&c) + 1));
+        curve.holder_stake(&c, &mut passive, a, 0).unwrap();
+        let s = HOLDER_ACTIVATION_SLOTS + rng.below(50);
+        // The passive staker activates (by a claim of nothing).
+        assert_eq!(curve.holder_claim(&mut passive, s), Ok(0));
+        let Ok(t) = curve.trade(&c, Kind::BuyExactIn, c.threshold / 20 + 1, 0, s, false) else { continue };
+        let Ok(_) = curve.holder_stake(&c, &mut jit, 1 + rng.wide(c.sale_amount / 4), s) else { continue };
+        let Ok(t2) = curve.trade(&c, Kind::BuyExactIn, c.threshold / 3, 0, s, false) else { continue };
+        for later in [s, s + HOLDER_ACTIVATION_SLOTS - 1] {
+            let mut j = jit;
+            assert_eq!({ let mut cc = curve; cc.holder_claim(&mut j, later) }, Err(Error::NothingToClaim), "nothing to claim before the stake is active");
+        }
+        let got = curve.holder_claimable(&passive);
+        assert!((t.holder + t2.holder).abs_diff(got) <= 2, "the passive staker gets the whole share: {got} of {}", t.holder + t2.holder);
+        assert_eq!(curve.holder_claim(&mut jit, s + HOLDER_ACTIVATION_SLOTS), Ok(0), "activated, with nothing earned");
+        assert_eq!(jit.inactive, 0);
+        checked += 1;
+    }
+    assert!(checked > cases() / 4, "ran often: {checked}");
 }

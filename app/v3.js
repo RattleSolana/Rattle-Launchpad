@@ -1161,6 +1161,15 @@ function platformRow(l) {
 const SLOT_SECONDS = 0.4;
 let stake = null; // { o, pos, est } for the open launch
 
+/** When a waiting stake starts earning, or that a claim starts it. */
+function activationText(pos) {
+  const st = v3.holderActivation(pos, slot);
+  if (!st) return "";
+  if (st === "due") return `${tokenText(stake.o.config, pos.inactive)} tokens are ready to earn: press "Start earning" (it costs only the network fee). `;
+  const left = pos.activateSlot - slot;
+  return `${tokenText(stake.o.config, pos.inactive)} tokens start earning in ${left} slot${left === 1n ? "" : "s"}, from trades after that (a new stake earns nothing from trades in its own block). `;
+}
+
 function lockText(unlockSlot) {
   const left = unlockSlot - slot;
   if (left <= 0n) return "Unlocked: you can unstake.";
@@ -1177,18 +1186,19 @@ async function showStaking(o) {
     ? { ...o.curve, holderStaked: (1n << 62n) + 12345n, holderAcc: 0n, holderFees: 1n << 61n }
     : o.curve;
   const share = fake && !(c.holderShareBps > 0n) ? 5_000n : c.holderShareBps;
-  $("s-terms").textContent = `${pct(share)} of every trading fee goes to holders who stake ${o.symbol || "the token"}, in proportion to their stake, until graduation. Nothing is taken while less than ${tokenText(c, v3.MIN_STAKED)} tokens are staked.`;
+  $("s-terms").textContent = `${pct(share)} of every trading fee goes to holders who stake ${o.symbol || "the token"}, in proportion to their stake, until graduation. A stake earns from about a second after it, once you claim (or stake or unstake) after that. Nothing is taken while less than ${tokenText(c, v3.minStaked(c))} tokens (0.1% of the sale) are staked and earning.`;
   $("s-total").textContent = `${tokenText(c, curve.holderStaked)} tokens`;
   let pos = null;
   if (wallet) {
     const at = v3.holderPosition(o.curve.address, wallet.publicKey);
     pos = v3.decodeHolder((await conn.getAccountInfo(at))?.data, at);
   }
-  if (fake && !pos) pos = { staked: (1n << 62n) + 999n, snapshot: 0n, pending: (1n << 62n) + 7n, unlockSlot: slot + 120n };
+  if (fake && !pos) pos = { staked: (1n << 62n) + 999n, snapshot: 0n, pending: (1n << 62n) + 7n, unlockSlot: slot + 120n, inactive: (1n << 61n) + 5n, activateSlot: slot + 2n };
   const claimable = pos ? v3.holderClaimable(curve, pos) : 0n;
-  $("s-mine").textContent = pos ? `${tokenText(c, pos.staked)} tokens` : wallet ? "none" : "connect a wallet";
+  $("s-mine").textContent = pos ? `${tokenText(c, pos.staked + pos.inactive)} tokens` : wallet ? "none" : "connect a wallet";
   $("s-claimable").textContent = quoteText(c, claimable);
-  $("s-lock").textContent = pos && pos.staked > 0n ? lockText(pos.unlockSlot) : "";
+  stake = { o, pos, curve, claimable };
+  showStakeState();
   // The estimate: from the trades the page has read, at the current price.
   let est = null;
   if (curve.state === 0) try {
@@ -1201,11 +1211,22 @@ async function showStaking(o) {
     : est
       ? `Estimate, not a promise: if trading continued as in the last ${est.trades} trades (${Math.max(1, Math.round(est.spanSeconds / 60))} min), stakers would earn about ${(est.rate * 100).toLocaleString(undefined, { maximumFractionDigits: 1 })}% a year at today's price (${quoteText(c, BigInt(Math.round(est.perYear)))} a year shared by all). Volume changes; the curve ends at graduation.`
       : "Estimate: not enough recent trades (or stake) to estimate a return.";
-  stake = { o, pos, curve };
+  stake = { o, pos, curve, claimable };
   const mine = wallet && !fake;
   $("s-stake").disabled = !mine || curve.state !== 0;
-  $("s-unstake").disabled = !mine || !pos || pos.staked === 0n || pos.unlockSlot > slot;
-  $("s-claim").disabled = !mine || claimable === 0n;
+  showStakeState();
+}
+
+/** The lock and activation lines and the buttons that depend on the slot. */
+function showStakeState() {
+  const { pos, claimable = 0n } = stake;
+  const mine = wallet && !params.has("layout-test");
+  const held = pos ? pos.staked + pos.inactive : 0n;
+  $("s-lock").textContent = held > 0n ? activationText(pos) + lockText(pos.unlockSlot) : "";
+  const due = v3.holderActivation(pos, slot) === "due";
+  $("s-claim").textContent = claimable === 0n && due ? "Start earning" : "Claim";
+  $("s-claim").disabled = !mine || (claimable === 0n && !due);
+  $("s-unstake").disabled = !mine || held === 0n || pos.unlockSlot > slot;
 }
 
 function stakeAmount(max) {
@@ -1226,14 +1247,15 @@ $("s-stake").onclick = async () => {
 };
 $("s-unstake").onclick = async () => {
   if (!stake?.pos) return;
-  const a = stakeAmount(stake.pos.staked);
+  const a = stakeAmount(stake.pos.staked + stake.pos.inactive);
   if (a === null) return;
   if (await send(v3.holderUnstakeTx(stake.o.keys, wallet.publicKey, a), "Unstake")) await reshow(stake.o);
 };
 $("s-claim").onclick = async () => {
   if (!stake) return;
   const o = stake.o;
-  if (await send(v3.holderClaimTx(o.keys, o.config.quoteMint, wallet.publicKey), "Claim holder rewards")) await reshow(o);
+  const what = $("s-claim").textContent === "Start earning" ? "Start earning" : "Claim holder rewards";
+  if (await send(v3.holderClaimTx(o.keys, o.config.quoteMint, wallet.publicKey), what)) await reshow(o);
 };
 
 // -------------------------------------------------------- platform console
@@ -1584,7 +1606,7 @@ function updateNewConfig() {
     ["Raises", quoteText(c, c.threshold)],
     ["Into the pool", `${quoteText(c, g.poolQuote)} + ${tokenText(c, g.poolTokens)} tokens`],
     ["Leftover tokens", tokenText(c, g.leftover)],
-    ...(c.holderShareBps > 0n ? [["Holders' part of a fee", `${pct(c.holderShareBps)}, to stakers (when at least ${tokenText(c, v3.MIN_STAKED)} tokens are staked)`]] : []),
+    ...(c.holderShareBps > 0n ? [["Holders' part of a fee", `${pct(c.holderShareBps)}, to stakers (when at least ${tokenText(c, v3.minStaked(c))} tokens, 0.1% of the sale, are staked and earning)`]] : []),
     ["Platform's part of a fee", `${pct(10_000n - c.creatorShareBps)} of ${c.holderShareBps > 0n ? "the rest" : "it"}` + (c.referralShareBps > 0n ? `, less ${pct(c.referralShareBps)} of that for a referrer` : "")],
   ].map(([k, v]) => el("div", {}, el("span", { textContent: k }), el("strong", { textContent: v }))));
 }
@@ -1657,9 +1679,6 @@ setInterval(async () => {
     $("d-fee").textContent = pct(v3.rate(o.config, o.curve, slot));
     updateQuote();
   }
-  // The unstake lock counts down with the slot.
-  if (stake?.pos && stake.pos.staked > 0n && !$("stake-box").hidden) {
-    $("s-lock").textContent = lockText(stake.pos.unlockSlot);
-    if (stake.pos.unlockSlot <= slot && wallet) $("s-unstake").disabled = false;
-  }
+  // The activation wait and the unstake lock count down with the slot.
+  if (stake?.pos && !$("stake-box").hidden) showStakeState();
 }, 4_000);

@@ -45,6 +45,9 @@
 //!     16–31): stakers of the launched token earn that share of each curve
 //!     fee, at ("holder", curve, owner); staked tokens are in the holder
 //!     vault ("holder-vault", curve), locked for 150 slots after a stake.
+//!     A stake earns only from 2 slots after it, once settled then (any
+//!     of the three; a claim with nothing to pay just activates); no share
+//!     is taken while less than max(2^20, 0.1% of the sale) is active.
 //!
 //! With BASE_FEES in the config's fee mode, buys pay their fee in the
 //! tokens bought, and a buy's referrer account is one of the base mint.
@@ -825,7 +828,7 @@ fn trade_core(
     // Holders who stake first (quote fees, with enough staked), then the
     // rest as before.
     let mut holder: u64 = 0;
-    if !fee_in_base && cur.holder_staked >= MIN_STAKED {
+    if !fee_in_base && cur.holder_staked >= min_staked(cfg.sale_amount) {
         holder = bps_down(fee, cfg.fee_mode >> HOLDER_SHARE_SHIFT);
     }
     let rest = fee - holder;
@@ -1384,7 +1387,7 @@ fn revoke_referrer(input: u64, data_len: u64, program_id: u64) -> u64 {
 // ("holder-vault", curve). See SPEC-v3, Holder rewards.
 
 const HOLDER_MAGIC: u64 = 0x0033_5644_4c48_5452; // "RTHLDV3\0"
-const HOLDER_SIZE: u64 = 120;
+const HOLDER_SIZE: u64 = 136;
 const CURVE_HOLDER_VAULT_BUMP: u64 = 360;
 
 #[repr(C)]
@@ -1398,6 +1401,19 @@ struct HolderPosition {
     pending: u64,
     unlock_slot: u64,
     bump: u64,
+    // Staked but not yet active: moved into `staked` at the position's
+    // first settle at or after `activate_slot`.
+    inactive: u64,
+    activate_slot: u64,
+}
+
+/// No holder share is taken while fewer tokens than this are staked and active.
+fn min_staked(sale_amount: u64) -> u64 {
+    let m = bps_down(sale_amount, MIN_STAKE_BPS);
+    if m > MIN_STAKED {
+        return m;
+    }
+    MIN_STAKED
 }
 
 fn holder_acc(d: u64) -> u128 {
@@ -1422,14 +1438,25 @@ fn holder_share_of(delta: u128, shares: u64) -> u64 {
     v as u64
 }
 
-/// Credits the position with what it earned since its snapshot.
-fn holder_settle(d: u64, pos: u64) {
+/// Credits the position with what its active stake earned since its
+/// snapshot, then activates an inactive stake whose slot has come (it earns
+/// from now on). Returns whether it activated one.
+fn holder_settle(d: u64, pos: u64) -> bool {
     let a = holder_acc(d);
     let h = HolderPosition::at(pos);
     let snap = ((h.snap_hi as u128) << 64) | h.snap_lo as u128;
     h.pending = h.pending + holder_share_of(a - snap, h.staked);
     h.snap_hi = (a >> 64) as u64;
     h.snap_lo = a as u64;
+    if h.inactive > 0 && slot() >= h.activate_slot {
+        let cur = Curve::at(d);
+        h.staked = h.staked + h.inactive;
+        cur.holder_staked = cur.holder_staked + h.inactive;
+        cur.holder_inactive = cur.holder_inactive - h.inactive;
+        h.inactive = 0;
+        return true;
+    }
+    false
 }
 
 /// The curve (owned, writable) of a holder instruction.
@@ -1486,11 +1513,12 @@ fn check_holder_vault(curve: u64, vault: u64, program_id: u64) -> u64 {
     token_account_of(vault, Curve::at(curve + ACC_DATA).mint.as_ptr(), token_program_id())
 }
 
-/// What the holder vault holds beyond the staked tokens; ACCOUNTING-abort
-/// if it holds less.
+/// What the holder vault holds beyond the staked tokens (active or not);
+/// ACCOUNTING-abort if it holds less.
 fn holder_vault_surplus(curve: u64, vault: u64) -> u64 {
     let held = token_amount(vault);
-    let staked = Curve::at(curve + ACC_DATA).holder_staked;
+    let cur = Curve::at(curve + ACC_DATA);
+    let staked = cur.holder_staked + cur.holder_inactive;
     if held < staked {
         log("the holder vault holds less than is staked");
         abort();
@@ -1603,9 +1631,12 @@ fn holder_stake(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     let before = holder_vault_surplus(curve, vault);
     let pos = position + ACC_DATA;
     holder_settle(d, pos);
+    // The stake waits HOLDER_ACTIVATION_SLOTS (a stake added to one still
+    // waiting restarts the wait); tokens are a u64 supply, so no sum wraps.
     let h = HolderPosition::at(pos);
-    h.staked = h.staked + amount;
-    cur.holder_staked = cur.holder_staked + amount;
+    h.inactive = h.inactive + amount;
+    cur.holder_inactive = cur.holder_inactive + amount;
+    h.activate_slot = slot() + HOLDER_ACTIVATION_SLOTS;
     h.unlock_slot = slot() + HOLDER_LOCK_SLOTS;
     if token_transfer(token, owner_base, vault, owner, amount, 0) != 0 {
         return CALL_FAILED;
@@ -1663,14 +1694,18 @@ fn holder_unstake(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 
     if amount == 0 {
         return ZERO_AMOUNT;
     }
-    if amount > h.staked {
+    if amount > h.staked + h.inactive {
         return BAD_PARAMS;
     }
     if slot() < h.unlock_slot {
         return LOCKED;
     }
     let before = holder_vault_surplus(curve, vault);
+    // The lock outlasts the activation wait: the whole stake is now active.
     holder_settle(d, pos);
+    if h.inactive != 0 {
+        abort();
+    }
     h.staked = h.staked - amount;
     cur.holder_staked = cur.holder_staked - amount;
     authority_seeds(curve);
@@ -1723,10 +1758,15 @@ fn holder_claim(input: u64, data_len: u64, program_id: u64) -> u64 {
     let cur = Curve::at(d);
     let before = surplus(curve, quote_vault);
     let pos = position + ACC_DATA;
-    holder_settle(d, pos);
+    // A claim also activates a waiting stake: with nothing to pay it does
+    // only that, and is refused when it would do neither.
+    let activated = holder_settle(d, pos);
     let h = HolderPosition::at(pos);
     let amount = h.pending;
     if amount == 0 {
+        if activated {
+            return 0;
+        }
         return NOTHING_TO_CLAIM;
     }
     h.pending = 0;

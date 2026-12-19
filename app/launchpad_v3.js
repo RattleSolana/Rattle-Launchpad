@@ -19,12 +19,16 @@ export const SOURCE_REPO = "https://github.com/RattleSolana/Rattle-Launchpad";
 export const CONFIG_SIZE = 856;
 export const CURVE_SIZE = 384;
 export const REFERRER_ENTRY_SIZE = 80;
-/** Holder rewards (SPEC-v3): fee_mode bits 16–31, the minimum stake for a share, the unstake lock. */
+/** Holder rewards (SPEC-v3): fee_mode bits 16–31, the minimum active stake for a share, the activation wait, the unstake lock. */
 export const HOLDER_SHARE_SHIFT = 16n;
 export const MAX_HOLDER_SHARE_BPS = 5_000n;
 export const MIN_STAKED = 1n << 20n;
+export const MIN_STAKE_BPS = 10n;
+export const HOLDER_ACTIVATION_SLOTS = 2n;
 export const HOLDER_LOCK_SLOTS = 150n;
-export const HOLDER_SIZE = 120;
+export const HOLDER_SIZE = 136;
+/** No holder share is taken while less than this is staked and active: max(2^20, 0.1% of the sale). */
+export const minStaked = (c) => { const m = bpsDown(c.saleAmount, MIN_STAKE_BPS); return m > MIN_STAKED ? m : MIN_STAKED; };
 const HOLDER_MAGIC = 0x0033_5644_4c48_5452n;
 const REFERRER_MAGIC = 0x0033_5646_4552_5452n;
 export const POOL_SIZE = 256;
@@ -170,7 +174,7 @@ export function decodeCurve(data, address) {
     graduationSlot: u64(data, 200), vestClaimed: u64(data, 208), pool: key(data, 248),
     creatorBaseFees: u64(data, 280), platformBaseFees: u64(data, 288),
     sourceSha256: data.slice(296, 328),
-    holderAcc: (u64(data, 336) << 64n) | u64(data, 328), holderStaked: u64(data, 344), holderFees: u64(data, 352),
+    holderAcc: (u64(data, 336) << 64n) | u64(data, 328), holderStaked: u64(data, 344), holderFees: u64(data, 352), holderInactive: u64(data, 368),
   };
 }
 
@@ -354,7 +358,7 @@ export function quoteTrade(c, curve, kind, a, b, now, withReferral) {
   if (kind === KIND.sellExactIn && quote - fee < b) return { error: 13 };
   if (kind === KIND.sellExactOut && (quote - fee < a || tokens > b)) return { error: 13 };
   // Holders who stake take their share first (quote fees, with enough staked).
-  const holder = !feeInBase && (curve.holderStaked ?? 0n) >= MIN_STAKED ? bpsDown(fee, c.holderShareBps ?? 0n) : 0n;
+  const holder = !feeInBase && (curve.holderStaked ?? 0n) >= minStaked(c) ? bpsDown(fee, c.holderShareBps ?? 0n) : 0n;
   const rest = fee - holder;
   const creator = bpsDown(rest, c.creatorShareBps);
   const referral = withReferral ? bpsDown(rest - creator, c.referralShareBps) : 0n;
@@ -564,11 +568,15 @@ export function decodeHolder(data, address) {
   return {
     address, curve: key(data, 8), owner: key(data, 40), staked: u64(data, 72),
     snapshot: (u64(data, 88) << 64n) | u64(data, 80), pending: u64(data, 96), unlockSlot: u64(data, 104),
+    inactive: u64(data, 120), activateSlot: u64(data, 128),
   };
 }
 
-/** What a position can claim now: its pending, plus its share since its snapshot. */
+/** What a position can claim now: its pending, plus its active stake's share since its snapshot. */
 export const holderClaimable = (curve, pos) => pos.pending + shareOf(curve.holderAcc - pos.snapshot, pos.staked);
+
+/** A stake waiting to start earning: "waiting" before its slot, "due" once a claim (or stake, or unstake) would activate it, else null. */
+export const holderActivation = (pos, slot) => !pos || pos.inactive === 0n ? null : BigInt(slot) >= pos.activateSlot ? "due" : "waiting";
 
 /** holder_stake (14): from the owner's account for the mint into the holder vault. */
 export function holderStakeTx(l, owner, amount) {
@@ -604,7 +612,7 @@ export function holderClaimTx(l, quoteMint, owner) {
  * null when there is too little to go on.
  */
 export function holderEstimate(c, curve, trades, price) {
-  if (!(c.holderShareBps > 0n) || curve.holderStaked < MIN_STAKED || trades.length < 2) return null;
+  if (!(c.holderShareBps > 0n) || curve.holderStaked < minStaked(c) || trades.length < 2) return null;
   const span = trades[trades.length - 1].time - trades[0].time;
   if (!(span > 0)) return null;
   const fees = trades.reduce((a, t) => a + (t.feeInBase ? 0n : t.fee), 0n);

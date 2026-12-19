@@ -357,25 +357,25 @@ issues. Its findings and what was done:
 | U-3 (I-3) | `check_lp` and `check_referrer_entry` derive the account's address although the owner, magic and stored fields already identify it (only `enable_lp` and `allow_referrer` write those magics, at the derived address) | Info | Not changed. Measured: dropping the LP state's derivation saves 1,617 compute units a swap with LP (13,278 to 11,661), but then a program-owned copy of an LP state at another address is accepted (the substitution matrix in `lp_instructions_refuse_every_substitution` fails). Such a copy can't be made on chain, but nothing else in the account refuses it without a layout change (the account doesn't hold its own address), so the derivation stays | `lp_instructions_refuse_every_substitution`, `only_allowed_referrers_are_paid` |
 | U-4 | Partner front-running: the partner can revoke an allow-list entry just ahead of a trade naming that referrer; the trade fails with REFERRER_NOT_ALLOWED (33) and the trader loses only the transaction fee | Info | Accepted and documented (trust model below). The page names a referrer only when its entry exists | `only_allowed_referrers_are_paid` (a revoked referrer is refused) |
 
-## Holder rewards (awaiting independent review; not deployed)
+## Holder rewards review (independent, focused)
 
-Holder rewards are in the launchpad program and tested, but no review has
-covered them yet, and they are not on devnet. The design, its bounds and
-its tests are in SPEC-v3 under Holder rewards. The changes:
-- the config's `fee_mode` takes a holder share in bits 16–31, checked as
-  described there;
-- a trade takes the holder share first and moves the accumulator;
-- `surplus()` counts `holder_fees` in the quote vault's books;
-- three new instructions (14–16) with a position account and a holder
-  vault.
+An independent review of holder rewards at `4da3c65` found no critical or
+high issue. Its findings, each fixed with a test that failed on the code
+before the fix and a model change where the money moves:
 
-What a reviewer should look at first:
-- the accumulator's bounds (no wrap, no overpayment);
-- the lock against sandwiching (stake, trade, unstake);
-- the position and vault checks (a copy at another address, another
-  launch's, someone else's);
-- the books checks in all three instructions;
-- whether graduation leaves the stakers' quote where they can claim it.
+| # | Finding | Severity | Fix | Test |
+|---|---|---|---|---|
+| H-1 (M-1) | Just-in-time staking: someone holding tokens stakes, lets a large visible buy run, and claims, all in one transaction or bundle, taking most of that buy's holder share from stakers who held through it (the review's test: 76M of a 99M share). The unstake lock only holds the tokens, not the earning | Medium | A stake is inactive, earning nothing and counted apart (`holder_inactive`), until `activate_slot = stake slot + 2`; it becomes active at the position's first settle at or after that slot (a claim with nothing to pay does it), earning only from then. A transaction or bundle runs in one slot, so a stake in it earns nothing from its trades. Position grows to 136 bytes (`inactive`, `activate_slot`); the lock (150 slots) outlasts the wait | `a_stake_in_the_same_transaction_as_a_trade_earns_nothing_from_it` (before the fix the attacker took 159,673,356 units of the buy's share; now the claim in that transaction is refused, the stake earns 0 then and later, and the passive staker gets the whole share); `a_stake_earns_nothing_before_it_is_active` (model); `holder_rewards_match_the_model` |
+| H-2 (L-1) | The minimum stake was an absolute 2^20 units (about one token), so with few stakers a trader could stake a sliver and get much of the holder share of their own fee back (the review proved half) | Low | The minimum active stake is `max(2^20, 0.1% of sale_amount)`; together with H-1 a rebate needs that much staked, locked and active through the trades. The rebate that remains is documented for partners (SPEC-v3, Fee split) | `a_sliver_of_stake_takes_no_share` (before the fix a share of 107,570,166 was taken under the new minimum); `the_split_is_unchanged_without_stakers` |
+| H-3 (I-1) | SPEC's argument that the accumulator never wraps was wrong; the real bound is `Σ holder_i / S_i < 2^64` | Info | Restated (SPEC-v3, No overflow): with `S_i ≥ 2^20` the accumulator holds while the shares taken over a curve's life stay below 2^84 quote units, which cannot be reached in practice; past it the u128 addition aborts (the compiler checks u128 arithmetic), so the trade is refused and `holder_settle` can't underflow | `the_accumulator_aborts_rather_than_wraps` (forces the accumulator to 2^128 − 1: the next trade with a share aborts without a custom code) |
+| H-4 (I-2) | Rounding dust in `holder_fees` stays owed forever | Info | Documented (SPEC-v3): at most one unit per trade plus one per settle, owed to no one; a sweep would need every position settled, which the chain can't tell | `holder_rewards_keep_the_books` bounds it |
+| H-5 (I-3) | A point on the client side, already handled by the holder app work | Info | Already handled in `5efb0d8` (the staking box, the lock and its countdown, the estimate labelled as one); with H-1 the box also shows when a stake starts earning and offers the activating claim | Layout test; the e2e holder steps |
+
+Changes since `4da3c65`, for a reviewer: the position layout (120 → 136
+bytes; the bump stays at 112, so the address check is unchanged), the
+curve's `holder_inactive` at 368, `holder_settle` (now activates), the
+holder vault's books (`held ≥ holder_staked + holder_inactive`), the
+claim that only activates, and the relative minimum in the trade's split.
 
 ## Trust model and known limitations
 
@@ -402,6 +402,11 @@ What a reviewer should look at first:
   fail (REFERRER_NOT_ALLOWED); the trader loses only the transaction fee,
   and can trade again without the referrer. The page leaves out a referrer
   whose entry doesn't exist.
+* **Holder rewards rebate a trader's own fee** to the extent they stake
+  (H-2): a staker earns the holder share of every trade, theirs included.
+  It takes at least 0.1% of the sale staked, locked for 150 slots and
+  active before the trade; a partner who doesn't want it sets no holder
+  share.
 * **Donations and dust stay put.** Tokens or SOL sent straight to a curve's
   or a pool's vaults sit outside the books for good: no instruction pays
   them out.

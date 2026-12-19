@@ -210,6 +210,7 @@ fn read_curve(d: &[u8]) -> model::Curve {
         holder_acc: (u64_at(d, 336) as u128) << 64 | u64_at(d, 328) as u128,
         holder_staked: u64_at(d, 344),
         holder_fees: u64_at(d, 352),
+        holder_inactive: u64_at(d, 368),
     }
 }
 
@@ -2407,7 +2408,8 @@ fn holder_vault(l: &Launch) -> Address {
 }
 
 fn read_holder(d: &[u8]) -> model::Holder {
-    model::Holder { staked: u64_at(d, 72), snapshot: (u64_at(d, 88) as u128) << 64 | u64_at(d, 80) as u128, pending: u64_at(d, 96), unlock_slot: u64_at(d, 104) }
+    let (inactive, activate_slot) = if d.len() >= 136 { (u64_at(d, 120), u64_at(d, 128)) } else { (0, 0) };
+    model::Holder { staked: u64_at(d, 72), snapshot: (u64_at(d, 88) as u128) << 64 | u64_at(d, 80) as u128, pending: u64_at(d, 96), unlock_slot: u64_at(d, 104), inactive, activate_slot }
 }
 
 impl Env {
@@ -2483,7 +2485,7 @@ fn holder_rewards_match_the_model() {
         let mut hs = [model::Holder::default(); 3];
         for step in 0..50 {
             if rng.below(3) == 0 {
-                env.warp(rng.range(1, 120));
+                env.warp(if rng.below(2) == 0 { 1 } else { rng.range(1, 120) });
             }
             let now = env.slot();
             let i = rng.below(3) as usize;
@@ -2500,7 +2502,7 @@ fn holder_rewards_match_the_model() {
                     let r = env.trade(&l, kind, t, a, 0, None);
                     assert_eq!(mm.is_ok(), r.is_ok(), "{what}: trade {kind:?} {a}: {mm:?} {r:?}");
                     if let Ok(t) = mm {
-                        assert!(t.holder == 0 || m.holder_staked >= model::MIN_STAKED);
+                        assert!(t.holder == 0 || m.holder_staked >= model::min_staked(&c));
                         ops[0] += (t.holder > 0) as u64;
                     }
                 }
@@ -2513,7 +2515,8 @@ fn holder_rewards_match_the_model() {
                     ops[1] += mm.is_ok() as u64;
                 }
                 3 => {
-                    let a = rng.wide(hs[i].staked.max(1)).min(hs[i].staked.max(1));
+                    let all = (hs[i].staked + hs[i].inactive).max(1);
+                    let a = rng.wide(all).min(all);
                     if hs[i] == model::Holder::default() {
                         continue; // no position yet
                     }
@@ -2527,7 +2530,7 @@ fn holder_rewards_match_the_model() {
                         continue;
                     }
                     let before = env.amount(&tos[i]);
-                    let mm = m.holder_claim(&mut hs[i]);
+                    let mm = m.holder_claim(&mut hs[i], now);
                     let r = env.send(&[env.holder_claim_ix(&l, &owner, &tos[i])], &[&kp]);
                     agree(&mm, &r, &format!("{what}: claim"));
                     if let Ok(paid) = mm {
@@ -2545,7 +2548,7 @@ fn holder_rewards_match_the_model() {
                 }
             }
             if m.holder_staked > 0 || env.svm.get_account(&holder_vault(&l)).is_some() {
-                assert_eq!(env.amount(&holder_vault(&l)), m.holder_staked, "{what}: the holder vault holds the stake");
+                assert_eq!(env.amount(&holder_vault(&l)), m.holder_staked + m.holder_inactive, "{what}: the holder vault holds the stake");
             }
             assert_eq!(env.amount(&l.quote_vault) as u128, m.quote_owed(), "{what}: the quote vault holds the reserve and every fee owed");
         }
@@ -2571,6 +2574,9 @@ fn two_holder_launches(env: &mut Env) -> (Launch, Launch, Trader, Trader, Addres
         env.trade(l, Kind::BuyExactIn, s, 1_000_000_000, 0, None).unwrap();
         let half = env.amount(&s.base) / 2;
         env.send(&[env.holder_stake_ix(l, &kp.pubkey(), &s.base, half)], &[&kp]).unwrap();
+        // Active after the wait, by a claim of nothing.
+        env.warp(model::HOLDER_ACTIVATION_SLOTS);
+        env.send(&[env.holder_claim_ix(l, &kp.pubkey(), &to)], &[&kp]).unwrap();
         env.trade(l, Kind::BuyExactIn, t, 1_000_000_000, 0, None).unwrap();
         assert!(env.curve(l).holder_fees > 0, "a holder share was taken");
     }
@@ -2707,4 +2713,122 @@ fn holder_compute_budgets() {
     let unstake = { let ix = env.holder_unstake_ix(&l, &me, &s.base, 1_000); units(&mut env, &[ix], &[&kp]) };
     eprintln!("compute units with holder rewards: buy {buy}, holder_stake {stake}, holder_claim {claim}, holder_unstake {unstake}");
     assert!(buy < 200_000 && stake < 200_000 && claim < 200_000 && unstake < 200_000);
+}
+
+/// Review H-1 (M-1): staking just before a large trade and claiming right
+/// after, in one transaction, must earn nothing from that trade: a new
+/// stake earns only once active, HOLDER_ACTIVATION_SLOTS later, from its
+/// first settle then. The passive staker gets the whole holder share.
+#[test]
+fn a_stake_in_the_same_transaction_as_a_trade_earns_nothing_from_it() {
+    let mut env = Env::new();
+    let config = env.config(&holder_params());
+    let creator = env.user();
+    let l = env.launch(&config, &creator, 0);
+    let c = Config::new(holder_params()).unwrap();
+    let q = env.quote_mint;
+    // A passive staker, staked and active.
+    let p = env.trader(&l, 1 << 62);
+    env.trade(&l, Kind::BuyExactIn, &p, c.threshold / 10, 0, None).unwrap();
+    let pk = p.kp.insecure_clone();
+    let pto = env.token_account(&q, &pk.pubkey(), 0);
+    let staked = env.amount(&p.base);
+    env.send(&[env.holder_stake_ix(&l, &pk.pubkey(), &p.base, staked)], &[&pk]).unwrap();
+    env.warp(10);
+    let _ = env.send(&[env.holder_claim_ix(&l, &pk.pubkey(), &pto)], &[&pk]);
+    // The attacker holds tokens but hasn't staked; a victim's large buy is visible.
+    let a = env.trader(&l, 1 << 62);
+    env.trade(&l, Kind::BuyExactIn, &a, c.threshold / 10, 0, None).unwrap();
+    let ak = a.kp.insecure_clone();
+    let ato = env.token_account(&q, &ak.pubkey(), 0);
+    let theirs = env.amount(&a.base);
+    let v = env.trader(&l, 1 << 62);
+    let vk = v.kp.insecure_clone();
+    let big = c.threshold / 3;
+    // Stake, the large buy, claim: one transaction.
+    let before = env.curve(&l);
+    let r = env.send(&[
+        env.holder_stake_ix(&l, &ak.pubkey(), &a.base, theirs),
+        env.trade_ix(&l, Kind::BuyExactIn, &v, big, 0, None),
+        env.holder_claim_ix(&l, &ak.pubkey(), &ato),
+    ], &[&ak, &vk]);
+    let took = env.amount(&ato);
+    assert_eq!(took, 0, "the attacker took {took} of the large buy's holder share");
+    expect_code(r, NOTHING_TO_CLAIM, "a claim in the stake's transaction");
+    assert_eq!(env.curve(&l), before, "the whole transaction was refused");
+    // Without the claim it goes through; the stake waits, and earns nothing
+    // from the buy in its transaction, then or later.
+    env.send(&[
+        env.holder_stake_ix(&l, &ak.pubkey(), &a.base, theirs),
+        env.trade_ix(&l, Kind::BuyExactIn, &v, big, 0, None),
+    ], &[&ak, &vk]).unwrap();
+    let after = env.curve(&l);
+    let share = after.holder_fees - before.holder_fees;
+    assert!(share > 0, "the large buy paid a holder share");
+    let ap = read_holder(&env.data(&holder_position(&l, &ak.pubkey())));
+    assert_eq!((ap.staked, ap.inactive), (0, theirs), "the new stake is inactive");
+    assert_eq!(after.holder_claimable(&ap), 0);
+    let pp = read_holder(&env.data(&holder_position(&l, &pk.pubkey())));
+    let earned = after.holder_claimable(&pp) - before.holder_claimable(&pp);
+    assert!(share - earned <= 1, "the passive staker earned the whole share: {earned} of {share}");
+    env.warp(1);
+    expect_code(env.send(&[env.holder_claim_ix(&l, &ak.pubkey(), &ato)], &[&ak]), NOTHING_TO_CLAIM, "a slot later, still inactive");
+    env.warp(model::HOLDER_ACTIVATION_SLOTS);
+    env.send(&[env.holder_claim_ix(&l, &ak.pubkey(), &ato)], &[&ak]).unwrap();
+    assert_eq!(env.amount(&ato), 0, "activated, having earned nothing");
+    let ap = read_holder(&env.data(&holder_position(&l, &ak.pubkey())));
+    assert_eq!((ap.staked, ap.inactive), (theirs, 0), "now active");
+    assert_eq!(env.curve(&l).holder_staked, staked + theirs);
+}
+
+/// Review H-2 (L-1): a trader who stakes a sliver (below the minimum, a
+/// share of the sale) gets no rebate of their own fee: no holder share is
+/// taken until enough is staked.
+#[test]
+fn a_sliver_of_stake_takes_no_share() {
+    let mut env = Env::new();
+    let config = env.config(&holder_params());
+    let creator = env.user();
+    let l = env.launch(&config, &creator, 0);
+    let c = Config::new(holder_params()).unwrap();
+    let min = model::min_staked(&c);
+    assert!(min > model::MIN_STAKED, "the minimum scales with the sale");
+    let t = env.trader(&l, 1 << 62);
+    env.trade(&l, Kind::BuyExactIn, &t, c.threshold / 10, 0, None).unwrap();
+    let k = t.kp.insecure_clone();
+    let to = env.token_account(&env.quote_mint.clone(), &k.pubkey(), 0);
+    env.send(&[env.holder_stake_ix(&l, &k.pubkey(), &t.base, min - 1)], &[&k]).unwrap();
+    env.warp(model::HOLDER_ACTIVATION_SLOTS);
+    let _ = env.send(&[env.holder_claim_ix(&l, &k.pubkey(), &to)], &[&k]); // activates
+    assert_eq!(env.curve(&l).holder_staked, min - 1, "active");
+    env.trade(&l, Kind::BuyExactIn, &t, c.threshold / 10, 0, None).unwrap();
+    assert_eq!(env.curve(&l).holder_fees, 0, "under the minimum, no share is taken");
+}
+
+/// Review H-3 (I-1): the accumulator's u128 addition aborts on overflow
+/// rather than wrap (Rattle checks u128 arithmetic), so a position's
+/// `acc − snapshot` can never underflow.
+#[test]
+fn the_accumulator_aborts_rather_than_wraps() {
+    let mut env = Env::new();
+    let config = env.config(&holder_params());
+    let creator = env.user();
+    let l = env.launch(&config, &creator, 0);
+    let c = Config::new(holder_params()).unwrap();
+    let t = env.trader(&l, 1 << 62);
+    env.trade(&l, Kind::BuyExactIn, &t, c.threshold / 5, 0, None).unwrap();
+    let k = t.kp.insecure_clone();
+    let all = env.amount(&t.base);
+    let to = env.token_account(&env.quote_mint.clone(), &k.pubkey(), 0);
+    env.send(&[env.holder_stake_ix(&l, &k.pubkey(), &t.base, all)], &[&k]).unwrap();
+    env.warp(model::HOLDER_ACTIVATION_SLOTS);
+    env.send(&[env.holder_claim_ix(&l, &k.pubkey(), &to)], &[&k]).unwrap();
+    // Push the accumulator to the top of u128.
+    let mut acc = env.svm.get_account(&l.curve).unwrap();
+    acc.data[328..336].copy_from_slice(&u64::MAX.to_le_bytes());
+    acc.data[336..344].copy_from_slice(&u64::MAX.to_le_bytes());
+    env.svm.set_account(l.curve, acc).unwrap();
+    let r = env.trade(&l, Kind::BuyExactIn, &t, c.threshold / 10, 0, None);
+    assert!(r.is_err(), "a trade that would wrap the accumulator aborts");
+    assert!(code(&r).is_none(), "by the checked arithmetic (no custom code): {r:?}");
 }

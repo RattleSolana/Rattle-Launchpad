@@ -405,10 +405,20 @@ try {
     await waitFor("Stake: done");
     const posKey = v3.holderPosition(hcurve, keypair.publicKey);
     let pos = v3.decodeHolder((await conn.getAccountInfo(posKey)).data, posKey);
-    await check(pos.staked > 0n && pos.staked <= half, `staked ${Number(pos.staked) / 1e6} tokens, locked until slot ${pos.unlockSlot}`);
+    await check(pos.inactive > 0n && pos.inactive <= half && pos.staked === 0n, `staked ${Number(pos.inactive) / 1e6} tokens, waiting until slot ${pos.activateSlot}, locked until slot ${pos.unlockSlot}`);
     await page.waitForFunction(() => /Locked for about/.test(document.getElementById("s-lock").textContent));
     await check(true, `the lock counts down: ${await text("s-lock")}`);
     await check(await page.$eval("#s-unstake", (b) => b.disabled), "unstaking waits for the lock");
+
+    // The stake starts earning once its slot has come and it is claimed (review H-1).
+    await page.waitForFunction(() => { const b = document.getElementById("s-claim"); return b.textContent === "Start earning" && !b.disabled; }, { timeout: 60_000, polling: 1_000 });
+    await check(/ready to earn/.test(await text("s-lock")), "the page offers to start earning");
+    await page.click("#s-claim");
+    await waitFor("Start earning: done");
+    pos = v3.decodeHolder((await conn.getAccountInfo(posKey)).data, posKey);
+    const hcfg = v3.decodeConfig((await conn.getAccountInfo(v3.decodeCurve((await conn.getAccountInfo(hcurve)).data, hcurve).config)).data);
+    await check(pos.inactive === 0n && pos.staked > 0n, `active: ${Number(pos.staked) / 1e6} tokens earning`);
+    await check(pos.staked >= v3.minStaked(hcfg), `at least the minimum stake (${Number(v3.minStaked(hcfg)) / 1e6} tokens, 0.1% of the sale)`);
 
     // A buy pays fees; stakers earn the holders' share.
     await tradeOnce("buy", "in", "20", `Buy ${hname}: done`);

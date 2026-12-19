@@ -50,11 +50,21 @@ pub struct Segment {
 pub const BASE_FEES: u64 = 16;
 pub const REFERRER_ALLOWLIST: u64 = 32;
 /// Holder rewards (docs/SPEC-v3.md): `holder_share_bps` is `fee_mode`'s
-/// bits 16–31; no share is taken while fewer than MIN_STAKED tokens are
-/// staked; a stake locks the position's tokens for HOLDER_LOCK_SLOTS.
+/// bits 16–31; no share is taken while fewer than `min_staked` tokens are
+/// staked (active); a stake earns only once active, HOLDER_ACTIVATION_SLOTS
+/// after it (review H-1), and locks the position's tokens for
+/// HOLDER_LOCK_SLOTS.
 pub const HOLDER_SHARE_SHIFT: u64 = 16;
 pub const MIN_STAKED: u64 = 1 << 20;
+/// The minimum active stake, relative to the sale (review H-2): 0.1%.
+pub const MIN_STAKE_BPS: u64 = 10;
+pub const HOLDER_ACTIVATION_SLOTS: u64 = 2;
 pub const HOLDER_LOCK_SLOTS: u64 = 150;
+
+/// No holder share is taken while fewer tokens than this are staked and active.
+pub fn min_staked(c: &Config) -> u64 {
+    MIN_STAKED.max(bps_down(c.sale_amount, MIN_STAKE_BPS))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FeeMode {
@@ -316,6 +326,8 @@ pub struct Curve {
     pub holder_acc: u128,
     pub holder_staked: u64,
     pub holder_fees: u64,
+    /// Tokens staked but not yet active (in the holder vault, earning nothing).
+    pub holder_inactive: u64,
 }
 
 /// A staker's position: `("holder", curve, owner)`.
@@ -325,6 +337,10 @@ pub struct Holder {
     pub snapshot: u128,
     pub pending: u64,
     pub unlock_slot: u64,
+    /// Staked but not yet active: becomes `staked` at the position's first
+    /// settle at or after `activate_slot`.
+    pub inactive: u64,
+    pub activate_slot: u64,
 }
 
 /// What a trade did.
@@ -461,7 +477,7 @@ impl Curve {
             _ => {}
         }
         // Holder share first (quote fees, with enough staked), then the rest as before.
-        let holder = if !fee_in_base && self.holder_staked >= MIN_STAKED { bps_down(fee, c.p.holder_share_bps) } else { 0 };
+        let holder = if !fee_in_base && self.holder_staked >= min_staked(c) { bps_down(fee, c.p.holder_share_bps) } else { 0 };
         let rest = fee - holder;
         let creator = bps_down(rest, c.p.creator_share_bps);
         let referral = if referral { bps_down(rest - creator, c.p.referral_share_bps) } else { 0 };
@@ -513,12 +529,25 @@ impl Curve {
         h.pending + share_of(self.holder_acc - h.snapshot, h.staked)
     }
 
-    pub fn holder_settle(&self, h: &mut Holder) {
+    /// Credits what the active stake earned since the snapshot, then
+    /// activates an inactive stake whose slot has come (earning from now
+    /// on). Returns whether it activated one.
+    pub fn holder_settle(&mut self, h: &mut Holder, now: u64) -> bool {
         h.pending = self.holder_claimable(h);
         h.snapshot = self.holder_acc;
+        if h.inactive > 0 && now >= h.activate_slot {
+            h.staked += h.inactive;
+            self.holder_staked += h.inactive;
+            self.holder_inactive -= h.inactive;
+            h.inactive = 0;
+            return true;
+        }
+        false
     }
 
-    /// Stakes `amount` tokens: only while trading, on a config with a holder share.
+    /// Stakes `amount` tokens: only while trading, on a config with a holder
+    /// share. The stake earns from HOLDER_ACTIVATION_SLOTS on (a stake
+    /// added to one still inactive restarts its wait).
     pub fn holder_stake(&mut self, c: &Config, h: &mut Holder, amount: u64, now: u64) -> Result<()> {
         if c.p.holder_share_bps == 0 || self.state != 0 {
             return Err(Error::BadParams);
@@ -526,38 +555,44 @@ impl Curve {
         if amount == 0 {
             return Err(Error::ZeroAmount);
         }
-        self.holder_settle(h);
-        h.staked = h.staked.checked_add(amount).ok_or(Error::Overflow)?;
-        self.holder_staked = self.holder_staked.checked_add(amount).ok_or(Error::Overflow)?;
+        // Every staked token is in the holder vault, a u64.
+        self.holder_staked.checked_add(self.holder_inactive).and_then(|x| x.checked_add(amount)).ok_or(Error::Overflow)?;
+        self.holder_settle(h, now);
+        h.inactive += amount;
+        self.holder_inactive += amount;
+        h.activate_slot = now + HOLDER_ACTIVATION_SLOTS;
         h.unlock_slot = now + HOLDER_LOCK_SLOTS;
         Ok(())
     }
 
-    /// Unstakes `amount` tokens once the lock has passed.
+    /// Unstakes `amount` tokens once the lock has passed (by then the
+    /// stake is active: the lock outlasts the activation wait).
     pub fn holder_unstake(&mut self, h: &mut Holder, amount: u64, now: u64) -> Result<()> {
         if amount == 0 {
             return Err(Error::ZeroAmount);
         }
-        if amount > h.staked {
+        if amount as u128 > h.staked as u128 + h.inactive as u128 {
             return Err(Error::BadParams);
         }
         if now < h.unlock_slot {
             return Err(Error::Locked);
         }
-        self.holder_settle(h);
+        self.holder_settle(h, now);
+        assert_eq!(h.inactive, 0, "the lock outlasts the activation wait");
         h.staked -= amount;
         self.holder_staked -= amount;
         Ok(())
     }
 
-    /// Pays a position what it has earned.
-    pub fn holder_claim(&mut self, h: &mut Holder) -> Result<u64> {
-        // A refused instruction changes nothing: settle only once it pays.
+    /// Pays a position what it has earned, activating its stake if due.
+    /// Refused (changing nothing) when it would neither pay nor activate.
+    pub fn holder_claim(&mut self, h: &mut Holder, now: u64) -> Result<u64> {
         let paid = self.holder_claimable(h);
-        if paid == 0 {
+        let activates = h.inactive > 0 && now >= h.activate_slot;
+        if paid == 0 && !activates {
             return Err(Error::NothingToClaim);
         }
-        self.holder_settle(h);
+        self.holder_settle(h, now);
         h.pending = 0;
         self.holder_fees -= paid;
         Ok(paid)

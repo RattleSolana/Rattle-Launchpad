@@ -140,7 +140,8 @@ The config is 344 + 16 × 32 = 856 bytes.
 | 344 | holder_staked |
 | 352 | holder_fees: quote owed to stakers |
 | 360 | holder_vault_bump |
-| 368..384 | reserved, zero |
+| 368 | holder_inactive: tokens staked, not yet active |
+| 376..384 | reserved, zero |
 
 **Source hash.** The build writes two constants into `programs/v3/ids.rt`
 in place of their 32 zero bytes, and every launch records both:
@@ -367,31 +368,41 @@ zeros there.
 **Fee split.** A trade's quote fee splits holder share first, then the
 rest as today:
 
-    holder   = ⌊fee · holder_share_bps / 10,000⌋   if staked ≥ MIN_STAKED, else 0
+    holder   = ⌊fee · holder_share_bps / 10,000⌋   if active stake ≥ min_staked, else 0
     fee'     = fee − holder
     creator  = ⌊fee' · creator_share_bps / 10,000⌋
     referral = ⌊(fee' − creator) · referral_share_bps / 10,000⌋   (only with a referrer)
     platform = fee' − creator − referral
 
-`MIN_STAKED = 2^20` token units, about one token at 6 decimals. Below it,
-no holder share is taken; that part goes to the usual split. Fees are
-never saved up for future stakers: a pot saved while nobody staked would
-go whole to whoever staked first.
+`min_staked = max(2^20, ⌊sale_amount · 10 / 10,000⌋)`: 0.1% of the
+tokens for sale, and never less than 2^20 units (review H-2; it was a flat
+2^20, about one token). Below it, no holder share is taken; that part goes
+to the usual split. Fees are never saved up for future stakers: a pot
+saved while nobody staked would go whole to whoever staked first.
+
+*Rebates (for partners).* A staker earns the holder share of every trade,
+their own included. While few others stake, a trader who stakes can get
+much of the holder share of their own fees back: alone, all of it. The
+minimum and the activation wait below limit this to someone who keeps at
+least 0.1% of the sale staked, locked, through their trades; the more
+others stake, the less of their own fee they get back. A partner who
+doesn't want that should set no holder share.
 
 **Accumulator.** The curve gains these fields in its reserved bytes:
 - `holder_acc`: a u128, 2^64 times the rewards per staked token unit, at
   offsets 328 (low) and 336 (high);
 - `holder_staked` (344): the tokens staked;
-- `holder_fees` (352): quote owed to stakers, accrued and not yet paid.
+- `holder_fees` (352): quote owed to stakers, accrued and not yet paid;
+- `holder_vault_bump` (360);
+- `holder_inactive` (368): tokens staked but not yet active (below).
 
-- `holder_vault_bump` (360).
-
-Bytes 368–384 stay reserved. A trade that takes a holder share does
+Bytes 376–384 stay reserved. `holder_staked` counts active stake only. A
+trade that takes a holder share does
 
     holder_acc  += ⌊holder · 2^64 / holder_staked⌋
     holder_fees += holder
 
-A position `("holder", curve, owner)` is 120 bytes:
+A position `("holder", curve, owner)` is 136 bytes:
 - magic `"RTHLDV3\0"` (0)
 - curve [32] (8)
 - owner [32] (40)
@@ -400,30 +411,48 @@ A position `("holder", curve, owner)` is 120 bytes:
 - pending (96)
 - unlock_slot (104)
 - bump (112)
+- inactive (120): staked, not yet active
+- activate_slot (128)
 
 Settling a position credits `pending += ⌊(holder_acc − snapshot) · staked
-/ 2^64⌋` and sets `snapshot = holder_acc`. Every instruction that touches
-a position settles it first.
+/ 2^64⌋` and sets `snapshot = holder_acc`; then, if `inactive > 0` and
+`now ≥ activate_slot`, it moves `inactive` into `staked` (and the curve's
+`holder_inactive` into `holder_staked`). Every instruction that touches a
+position settles it first.
 
 **No overflow, and stakers are never owed more than the vault holds.**
-- Each trade adds at most `holder · 2^64 / 2^20`. The sum of all holder
-  shares is below 2^63 (they are quote amounts held in a vault), so
-  `holder_acc < 2^107` for the curve's whole life and never wraps.
-- A position's credit is at most the sum of `holder_i · staked / S_i`
-  over the trades since its snapshot. Its stake never exceeds the total
-  `S_i`, so the credit is at most the sum of the `holder_i`, which is
-  below 2^64.
+(Restated after review H-3; the first version argued from the holder
+shares' sum being below 2^63, which bounds nothing over a curve's life.)
+- `holder_acc` is `Σ ⌊holder_i · 2^64 / S_i⌋` over the trades that took
+  a share, with `S_i ≥ min_staked ≥ 2^20` the active stake then. It stays
+  below 2^128 exactly while `Σ holder_i / S_i < 2^64`: since `S_i ≥ 2^20`,
+  while the holder shares taken over the curve's life stay below 2^84
+  quote units (about 1.9·10^19 whole tokens of a 6-decimal quote). That
+  cannot be reached in practice. If it were, the u128 addition aborts
+  (the compiler checks u128 arithmetic; `the_accumulator_aborts_rather_than_wraps`
+  forces it): the trade is refused, nothing wraps, and no one is paid
+  wrongly. So `holder_acc` only grows, every `snapshot ≤ holder_acc`, and
+  settling can't underflow.
+- A position's credit since its snapshot is at most `Σ holder_i ·
+  staked / S_i` over the trades since then. Its stake was active through
+  all of them (activation sets the snapshot) and is part of each `S_i`,
+  so the credit is at most what those trades took for stakers and has not
+  been paid, which is part of `holder_fees`, a u64. `holder_share_of`
+  aborts above 2^64 all the same.
 - Every rounding is a floor, so the credits of all positions add up to no
   more than the sum of the holder shares. Hence
   `Σ pending + Σ credit not yet settled ≤ holder_fees`.
-- The difference is rounding dust. It stays in the vault for good and is
-  bounded by the number of trades plus the number of settles.
+- The difference is rounding dust, at most one unit per trade plus one
+  per settle. It stays in `holder_fees`, owed to no one, for good (review
+  H-4): no instruction pays it out, and the quote vault keeps it after
+  graduation. Sweeping it would need every position settled, which the
+  chain can't tell; at a few units a trade it is not worth the code.
 
 The quote vault's books become `reserve + creator_fees + platform_fees +
 holder_fees`, and `surplus()` checks all four. The staked tokens sit in a
 vault of their own, `("holder-vault", curve)`, an SPL token account of
 the mint owned by the curve authority. Its books are `held ≥
-holder_staked`, so the base vault's books are unchanged.
+holder_staked + holder_inactive`, so the base vault's books are unchanged.
 
 **Unstake lock.** Each stake sets `unlock_slot = now + HOLDER_LOCK_SLOTS`
 (150, about a minute). Unstaking before then is LOCKED; claiming is not.
@@ -433,6 +462,26 @@ holder share of its fee with no exposure. The lock makes them hold the
 token for a minute. With the lock, a staker earns from a trade only by
 holding through it. Such a staker is a holder, and is the one the reward
 is meant for.
+
+**Activation (review H-1).** The lock only holds the tokens: it doesn't
+stop a staker from earning on a trade they saw coming. Before this
+change, someone holding tokens could stake, let a large visible buy run
+and claim, all in one transaction or bundle, and take most of that buy's
+holder share from the stakers who had held through it (in the review's
+test, 76M of a 99M share). So a stake now waits: it is `inactive`,
+earning nothing, until `activate_slot = now + HOLDER_ACTIVATION_SLOTS`
+(2), and becomes active at the position's first settle at or after that
+slot, earning from then on. A transaction or bundle runs within one slot,
+so a stake in it earns nothing from the trades in it; two slots also rule
+out a stake landing at the end of one slot for a trade at the start of
+the next. Adding to a stake that is still waiting restarts the wait for
+the whole inactive amount. The lock (150 slots) outlasts the wait, so by
+the time a stake can be unstaked it is active.
+
+Activation needs the owner to act once after the wait: a claim, a further
+stake or an unstake. A claim with nothing to pay activates and succeeds;
+the app offers it as "Start earning". Until then the tokens sit in the
+holder vault, counted in `holder_inactive`, and dilute no one.
 
 **Instructions (launchpad).**
 
@@ -446,11 +495,13 @@ is meant for.
   share; otherwise BAD_PARAMS. The first stake on a curve creates the
   holder vault, and an owner's first stake creates their position; the
   owner pays both rents. A stake settles the position, then adds the
-  amount and sets the lock.
-- **Unstake.** Settles, subtracts the amount (at most the staked amount;
-  LOCKED before `unlock_slot`) and pays the tokens back.
-- **Claim.** Settles, pays `pending` from the quote vault (NOTHING_TO_CLAIM
-  if 0) and reduces `holder_fees` by the same amount.
+  amount to `inactive`, and sets `activate_slot` and the lock.
+- **Unstake.** Settles (which activates the whole stake: the lock
+  outlasts the wait), subtracts the amount (at most the stake, active or
+  not; LOCKED before `unlock_slot`) and pays the tokens back.
+- **Claim.** Settles and pays `pending` from the quote vault, reducing
+  `holder_fees` by the same amount. With nothing to pay it succeeds if the
+  settle activated a stake, and is NOTHING_TO_CLAIM otherwise.
 
 Positions are never closed, so their rent stays locked, as for LP
 positions. Trades keep their accounts, because everything a trade needs
@@ -465,14 +516,14 @@ its books before and after: the holder vault holds at least
 `holder_staked` (stake and unstake), and the quote vault the four pots
 (claim, and every trade).
 
-Compute (measured): a buy on a holder config with stakers 14,335 units
-(14,045 without holder rewards in the program, 14,005 before them);
-holder_stake 9,957, holder_claim 9,086, holder_unstake 8,886 (a first
+Compute (measured): a buy on a holder config with stakers 14,406 units
+(14,130 without holder rewards in the program, 14,005 before them);
+holder_stake 10,173, holder_claim 9,291, holder_unstake 9,152 (a first
 stake also creates two accounts).
 
 **What is tested before any deployment.**
-- *Model:* the split reduces to today's when the share is 0 or the stake
-  is below MIN_STAKED. Fee parts add up. The books inequality holds after
+- *Model:* the split reduces to today's when the share is 0 or the active
+  stake is below the minimum. A stake earns nothing before it is active. Fee parts add up. The books inequality holds after
   every step. Equal stakes over equal trades earn equal rewards, within
   rounding. A stake made after a trade earns nothing from it. Rewards are
   proportional to stake. Random interleavings of trades, stakes, unstakes
@@ -483,12 +534,20 @@ stake also creates two accounts).
   the lock, staking after graduation, staking on a config without the
   share, and configs with the share combined with BASE_FEES or above
   5,000. Compute is measured.
+- *Review fixes:* a stake, a large buy and a claim in one transaction
+  earn the stake nothing, and the passive staker gets the whole share
+  (H-1); a stake under the relative minimum takes no share (H-2); the
+  accumulator's addition aborts instead of wrapping (H-3). Each test
+  failed on the program before its fix.
 - The tests: `holder_share_configs_are_checked`,
-  `the_split_is_unchanged_without_stakers`, `holder_rewards_keep_the_books`
-  and `holder_rewards_are_proportional_and_start_at_the_stake` (model);
+  `the_split_is_unchanged_without_stakers`, `holder_rewards_keep_the_books`,
+  `holder_rewards_are_proportional_and_start_at_the_stake` and
+  `a_stake_earns_nothing_before_it_is_active` (model);
   `holder_rewards_match_the_model`, `holder_rules_hold`,
-  `holder_instructions_refuse_every_substitution` and
-  `holder_compute_budgets` (VM).
+  `holder_instructions_refuse_every_substitution`, `holder_compute_budgets`,
+  `a_stake_in_the_same_transaction_as_a_trade_earns_nothing_from_it`,
+  `a_sliver_of_stake_takes_no_share` and
+  `the_accumulator_aborts_rather_than_wraps` (VM).
 
 ## Invariants (checked by the tests; the accounting ones also on chain)
 
