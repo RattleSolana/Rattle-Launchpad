@@ -37,6 +37,15 @@
 //!     entry at ("referrer", config, owner) lets token accounts owned by
 //!     `owner` be named as referrers.
 //!
+//!  14 holder_stake(amount)   [curve w, config, owner w s, position w, owner base w,
+//!                             holder vault w, authority, mint, token, system]
+//!  15 holder_unstake(amount) [curve w, owner s, position w, owner base w, holder vault w, authority, token]
+//!  16 holder_claim()         [curve w, config, owner s, position w, owner quote w, quote vault w, authority, token]
+//!     Holder rewards, for configs with a holder share (fee_mode bits
+//!     16–31): stakers of the launched token earn that share of each curve
+//!     fee, at ("holder", curve, owner); staked tokens are in the holder
+//!     vault ("holder-vault", curve), locked for 150 slots after a stake.
+//!
 //! With BASE_FEES in the config's fee mode, buys pay their fee in the
 //! tokens bought, and a buy's referrer account is one of the base mint.
 
@@ -159,7 +168,7 @@ fn check_curve_and_config(curve: u64, config: u64, program_id: u64) -> u64 {
 /// no instruction may change; ACCOUNTING if it holds less.
 fn surplus(curve: u64, quote_vault: u64) -> u64 {
     let cur = Curve::at(curve + ACC_DATA);
-    let owed = cur.reserve as u128 + cur.creator_fees as u128 + cur.platform_fees as u128;
+    let owed = cur.reserve as u128 + cur.creator_fees as u128 + cur.platform_fees as u128 + cur.holder_fees as u128;
     let held = token_amount(quote_vault) as u128;
     if held < owed {
         log("the quote vault holds less than the curve owes");
@@ -290,7 +299,12 @@ fn validate_config(c: u64, segs: u64, n: u64) -> u64 {
         return BAD_PARAMS;
     }
     let schedule = cfg.fee_mode & FEE_SCHEDULE;
-    if cfg.fee_start_bps > 5_000 || cfg.fee_end_bps > cfg.fee_start_bps || schedule > 2 || cfg.fee_mode > (FEE_SCHEDULE | BASE_FEES | REFERRER_ALLOWLIST) {
+    let flags = cfg.fee_mode & 0xffff;
+    let holder_share = cfg.fee_mode >> HOLDER_SHARE_SHIFT;
+    if cfg.fee_start_bps > 5_000 || cfg.fee_end_bps > cfg.fee_start_bps || schedule > 2 || flags > (FEE_SCHEDULE | BASE_FEES | REFERRER_ALLOWLIST) {
+        return BAD_PARAMS;
+    }
+    if holder_share > MAX_HOLDER_SHARE_BPS || (holder_share > 0 && flags & BASE_FEES != 0) {
         return BAD_PARAMS;
     }
     if schedule == 0 && cfg.fee_end_bps != cfg.fee_start_bps {
@@ -808,12 +822,24 @@ fn trade_core(
     if kind == SELL_EXACT_OUT && (quote - fee < a || tokens > b) {
         return SLIPPAGE;
     }
-    let creator_part = bps_down(fee, cfg.creator_share_bps);
+    // Holders who stake first (quote fees, with enough staked), then the
+    // rest as before.
+    let mut holder: u64 = 0;
+    if !fee_in_base && cur.holder_staked >= MIN_STAKED {
+        holder = bps_down(fee, cfg.fee_mode >> HOLDER_SHARE_SHIFT);
+    }
+    let rest = fee - holder;
+    let creator_part = bps_down(rest, cfg.creator_share_bps);
     let mut referral: u64 = 0;
     if referrer != 0 {
-        referral = bps_down(fee - creator_part, cfg.referral_share_bps);
+        referral = bps_down(rest - creator_part, cfg.referral_share_bps);
     }
-    let platform_part = fee - creator_part - referral;
+    let platform_part = rest - creator_part - referral;
+    if holder > 0 {
+        // Below 2^107 for the curve's life (SPEC-v3, Holder rewards): never wraps.
+        set_holder_acc(d, holder_acc(d) + ((holder as u128) << 64) / cur.holder_staked as u128);
+        cur.holder_fees = cur.holder_fees + holder;
+    }
     update_vol(c, d, sold, new_sold, now);
     cur.sold = new_sold;
     cur.reserve = q(c, new_sold);
@@ -1349,6 +1375,372 @@ fn revoke_referrer(input: u64, data_len: u64, program_id: u64) -> u64 {
     0
 }
 
+// ---------------------------------------------------------- holder rewards
+//
+// Configs with a holder share (fee_mode bits 16–31) send that share of each
+// curve trade's quote fee to holders who stake the launched token: a
+// reward-per-staked-token accumulator in the curve, a position per staker
+// at ("holder", curve, owner), the staked tokens in the holder vault
+// ("holder-vault", curve). See SPEC-v3, Holder rewards.
+
+const HOLDER_MAGIC: u64 = 0x0033_5644_4c48_5452; // "RTHLDV3\0"
+const HOLDER_SIZE: u64 = 120;
+const CURVE_HOLDER_VAULT_BUMP: u64 = 360;
+
+#[repr(C)]
+struct HolderPosition {
+    magic: u64,
+    curve: [u8; 32],
+    owner: [u8; 32],
+    staked: u64,
+    snap_lo: u64,
+    snap_hi: u64,
+    pending: u64,
+    unlock_slot: u64,
+    bump: u64,
+}
+
+fn holder_acc(d: u64) -> u128 {
+    let c = Curve::at(d);
+    ((c.holder_acc_hi as u128) << 64) | c.holder_acc_lo as u128
+}
+
+fn set_holder_acc(d: u64, a: u128) {
+    let c = Curve::at(d);
+    c.holder_acc_hi = (a >> 64) as u64;
+    c.holder_acc_lo = a as u64;
+}
+
+/// `⌊delta · shares / 2^64⌋`, in two halves so nothing overflows.
+fn holder_share_of(delta: u128, shares: u64) -> u64 {
+    let hi = delta >> 64;
+    let lo = delta & 0xffff_ffff_ffff_ffff;
+    let v = hi * shares as u128 + ((lo * shares as u128) >> 64);
+    if v > u64::MAX as u128 {
+        abort();
+    }
+    v as u64
+}
+
+/// Credits the position with what it earned since its snapshot.
+fn holder_settle(d: u64, pos: u64) {
+    let a = holder_acc(d);
+    let h = HolderPosition::at(pos);
+    let snap = ((h.snap_hi as u128) << 64) | h.snap_lo as u128;
+    h.pending = h.pending + holder_share_of(a - snap, h.staked);
+    h.snap_hi = (a >> 64) as u64;
+    h.snap_lo = a as u64;
+}
+
+/// The curve (owned, writable) of a holder instruction.
+fn check_holder_curve(curve: u64, program_id: u64) -> u64 {
+    let e = program_account(curve, program_id, CURVE_MAGIC, CURVE_SIZE);
+    if e != 0 {
+        return e;
+    }
+    if !writable(curve) {
+        return NOT_WRITABLE;
+    }
+    0
+}
+
+/// `position` is the curve's position for `owner` (signing), writable.
+fn check_holder_position(curve: u64, position: u64, owner: u64, program_id: u64) -> u64 {
+    let e = program_account(position, program_id, HOLDER_MAGIC, HOLDER_SIZE);
+    if e != 0 {
+        return e;
+    }
+    if !writable(position) {
+        return NOT_WRITABLE;
+    }
+    if !signer(owner) {
+        return NOT_SIGNER;
+    }
+    let h = HolderPosition::at(position + ACC_DATA);
+    if !key_eq(h.curve.as_ptr(), curve + ACC_KEY) {
+        return WRONG_ADDRESS;
+    }
+    if !key_eq(h.owner.as_ptr(), owner + ACC_KEY) {
+        return WRONG_OWNER;
+    }
+    cpi_seed(0, "holder".as_ptr(), 6);
+    cpi_seed(1, curve + ACC_KEY, 32);
+    cpi_seed(2, owner + ACC_KEY, 32);
+    cpi_seed(3, position + ACC_DATA + 112, 1);
+    if create_program_address(CPI_SEEDS, 4, program_id, CPI_ADDRESS) != 0 || !key_eq(CPI_ADDRESS, position + ACC_KEY) {
+        return WRONG_ADDRESS;
+    }
+    0
+}
+
+/// The holder vault, once created: its address (stored bump), a token
+/// account of the launch's mint, writable.
+fn check_holder_vault(curve: u64, vault: u64, program_id: u64) -> u64 {
+    curve_seeds(curve, "holder-vault".as_ptr(), 12, CURVE_HOLDER_VAULT_BUMP);
+    if !is_address(vault, program_id) {
+        return WRONG_ADDRESS;
+    }
+    if !writable(vault) {
+        return NOT_WRITABLE;
+    }
+    token_account_of(vault, Curve::at(curve + ACC_DATA).mint.as_ptr(), token_program_id())
+}
+
+/// What the holder vault holds beyond the staked tokens; ACCOUNTING-abort
+/// if it holds less.
+fn holder_vault_surplus(curve: u64, vault: u64) -> u64 {
+    let held = token_amount(vault);
+    let staked = Curve::at(curve + ACC_DATA).holder_staked;
+    if held < staked {
+        log("the holder vault holds less than is staked");
+        abort();
+    }
+    held - staked
+}
+
+/// 14 holder_stake(amount)
+///   [curve w, config, owner w s, position w, owner base w, holder vault w, authority, mint, token, system]
+fn holder_stake(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
+    if load_u64(input) != 10 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    if data_len != 16 {
+        return BAD_DATA;
+    }
+    let curve = account(input, 0);
+    let config = account(input, 1);
+    let owner = account(input, 2);
+    let position = account(input, 3);
+    let owner_base = account(input, 4);
+    let vault = account(input, 5);
+    let authority = account(input, 6);
+    let mint = account(input, 7);
+    let token = account(input, 8);
+    let system = account(input, 9);
+    let e = check_curve_and_config(curve, config, program_id);
+    if e != 0 {
+        return e;
+    }
+    let e = check_curve_accounts(curve, authority, 0, 0, token, program_id);
+    if e != 0 {
+        return e;
+    }
+    let d = curve + ACC_DATA;
+    let cur = Curve::at(d);
+    if Config::at(config + ACC_DATA).fee_mode >> HOLDER_SHARE_SHIFT == 0 || cur.state != TRADING {
+        return BAD_PARAMS;
+    }
+    let amount = load_u64(data + 8);
+    if amount == 0 {
+        return ZERO_AMOUNT;
+    }
+    if !key_eq(system + ACC_KEY, system_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    if !key_eq(mint + ACC_KEY, cur.mint.as_ptr()) {
+        return WRONG_MINT;
+    }
+    if !signer(owner) {
+        return NOT_SIGNER;
+    }
+    if !writable(owner) || !writable(position) || !writable(owner_base) || !writable(vault) {
+        return NOT_WRITABLE;
+    }
+    let e = token_account_of(owner_base, cur.mint.as_ptr(), token_program_id());
+    if e != 0 {
+        return e;
+    }
+    // The holder vault: created by the curve's first stake.
+    if load_u64(vault + ACC_DATA_LEN) == 0 {
+        cpi_seed(0, "holder-vault".as_ptr(), 12);
+        cpi_seed(1, curve + ACC_KEY, 32);
+        cpi_find_address(2, program_id);
+        if !key_eq(CPI_ADDRESS, vault + ACC_KEY) {
+            return WRONG_ADDRESS;
+        }
+        let bump = load_u8(CPI_BUMP) as u64;
+        let e = create_at_address(owner, vault, system, token + ACC_KEY, TOKEN_ACCOUNT_SIZE, 3);
+        if e != 0 {
+            return e;
+        }
+        let e = token_init_account(token, vault, mint, authority + ACC_KEY);
+        if e != 0 {
+            return e;
+        }
+        cur.holder_vault_bump = bump;
+    }
+    let e = check_holder_vault(curve, vault, program_id);
+    if e != 0 {
+        return e;
+    }
+    // The position: created by the owner's first stake.
+    if load_u64(position + ACC_DATA_LEN) == 0 {
+        cpi_seed(0, "holder".as_ptr(), 6);
+        cpi_seed(1, curve + ACC_KEY, 32);
+        cpi_seed(2, owner + ACC_KEY, 32);
+        cpi_find_address(3, program_id);
+        if !key_eq(CPI_ADDRESS, position + ACC_KEY) {
+            return WRONG_ADDRESS;
+        }
+        let bump = load_u8(CPI_BUMP) as u64;
+        let e = create_at_address(owner, position, system, program_id, HOLDER_SIZE, 4);
+        if e != 0 {
+            return e;
+        }
+        let h = HolderPosition::at(position + ACC_DATA);
+        copy32(h.curve.as_ptr(), curve + ACC_KEY);
+        copy32(h.owner.as_ptr(), owner + ACC_KEY);
+        h.bump = bump;
+        let a = holder_acc(d);
+        h.snap_hi = (a >> 64) as u64;
+        h.snap_lo = a as u64;
+        h.magic = HOLDER_MAGIC;
+    }
+    let e = check_holder_position(curve, position, owner, program_id);
+    if e != 0 {
+        return e;
+    }
+    let before = holder_vault_surplus(curve, vault);
+    let pos = position + ACC_DATA;
+    holder_settle(d, pos);
+    let h = HolderPosition::at(pos);
+    h.staked = h.staked + amount;
+    cur.holder_staked = cur.holder_staked + amount;
+    h.unlock_slot = slot() + HOLDER_LOCK_SLOTS;
+    if token_transfer(token, owner_base, vault, owner, amount, 0) != 0 {
+        return CALL_FAILED;
+    }
+    if holder_vault_surplus(curve, vault) != before {
+        return ACCOUNTING;
+    }
+    0
+}
+
+/// 15 holder_unstake(amount)
+///   [curve w, owner s, position w, owner base w, holder vault w, authority, token]
+fn holder_unstake(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
+    if load_u64(input) != 7 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    if data_len != 16 {
+        return BAD_DATA;
+    }
+    let curve = account(input, 0);
+    let owner = account(input, 1);
+    let position = account(input, 2);
+    let owner_base = account(input, 3);
+    let vault = account(input, 4);
+    let authority = account(input, 5);
+    let token = account(input, 6);
+    let e = check_holder_curve(curve, program_id);
+    if e != 0 {
+        return e;
+    }
+    let e = check_curve_accounts(curve, authority, 0, 0, token, program_id);
+    if e != 0 {
+        return e;
+    }
+    let e = check_holder_position(curve, position, owner, program_id);
+    if e != 0 {
+        return e;
+    }
+    let e = check_holder_vault(curve, vault, program_id);
+    if e != 0 {
+        return e;
+    }
+    let d = curve + ACC_DATA;
+    let cur = Curve::at(d);
+    if !writable(owner_base) {
+        return NOT_WRITABLE;
+    }
+    let e = token_account_of(owner_base, cur.mint.as_ptr(), token_program_id());
+    if e != 0 {
+        return e;
+    }
+    let amount = load_u64(data + 8);
+    let pos = position + ACC_DATA;
+    let h = HolderPosition::at(pos);
+    if amount == 0 {
+        return ZERO_AMOUNT;
+    }
+    if amount > h.staked {
+        return BAD_PARAMS;
+    }
+    if slot() < h.unlock_slot {
+        return LOCKED;
+    }
+    let before = holder_vault_surplus(curve, vault);
+    holder_settle(d, pos);
+    h.staked = h.staked - amount;
+    cur.holder_staked = cur.holder_staked - amount;
+    authority_seeds(curve);
+    if token_transfer(token, vault, owner_base, authority, amount, 3) != 0 {
+        return CALL_FAILED;
+    }
+    if holder_vault_surplus(curve, vault) != before {
+        return ACCOUNTING;
+    }
+    0
+}
+
+/// 16 holder_claim()
+///   [curve w, config, owner s, position w, owner quote w, quote vault w, authority, token]
+fn holder_claim(input: u64, data_len: u64, program_id: u64) -> u64 {
+    if load_u64(input) != 8 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    if data_len != 8 {
+        return BAD_DATA;
+    }
+    let curve = account(input, 0);
+    let config = account(input, 1);
+    let owner = account(input, 2);
+    let position = account(input, 3);
+    let owner_quote = account(input, 4);
+    let quote_vault = account(input, 5);
+    let authority = account(input, 6);
+    let token = account(input, 7);
+    let e = check_curve_and_config(curve, config, program_id);
+    if e != 0 {
+        return e;
+    }
+    let e = check_curve_accounts(curve, authority, 0, quote_vault, token, program_id);
+    if e != 0 {
+        return e;
+    }
+    let e = check_holder_position(curve, position, owner, program_id);
+    if e != 0 {
+        return e;
+    }
+    if !writable(owner_quote) {
+        return NOT_WRITABLE;
+    }
+    let e = token_account_of(owner_quote, Config::at(config + ACC_DATA).quote_mint.as_ptr(), token_program_id());
+    if e != 0 {
+        return e;
+    }
+    let d = curve + ACC_DATA;
+    let cur = Curve::at(d);
+    let before = surplus(curve, quote_vault);
+    let pos = position + ACC_DATA;
+    holder_settle(d, pos);
+    let h = HolderPosition::at(pos);
+    let amount = h.pending;
+    if amount == 0 {
+        return NOTHING_TO_CLAIM;
+    }
+    h.pending = 0;
+    cur.holder_fees = cur.holder_fees - amount;
+    authority_seeds(curve);
+    if token_transfer(token, quote_vault, owner_quote, authority, amount, 3) != 0 {
+        return CALL_FAILED;
+    }
+    if surplus(curve, quote_vault) != before {
+        return ACCOUNTING;
+    }
+    0
+}
+
 #[entrypoint]
 fn entrypoint(input: u64) -> u64 {
     let n = load_u64(input);
@@ -1399,6 +1791,15 @@ fn entrypoint(input: u64) -> u64 {
     }
     if tag == 13 {
         return revoke_referrer(input, data_len, program_id);
+    }
+    if tag == 14 {
+        return holder_stake(input, data, data_len, program_id);
+    }
+    if tag == 15 {
+        return holder_unstake(input, data, data_len, program_id);
+    }
+    if tag == 16 {
+        return holder_claim(input, data_len, program_id);
     }
     UNKNOWN_INSTRUCTION
 }

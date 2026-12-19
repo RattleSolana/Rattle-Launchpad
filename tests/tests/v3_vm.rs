@@ -2389,3 +2389,322 @@ fn swaps_sweep_so_lp_instructions_move_no_price() {
         assert!(moved * 1_000_000 <= q0 * b1, "an LP instruction moved the price by more than rounding");
     }
 }
+
+// -------------------------------------------------------- holder rewards
+
+const ZERO_AMOUNT: u32 = 12;
+
+fn holder_params() -> ConfigParams {
+    ConfigParams { holder_share_bps: 2_000, ..simple_params() }
+}
+
+fn holder_position(l: &Launch, owner: &Address) -> Address {
+    pda(&[b"holder", l.curve.as_ref(), owner.as_ref()], &launchpad_id())
+}
+
+fn holder_vault(l: &Launch) -> Address {
+    pda(&[b"holder-vault", l.curve.as_ref()], &launchpad_id())
+}
+
+fn read_holder(d: &[u8]) -> model::Holder {
+    model::Holder { staked: u64_at(d, 72), snapshot: (u64_at(d, 88) as u128) << 64 | u64_at(d, 80) as u128, pending: u64_at(d, 96), unlock_slot: u64_at(d, 104) }
+}
+
+impl Env {
+    fn holder_stake_ix(&self, l: &Launch, owner: &Address, from: &Address, amount: u64) -> Instruction {
+        ix(launchpad_id(), words(14, &[amount]), vec![
+            AccountMeta::new(l.curve, false),
+            AccountMeta::new_readonly(l.config, false),
+            AccountMeta::new(*owner, true),
+            AccountMeta::new(holder_position(l, owner), false),
+            AccountMeta::new(*from, false),
+            AccountMeta::new(holder_vault(l), false),
+            AccountMeta::new_readonly(l.authority, false),
+            AccountMeta::new_readonly(l.mint, false),
+            AccountMeta::new_readonly(token_program(), false),
+            AccountMeta::new_readonly(system_program(), false),
+        ])
+    }
+
+    fn holder_unstake_ix(&self, l: &Launch, owner: &Address, to: &Address, amount: u64) -> Instruction {
+        ix(launchpad_id(), words(15, &[amount]), vec![
+            AccountMeta::new(l.curve, false),
+            AccountMeta::new_readonly(*owner, true),
+            AccountMeta::new(holder_position(l, owner), false),
+            AccountMeta::new(*to, false),
+            AccountMeta::new(holder_vault(l), false),
+            AccountMeta::new_readonly(l.authority, false),
+            AccountMeta::new_readonly(token_program(), false),
+        ])
+    }
+
+    fn holder_claim_ix(&self, l: &Launch, owner: &Address, to: &Address) -> Instruction {
+        ix(launchpad_id(), words(16, &[]), vec![
+            AccountMeta::new(l.curve, false),
+            AccountMeta::new_readonly(l.config, false),
+            AccountMeta::new_readonly(*owner, true),
+            AccountMeta::new(holder_position(l, owner), false),
+            AccountMeta::new(*to, false),
+            AccountMeta::new(l.quote_vault, false),
+            AccountMeta::new_readonly(l.authority, false),
+            AccountMeta::new_readonly(token_program(), false),
+        ])
+    }
+}
+
+/// The model's verdict and the program's agree: both succeed, or both
+/// fail with the model's error code.
+fn agree<T: std::fmt::Debug>(m: &model::Result<T>, r: &Result<Vec<String>, String>, what: &str) {
+    match m {
+        Ok(_) => assert!(r.is_ok(), "{what}: the model succeeded, the program failed: {r:?}"),
+        Err(e) => assert_eq!(code(r), Some(*e as u32), "{what}: the model refused with {e:?}, the program: {r:?}"),
+    }
+}
+
+/// Random trades, stakes, unstakes, claims and waits by three holders and
+/// an outsider, on configs with random holder shares: after every step the
+/// curve, every position, the holder vault and the quote vault are exactly
+/// the model's, and every refusal is the model's.
+#[test]
+fn holder_rewards_match_the_model() {
+    let mut rng = Rng(0x7633_4801);
+    let mut ops = [0u64; 5];
+    for _ in 0..cases() {
+        let mut env = Env::new();
+        let p = ConfigParams { holder_share_bps: rng.range(1, 5_000), ..simple_params() };
+        let c = Config::new(p.clone()).unwrap();
+        let config = env.config(&p);
+        let creator = env.user();
+        let l = env.launch(&config, &creator, 0);
+        let mut m = env.curve(&l);
+        let q = env.quote_mint;
+        let ts: Vec<Trader> = (0..4).map(|_| env.trader(&l, 1 << 60)).collect();
+        let tos: Vec<Address> = ts.iter().map(|t| env.token_account(&q, &t.kp.pubkey(), 0)).collect();
+        let mut hs = [model::Holder::default(); 3];
+        for step in 0..50 {
+            if rng.below(3) == 0 {
+                env.warp(rng.range(1, 120));
+            }
+            let now = env.slot();
+            let i = rng.below(3) as usize;
+            let kp = ts[i].kp.insecure_clone();
+            let owner = kp.pubkey();
+            let what = format!("step {step}");
+            match rng.below(6) {
+                0 | 1 => {
+                    let who = if rng.below(3) == 0 { 3 } else { i };
+                    let held = env.amount(&ts[who].base);
+                    let (kind, a) = if rng.below(3) == 0 && held > 0 { (Kind::SellExactIn, rng.wide(held)) } else { (Kind::BuyExactIn, rng.wide(c.threshold / 20 + 1)) };
+                    let mm = m.trade(&c, kind, a, 0, now, false);
+                    let t = &ts[who];
+                    let r = env.trade(&l, kind, t, a, 0, None);
+                    assert_eq!(mm.is_ok(), r.is_ok(), "{what}: trade {kind:?} {a}: {mm:?} {r:?}");
+                    if let Ok(t) = mm {
+                        assert!(t.holder == 0 || m.holder_staked >= model::MIN_STAKED);
+                        ops[0] += (t.holder > 0) as u64;
+                    }
+                }
+                2 => {
+                    let wallet = env.amount(&ts[i].base);
+                    let a = rng.wide(wallet.max(1)).min(wallet);
+                    let mm = m.holder_stake(&c, &mut hs[i], a, now);
+                    let r = env.send(&[env.holder_stake_ix(&l, &owner, &ts[i].base, a)], &[&kp]);
+                    agree(&mm, &r, &format!("{what}: stake {a}"));
+                    ops[1] += mm.is_ok() as u64;
+                }
+                3 => {
+                    let a = rng.wide(hs[i].staked.max(1)).min(hs[i].staked.max(1));
+                    if hs[i] == model::Holder::default() {
+                        continue; // no position yet
+                    }
+                    let mm = m.holder_unstake(&mut hs[i], a, now);
+                    let r = env.send(&[env.holder_unstake_ix(&l, &owner, &ts[i].base, a)], &[&kp]);
+                    agree(&mm, &r, &format!("{what}: unstake {a}"));
+                    ops[2] += mm.is_ok() as u64;
+                }
+                _ => {
+                    if hs[i] == model::Holder::default() {
+                        continue;
+                    }
+                    let before = env.amount(&tos[i]);
+                    let mm = m.holder_claim(&mut hs[i]);
+                    let r = env.send(&[env.holder_claim_ix(&l, &owner, &tos[i])], &[&kp]);
+                    agree(&mm, &r, &format!("{what}: claim"));
+                    if let Ok(paid) = mm {
+                        assert_eq!(env.amount(&tos[i]) - before, paid, "{what}: the claim paid the model's amount");
+                        ops[3] += 1;
+                    } else {
+                        ops[4] += 1;
+                    }
+                }
+            }
+            assert_eq!(env.curve(&l), m, "{what}: the curve");
+            for (j, h) in hs.iter().enumerate() {
+                if *h != model::Holder::default() {
+                    assert_eq!(read_holder(&env.data(&holder_position(&l, &ts[j].kp.pubkey()))), *h, "{what}: position {j}");
+                }
+            }
+            if m.holder_staked > 0 || env.svm.get_account(&holder_vault(&l)).is_some() {
+                assert_eq!(env.amount(&holder_vault(&l)), m.holder_staked, "{what}: the holder vault holds the stake");
+            }
+            assert_eq!(env.amount(&l.quote_vault) as u128, m.quote_owed(), "{what}: the quote vault holds the reserve and every fee owed");
+        }
+    }
+    assert!(ops.iter().all(|&n| n > 0), "every kind of step ran: {ops:?}");
+}
+
+/// Two launches on a holder config, the same staker on both, fees owed on both.
+fn two_holder_launches(env: &mut Env) -> (Launch, Launch, Trader, Trader, Address, Address) {
+    let config = env.config(&holder_params());
+    let creator = env.user();
+    let l = env.launch(&config, &creator, 0);
+    let l2 = env.launch(&config, &creator, 0);
+    let s = env.trader(&l, 1 << 62);
+    let base2 = env.token_account(&l2.mint, &s.kp.pubkey(), 0);
+    let s2 = Trader { kp: s.kp.insecure_clone(), quote: s.quote, base: base2 };
+    let t = env.trader(&l, 1 << 62);
+    let t2 = env.trader(&l2, 1 << 62);
+    let q = env.quote_mint;
+    let to = env.token_account(&q, &s.kp.pubkey(), 0);
+    let kp = s.kp.insecure_clone();
+    for (l, s, t) in [(&l, &s, &t), (&l2, &s2, &t2)] {
+        env.trade(l, Kind::BuyExactIn, s, 1_000_000_000, 0, None).unwrap();
+        let half = env.amount(&s.base) / 2;
+        env.send(&[env.holder_stake_ix(l, &kp.pubkey(), &s.base, half)], &[&kp]).unwrap();
+        env.trade(l, Kind::BuyExactIn, t, 1_000_000_000, 0, None).unwrap();
+        assert!(env.curve(l).holder_fees > 0, "a holder share was taken");
+    }
+    (l, l2, s, s2, to, to)
+}
+
+#[test]
+fn holder_rules_hold() {
+    let mut env = Env::new();
+    // Configs: at most 50%, not with fees in tokens; carried in fee_mode bits 16–31.
+    let partner = env.partner.insecure_clone();
+    for (id, share, base, ok) in [(60u64, 5_000u64, false, true), (61, 5_001, false, false), (62, 100, true, false), (63, 1 << 40, false, false)] {
+        let p = ConfigParams { base_fees: base, ..simple_params() };
+        let mut ix = env.config_ix(&partner.pubkey(), id, &p, &env.quote_mint.clone());
+        let raw = u64::from_le_bytes(ix.data[160..168].try_into().unwrap()) | share << 16;
+        ix.data[160..168].copy_from_slice(&raw.to_le_bytes());
+        let r = env.send(&[ix], &[&partner]);
+        if ok { r.unwrap(); } else { expect_code(r, BAD_PARAMS, &format!("holder share {share}, base fees {base}")); }
+    }
+    // A config without a share: no staking.
+    let plain = env.config(&simple_params());
+    let creator = env.user();
+    let lp = env.launch(&plain, &creator, 0);
+    let tp = env.trader(&lp, 1 << 62);
+    env.trade(&lp, Kind::BuyExactIn, &tp, 1_000_000_000, 0, None).unwrap();
+    let kp = tp.kp.insecure_clone();
+    expect_code(env.send(&[env.holder_stake_ix(&lp, &kp.pubkey(), &tp.base, 1 << 20)], &[&kp]), BAD_PARAMS, "staking without a share");
+
+    let (l, l2, s, _, to, _) = two_holder_launches(&mut env);
+    let kp = s.kp.insecure_clone();
+    let me = kp.pubkey();
+    // The lock, then too much, then nothing.
+    expect_code(env.send(&[env.holder_unstake_ix(&l, &me, &s.base, 1)], &[&kp]), LOCKED, "unstaking inside the lock");
+    env.warp(model::HOLDER_LOCK_SLOTS);
+    let staked = read_holder(&env.data(&holder_position(&l, &me))).staked;
+    expect_code(env.send(&[env.holder_unstake_ix(&l, &me, &s.base, staked + 1)], &[&kp]), BAD_PARAMS, "unstaking more than staked");
+    expect_code(env.send(&[env.holder_unstake_ix(&l, &me, &s.base, 0)], &[&kp]), ZERO_AMOUNT, "unstaking nothing");
+    expect_code(env.send(&[env.holder_stake_ix(&l, &me, &s.base, 0)], &[&kp]), ZERO_AMOUNT, "staking nothing");
+    // Claims: once, then nothing.
+    env.send(&[env.holder_claim_ix(&l, &me, &to)], &[&kp]).unwrap();
+    assert!(env.amount(&to) > 0);
+    expect_code(env.send(&[env.holder_claim_ix(&l, &me, &to)], &[&kp]), NOTHING_TO_CLAIM, "claiming twice");
+    // Nobody else's position: someone else signing for it, or naming it as theirs.
+    let mallory = env.user();
+    let mto = env.token_account(&env.quote_mint.clone(), &mallory.pubkey(), 0);
+    let mbase = env.token_account(&l.mint, &mallory.pubkey(), 0);
+    let mut steal = env.holder_claim_ix(&l2, &mallory.pubkey(), &mto);
+    steal.accounts[3].pubkey = holder_position(&l2, &me);
+    expect_code(env.send(&[steal], &[&mallory]), WRONG_OWNER, "claiming someone else's position");
+    let mut steal = env.holder_unstake_ix(&l, &mallory.pubkey(), &mbase, 1);
+    steal.accounts[2].pubkey = holder_position(&l, &me);
+    expect_code(env.send(&[steal], &[&mallory]), WRONG_OWNER, "unstaking someone else's position");
+    // A position of another launch.
+    let mut other = env.holder_claim_ix(&l, &me, &to);
+    other.accounts[3].pubkey = holder_position(&l2, &me);
+    expect_code(env.send(&[other], &[&kp]), WRONG_ADDRESS, "a position of another launch");
+    // Paying a vault into itself (a self-transfer the token program would
+    // allow): the entrypoint refuses any account given twice (3).
+    let t = env.trader(&l, 1 << 62);
+    env.trade(&l, Kind::BuyExactIn, &t, 1_000_000_000, 0, None).unwrap();
+    expect_code(env.send(&[env.holder_unstake_ix(&l, &me, &holder_vault(&l), 1)], &[&kp]), 3, "unstaking into the holder vault");
+    expect_code(env.send(&[env.holder_claim_ix(&l, &me, &l.quote_vault)], &[&kp]), 3, "claiming into the quote vault");
+    // Graduation: no more staking, but unstaking and claiming go on, and the stakers' fees stay.
+    let t = env.trader(&l, 1 << 62);
+    env.trade(&l, Kind::BuyExactIn, &t, 1_000_000_000, 0, None).unwrap();
+    sell_out(&mut env, &l, &t);
+    let payer = env.user();
+    let left = env.token_account(&l.mint, &env.leftover.pubkey(), 0);
+    let gix = env.graduate_ix(&l, &payer.pubkey(), &left);
+    env.send(&[gix], &[&payer]).unwrap();
+    let m = env.curve(&l);
+    assert_eq!(m.state, 2);
+    assert!(m.holder_fees > 0 && env.amount(&l.quote_vault) as u128 == m.quote_owed(), "graduation leaves the stakers' fees in the vault");
+    let had = env.amount(&s.base);
+    expect_code(env.send(&[env.holder_stake_ix(&l, &me, &s.base, 1)], &[&kp]), BAD_PARAMS, "staking after graduation");
+    env.send(&[env.holder_claim_ix(&l, &me, &to)], &[&kp]).unwrap();
+    env.warp(model::HOLDER_LOCK_SLOTS);
+    let staked = read_holder(&env.data(&holder_position(&l, &me))).staked;
+    env.send(&[env.holder_unstake_ix(&l, &me, &s.base, staked)], &[&kp]).unwrap();
+    assert_eq!(env.amount(&s.base), had + staked, "every staked token back after graduation");
+    assert_eq!(env.curve(&l).holder_staked, 0);
+}
+
+#[test]
+fn holder_instructions_refuse_every_substitution() {
+    let mut env = Env::new();
+    let (l, l2, s, s2, to, _) = two_holder_launches(&mut env);
+    let kp = s.kp.insecure_clone();
+    let me = kp.pubkey();
+    // Stake (position and vault exist): the owner's token account is theirs to choose.
+    let ix = env.holder_stake_ix(&l, &me, &s.base, 1_000);
+    let alt = env.holder_stake_ix(&l2, &me, &s2.base, 1_000);
+    matrix(&mut env, &ix, &alt, &[&kp], &[4], "holder_stake");
+    // Claim: fees owed on both.
+    let ix = env.holder_claim_ix(&l, &me, &to);
+    let alt = env.holder_claim_ix(&l2, &me, &to);
+    matrix(&mut env, &ix, &alt, &[&kp], &[4], "holder_claim");
+    // Unstake, after the lock.
+    env.warp(model::HOLDER_LOCK_SLOTS);
+    let ix = env.holder_unstake_ix(&l, &me, &s.base, 1_000);
+    let alt = env.holder_unstake_ix(&l2, &me, &s2.base, 1_000);
+    matrix(&mut env, &ix, &alt, &[&kp], &[3], "holder_unstake");
+    // A first stake must create the position and the vault at their own addresses.
+    let config = env.config(&holder_params());
+    let creator = env.user();
+    let l3 = env.launch(&config, &creator, 0);
+    let t3 = env.trader(&l3, 1 << 62);
+    env.trade(&l3, Kind::BuyExactIn, &t3, 1_000_000_000, 0, None).unwrap();
+    let k3 = t3.kp.insecure_clone();
+    for (i, wrong) in [(3usize, Address::new_unique()), (5, Address::new_unique()), (3, holder_position(&l, &k3.pubkey())), (5, holder_vault(&l))] {
+        let mut bad = env.holder_stake_ix(&l3, &k3.pubkey(), &t3.base, 1 << 20);
+        bad.accounts[i].pubkey = wrong;
+        assert!(env.send(&[bad], &[&k3]).is_err(), "a first stake with account {i} elsewhere");
+    }
+    env.send(&[env.holder_stake_ix(&l3, &k3.pubkey(), &t3.base, 1 << 20)], &[&k3]).unwrap();
+}
+
+#[test]
+fn holder_compute_budgets() {
+    let mut env = Env::new();
+    let (l, _, s, _, to, _) = two_holder_launches(&mut env);
+    let kp = s.kp.insecure_clone();
+    let me = kp.pubkey();
+    let units = |env: &mut Env, ixs: &[Instruction], signers: &[&Keypair]| {
+        env.svm.expire_blockhash();
+        let tx = Transaction::new(signers, Message::new(&[&[compute_limit(1_400_000)], ixs].concat(), Some(&signers[0].pubkey())), env.svm.latest_blockhash());
+        env.svm.send_transaction(tx).unwrap().compute_units_consumed
+    };
+    let t = env.trader(&l, 1 << 62);
+    let buy = { let ix = env.trade_ix(&l, Kind::BuyExactIn, &t, 1_000_000_000, 0, None); units(&mut env, &[ix], &[&t.kp]) };
+    let stake = { let ix = env.holder_stake_ix(&l, &me, &s.base, 1_000); units(&mut env, &[ix], &[&kp]) };
+    let claim = { let ix = env.holder_claim_ix(&l, &me, &to); units(&mut env, &[ix], &[&kp]) };
+    env.warp(model::HOLDER_LOCK_SLOTS);
+    let unstake = { let ix = env.holder_unstake_ix(&l, &me, &s.base, 1_000); units(&mut env, &[ix], &[&kp]) };
+    eprintln!("compute units with holder rewards: buy {buy}, holder_stake {stake}, holder_claim {claim}, holder_unstake {unstake}");
+    assert!(buy < 200_000 && stake < 200_000 && claim < 200_000 && unstake < 200_000);
+}

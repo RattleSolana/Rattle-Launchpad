@@ -612,6 +612,7 @@ fn holder_rewards_keep_the_books() {
                     }
                     Err(e) => {
                         assert_eq!(e, Error::NothingToClaim);
+                        assert_eq!((curve, hs[i]), before, "a refused claim changes nothing");
                         ops[5] += 1;
                     }
                 },

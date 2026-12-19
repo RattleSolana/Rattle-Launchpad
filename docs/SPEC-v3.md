@@ -136,7 +136,11 @@ The config is 344 + 16 × 32 = 856 bytes.
 | 280 | creator_base_fees (tokens, unclaimed; BASE_FEES configs) |
 | 288 | platform_base_fees (tokens, unclaimed) |
 | 296 | source_sha256 [32]: the sha256 of the program's sources (below) |
-| 328..384 | reserved, zero |
+| 328 | holder_acc [u128: low word, then high at 336]: holder rewards' accumulator (below) |
+| 344 | holder_staked |
+| 352 | holder_fees: quote owed to stakers |
+| 360 | holder_vault_bump |
+| 368..384 | reserved, zero |
 
 **Source hash.** The build writes two constants into `programs/v3/ids.rt`
 in place of their 32 zero bytes, and every launch records both:
@@ -308,6 +312,9 @@ it when `duration = 0`).
 | 11 | claim_platform_base_fees() | curve w, config, fee recipient s, recipient base w, base vault w, authority, token |
 | 12 | allow_referrer(owner[32]) | config, partner w s, entry w, system |
 | 13 | revoke_referrer() | config, partner w s, entry w |
+| 14 | holder_stake(amount) | see Holder rewards |
+| 15 | holder_unstake(amount) | see Holder rewards |
+| 16 | holder_claim() | see Holder rewards |
 
 ## Referrer allow-list
 
@@ -371,13 +378,15 @@ no holder share is taken; that part goes to the usual split. Fees are
 never saved up for future stakers: a pot saved while nobody staked would
 go whole to whoever staked first.
 
-**Accumulator.** The curve gains four fields in its reserved bytes:
+**Accumulator.** The curve gains these fields in its reserved bytes:
 - `holder_acc`: a u128, 2^64 times the rewards per staked token unit, at
   offsets 328 (low) and 336 (high);
 - `holder_staked` (344): the tokens staked;
 - `holder_fees` (352): quote owed to stakers, accrued and not yet paid.
 
-Bytes 360–384 stay reserved. A trade that takes a holder share does
+- `holder_vault_bump` (360).
+
+Bytes 368–384 stay reserved. A trade that takes a holder share does
 
     holder_acc  += ⌊holder · 2^64 / holder_staked⌋
     holder_fees += holder
@@ -431,7 +440,7 @@ is meant for.
 |---:|---|---|
 | 14 | holder_stake(amount) | curve w, config, owner w s, position w, owner base w, holder vault w, authority, mint, token, system |
 | 15 | holder_unstake(amount) | curve w, owner s, position w, owner base w, holder vault w, authority, token |
-| 16 | holder_claim() | curve w, owner s, position w, owner quote w, quote vault w, authority, token |
+| 16 | holder_claim() | curve w, config, owner s, position w, owner quote w, quote vault w, authority, token |
 
 - **Stake.** Only while the curve is trading, on a config with a holder
   share; otherwise BAD_PARAMS. The first stake on a curve creates the
@@ -447,6 +456,20 @@ Positions are never closed, so their rent stays locked, as for LP
 positions. Trades keep their accounts, because everything a trade needs
 is in the curve.
 
+The position, the holder vault and the owner's accounts are each checked
+like every other account: the position by owner, size, magic, curve,
+owner and its address re-derived with its stored bump (so a copy at
+another address is refused); the vault by its address with the stored
+bump, and as a token account of the mint. Every holder instruction checks
+its books before and after: the holder vault holds at least
+`holder_staked` (stake and unstake), and the quote vault the four pots
+(claim, and every trade).
+
+Compute (measured): a buy on a holder config with stakers 14,335 units
+(14,045 without holder rewards in the program, 14,005 before them);
+holder_stake 9,957, holder_claim 9,086, holder_unstake 8,886 (a first
+stake also creates two accounts).
+
 **What is tested before any deployment.**
 - *Model:* the split reduces to today's when the share is 0 or the stake
   is below MIN_STAKED. Fee parts add up. The books inequality holds after
@@ -460,6 +483,12 @@ is in the curve.
   the lock, staking after graduation, staking on a config without the
   share, and configs with the share combined with BASE_FEES or above
   5,000. Compute is measured.
+- The tests: `holder_share_configs_are_checked`,
+  `the_split_is_unchanged_without_stakers`, `holder_rewards_keep_the_books`
+  and `holder_rewards_are_proportional_and_start_at_the_stake` (model);
+  `holder_rewards_match_the_model`, `holder_rules_hold`,
+  `holder_instructions_refuse_every_substitution` and
+  `holder_compute_budgets` (VM).
 
 ## Invariants (checked by the tests; the accounting ones also on chain)
 

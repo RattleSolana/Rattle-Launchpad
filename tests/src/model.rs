@@ -552,11 +552,12 @@ impl Curve {
 
     /// Pays a position what it has earned.
     pub fn holder_claim(&mut self, h: &mut Holder) -> Result<u64> {
-        self.holder_settle(h);
-        let paid = h.pending;
+        // A refused instruction changes nothing: settle only once it pays.
+        let paid = self.holder_claimable(h);
         if paid == 0 {
             return Err(Error::NothingToClaim);
         }
+        self.holder_settle(h);
         h.pending = 0;
         self.holder_fees -= paid;
         Ok(paid)

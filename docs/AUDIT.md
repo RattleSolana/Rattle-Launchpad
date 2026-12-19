@@ -357,6 +357,26 @@ issues. Its findings and what was done:
 | U-3 (I-3) | `check_lp` and `check_referrer_entry` derive the account's address although the owner, magic and stored fields already identify it (only `enable_lp` and `allow_referrer` write those magics, at the derived address) | Info | Not changed. Measured: dropping the LP state's derivation saves 1,617 compute units a swap with LP (13,278 to 11,661), but then a program-owned copy of an LP state at another address is accepted (the substitution matrix in `lp_instructions_refuse_every_substitution` fails). Such a copy can't be made on chain, but nothing else in the account refuses it without a layout change (the account doesn't hold its own address), so the derivation stays | `lp_instructions_refuse_every_substitution`, `only_allowed_referrers_are_paid` |
 | U-4 | Partner front-running: the partner can revoke an allow-list entry just ahead of a trade naming that referrer; the trade fails with REFERRER_NOT_ALLOWED (33) and the trader loses only the transaction fee | Info | Accepted and documented (trust model below). The page names a referrer only when its entry exists | `only_allowed_referrers_are_paid` (a revoked referrer is refused) |
 
+## Holder rewards (awaiting independent review; not deployed)
+
+Holder rewards are in the launchpad program and tested, but no review has
+covered them yet, and they are not on devnet. The design, its bounds and
+its tests are in SPEC-v3 under Holder rewards. The changes:
+- the config's `fee_mode` takes a holder share in bits 16–31, checked as
+  described there;
+- a trade takes the holder share first and moves the accumulator;
+- `surplus()` counts `holder_fees` in the quote vault's books;
+- three new instructions (14–16) with a position account and a holder
+  vault.
+
+What a reviewer should look at first:
+- the accumulator's bounds (no wrap, no overpayment);
+- the lock against sandwiching (stake, trade, unstake);
+- the position and vault checks (a copy at another address, another
+  launch's, someone else's);
+- the books checks in all three instructions;
+- whether graduation leaves the stakers' quote where they can claim it.
+
 ## Trust model and known limitations
 
 * **The upgrade authority can change everything.** Both v3 programs are
