@@ -577,7 +577,11 @@ slot, earning from then on. A transaction or bundle runs within one slot,
 so a stake in it earns nothing from the trades in it; two slots also rule
 out a stake landing at the end of one slot for a trade at the start of
 the next. Adding to a stake that is still waiting restarts the wait for
-the whole inactive amount. The lock (150 slots) outlasts the wait, so by
+the whole inactive amount. Activation happens at the owner's own settle
+(a stake, unstake or claim), so a stake earns from whenever its owner
+activates it, no earlier than 2 slots after staking; a dormant stake can
+be switched on at will, which gains nothing beyond an honest staker's
+share from then (review re-check, H-6). The lock (150 slots) outlasts the wait, so by
 the time a stake can be unstaked it is active.
 
 Activation needs the owner to act once after the wait: a claim, a further
