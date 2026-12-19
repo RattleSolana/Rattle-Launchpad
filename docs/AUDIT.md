@@ -1,0 +1,157 @@
+# Rattle Launchpad: invariants, trust model, limitations
+
+This is a map for reviewers, not an audit. Nobody has audited these
+programs, and the contracts written in the source have not been checked by
+Rattle's prover. Everything below is checked by tests in Solana's VM
+(litesvm with mainnet features, the real SPL Token, associated token
+account and Token Metadata programs), not proved.
+
+Programs:
+
+* [`programs/launchpad.rt`](../programs/launchpad.rt): configs, launches,
+  bonding-curve trading, fees, graduation.
+* [`programs/pool.rt`](../programs/pool.rt): the constant-product pool a
+  launch graduates into.
+
+Tests are in [`tests/tests/launchpad.rs`](../tests/tests/launchpad.rs);
+each is named below by its function name. Run them with
+`cd tests && ./fetch-fixtures.sh && cargo test --release`.
+
+## Invariants
+
+### Books
+
+| # | Invariant | Where it's enforced | Tests |
+|---|---|---|---|
+| B1 | A curve's lamports ≥ base (rent) + real SOL + creator fees + platform fees, and equal it when nobody sent SOL unasked | `surplus()` is read before and compared after every instruction that moves SOL; a shortfall aborts on underflow | `random_trading_matches_the_model_and_keeps_the_books`, `assert_books` in every trading test, `graduation_moves_exact_amounts_into_a_locked_pool` |
+| B2 | SOL sent to a curve unasked (the surplus) is never changed by any instruction: it can't be claimed and doesn't block trading | the same `surplus()` check, ACCOUNTING (16) | `stray_sol_neither_blocks_trading_nor_can_be_claimed` |
+| B3 | A pool's lamports = base (rent) + SOL reserve, plus any SOL sent unasked, which no instruction changes | `surplus()` in `pool.rt` around each swap | `pool_swaps_match_the_model_and_k_never_falls` (`assert_pool_books`), `pool_liquidity_cannot_be_withdrawn_and_attacks_are_refused` (stray SOL) |
+| B4 | A pool's vault holds exactly its token reserve (unless someone gives it tokens) | reserves change only alongside the matching SPL transfer | `assert_pool_books` after every swap |
+| B5 | Trading matches the reference model to the lamport and the token | — | `random_trading_matches_the_model_and_keeps_the_books`, `pool_swaps_match_the_model_and_k_never_falls` |
+| B6 | A buy-then-sell round trip never profits | fees round up, outputs round down | `a_round_trip_never_profits` |
+
+### Supply
+
+| # | Invariant | Where | Tests |
+|---|---|---|---|
+| S1 | Before graduation, the mint's supply = tokens sold (for sale − real tokens) | buys mint exactly what they sell; sells burn what they buy back | `assert_books` (every trading test) |
+| S2 | Virtual tokens − real tokens never changes | buy and sell move both by the same amount | `assert_books` |
+| S3 | After graduation, supply = tokens for sale + pool allotment, and the mint has no mint authority, so it can never grow | `graduate` mints the allotment fixed at launch, then `SetAuthority(MintTokens, None)` | `graduation_moves_exact_amounts_into_a_locked_pool`, `nobody_graduates_early_or_twice` |
+| S4 | The mint has no freeze authority, 6 decimals, and its mint authority is the program address ("authority", curve) | `launch` | `launch_creates_a_mint_the_curve_controls` |
+
+### Constant product
+
+| # | Invariant | Where | Tests |
+|---|---|---|---|
+| K1 | A curve's virtual SOL × virtual tokens never falls below its value at launch | outputs round down, the last buy pays its exact cost + 1 lamport | `assert_books` |
+| K2 | A pool's SOL reserve × token reserve never falls | the fee (0.25%, rounded up) stays in the pool; outputs round down | `pool_swaps_match_the_model_and_k_never_falls` |
+| K3 | Prices stay inside 64 bits | launch bounds: virtual SOL 1..1000 SOL, virtual tokens ≤ 10¹⁸, tokens for sale ≤ 90% of virtual tokens; 128-bit `mul_div` | `bad_launch_parameters_are_refused` (extreme allowed values trade, graduate, and sell everything into the pool) |
+
+### Fees
+
+| # | Invariant | Where | Tests |
+|---|---|---|---|
+| F1 | Fee on a trade = ⌈amount × total bps / 10000⌉; the creator gets ⌊amount × creator bps / 10000⌋ and the platform the rest, so the parts sum to the whole | `split_fee` | `the_fee_splits_between_creator_and_platform` |
+| F2 | The anti-sniper fee starts at the launch's rate and falls linearly to 0 over its window; it goes to the platform, never the creator | `sniper_bps_now` | `the_anti_sniper_fee_decays_to_zero` |
+| F3 | Only the creator claims creator fees; only the config's recipient claims platform fees, through the curve's own config | `claim_creator_fees`, `claim_platform_fees` | `the_fee_splits_between_creator_and_platform`, `attacks_are_refused` |
+| F4 | Fees stay claimable after graduation; graduation moves only the SOL reserve | `graduate` | `graduation_moves_exact_amounts_into_a_locked_pool` |
+| F5 | A launch keeps the platform fee it started with; config changes apply to new launches only | the fee is copied into the curve at launch | `the_admin_alone_updates_the_config_and_launches_keep_their_terms` |
+| F6 | Fee bounds: platform ≤ 5%, creator ≤ the config's maximum (≤ 5%), anti-sniper ≤ 50% over ≤ 1500 slots | `set_config`, `launch` | `bad_launch_parameters_are_refused`, `the_admin_alone_updates_the_config_and_launches_keep_their_terms` |
+
+### Graduation
+
+| # | Invariant | Where | Tests |
+|---|---|---|---|
+| G1 | When the last token for sale is bought, the curve sells out: SOL raised recorded, and no more buys or sells on the curve | `buy`, `sell` (SOLD_OUT, 14) | `selling_out_charges_only_the_cost_and_closes_the_curve` |
+| G2 | The last buy pays only what the remaining tokens cost | `buy` | `selling_out_charges_only_the_cost_and_closes_the_curve` |
+| G3 | Nobody can graduate a curve that isn't sold out | NOT_SOLD_OUT (24) | `nobody_graduates_early_or_twice` |
+| G4 | A curve graduates at most once | ALREADY_GRADUATED (25) | `nobody_graduates_early_or_twice` |
+| G5 | Graduation moves exactly the SOL raised and the allotment fixed at launch into the pool; the curve records its pool | `graduate` | `graduation_moves_exact_amounts_into_a_locked_pool` |
+| G6 | The pool opens at the curve's closing price, to within rounding | allotment = ⌊(V0 − S) · S / V0⌋ (derivation in `launchpad.rt`) | `graduation_moves_exact_amounts_into_a_locked_pool` (relative difference < 10⁻⁶) |
+| G7 | Graduation is permissionless, and whoever calls it can't redirect anything: the pool program id is fixed, the vault must be this mint's token account owned by the pool's program address, and the pool must be a fresh pool-program account | `graduate`, pool `create` | `graduation_attacks_are_refused` |
+
+### Pool
+
+| # | Invariant | Where | Tests |
+|---|---|---|---|
+| P1 | Liquidity can't be withdrawn: no LP tokens, no withdraw instruction, and the vault's owner is a program address only the pool program signs for, and only in swaps | `pool.rt` has three instructions: create, buy, sell | `pool_liquidity_cannot_be_withdrawn_and_attacks_are_refused` |
+| P2 | Only a mint's own mint authority (signing) can create a pool for it; so nobody can open a pool for a launch's token before it graduates, and nobody can open a second one after (the mint then has no authority) | pool `create`, NOT_MINT_AUTHORITY (24) | `graduation_attacks_are_refused`, `pool_liquidity_cannot_be_withdrawn_and_attacks_are_refused` |
+| P3 | A pool account is initialized once, by whoever holds its key | pool `create` (signer, blank) | `pool_liquidity_cannot_be_withdrawn_and_attacks_are_refused` |
+| P4 | A swap pays exactly `swap_out` and respects the trader's slippage limit | `buy`, `sell` | `pool_swaps_match_the_model_and_k_never_falls`, `pool_liquidity_cannot_be_withdrawn_and_attacks_are_refused` |
+
+### Metadata
+
+| # | Invariant | Where | Tests |
+|---|---|---|---|
+| M1 | Every launch's token has metadata with exactly the name, symbol and URI given, no seller fee, no creators | `create_metadata` | `launch_creates_immutable_metadata` |
+| M2 | Nobody can change the metadata: it's immutable, and its update authority is the curve's program address | `is_mutable = false` | `launch_creates_immutable_metadata` |
+| M3 | Name 1..32 bytes, symbol 1..10, URI 0..200 | `launch` (BAD_PARAMS, 18) | `metadata_bounds_and_attacks_are_refused` |
+| M4 | The metadata program and metadata address are the real ones | `launch` (WRONG_PROGRAM 20, WRONG_ADDRESS 21) | `metadata_bounds_and_attacks_are_refused` |
+
+### Authorities and program addresses
+
+| # | Invariant | Where | Tests |
+|---|---|---|---|
+| A1 | Mint = program address ("mint", curve); mint authority = ("authority", curve); metadata = ("metadata", metadata program, mint) under that program; pool vault authority = ("authority", pool) under the pool program | `launch`, `check_token_accounts`, pool `create` / `buy` | `launch_creates_a_mint_the_curve_controls`, `attacks_are_refused`, `metadata_bounds_and_attacks_are_refused`, `graduation_attacks_are_refused`, `pool_liquidity_cannot_be_withdrawn_and_attacks_are_refused` |
+| A2 | Only the config's admin changes the config | `update_config` | `the_admin_alone_updates_the_config_and_launches_keep_their_terms` |
+| A3 | A launch can't use the attacker's own mint or mint authority | `launch` | `attacks_are_refused` |
+
+### Account checks
+
+Every instruction of both programs checks the exact account count and that
+no account appears twice (3); the owner (4), size (17) and type tag (9) of
+each account the program reads; signer (5) and writable (6) flags; that
+accounts are initialized once (8) and only with their key's signature; the
+ids of the system, SPL Token, Token Metadata and pool programs (20); that
+token accounts are owned by SPL Token and hold the right mint (4, 22); and
+instruction data lengths (7). Tests: `attacks_are_refused`,
+`graduation_attacks_are_refused`,
+`pool_liquidity_cannot_be_withdrawn_and_attacks_are_refused`,
+`metadata_bounds_and_attacks_are_refused`. Each attack test also checks
+that nothing changed afterwards.
+
+## Trust model
+
+* **Config admin.** Can change a config's platform fee (≤ 5%), the most a
+  creator may charge (≤ 5%) and the fee recipient. Changes apply to new
+  launches only. The admin can't touch a curve's SOL, tokens, fees owed to
+  creators, or any pool.
+* **Fee recipient.** Can claim the platform's share of fees, and nothing else.
+* **Creator.** Picks a launch's terms within bounds, and claims the creator's
+  share of fees. Has no power over the mint, the metadata, the curve's
+  reserves or the pool.
+* **Anyone.** Can trade, and can call `graduate` once a curve sells out.
+  The caller pays the rent for the pool account and its vault.
+* **Program upgrade authority.** Both programs are deployed with the
+  upgradeable loader, and **their upgrade authority is the devnet payer key,
+  a single hot key.** Whoever holds it can replace either program and so
+  take everything they hold. Before any mainnet use the upgrade authority
+  must become a multisig (or the programs be made immutable), and that
+  must be stated where users can see it.
+* **Token Metadata program.** Trusted to create the metadata as asked. Its
+  id is fixed in the launchpad.
+
+## Known limitations
+
+* **Not audited, not prover-checked.** The `requires`/`ensures` contracts in
+  the source are not yet checked by Rattle's prover; tests are not proofs.
+* **Devnet only.** Never deployed to mainnet; no real money involved.
+* **The curve closes between selling out and graduating.** Nobody can buy or
+  sell on the curve then. `graduate` is permissionless, so anyone can end
+  that gap; the app calls it right after the last buy.
+* **Graduation costs the caller rent** for the pool account (112 bytes) and
+  its vault token account; it isn't reimbursed.
+* **Pool price at graduation** matches the curve's closing price only to
+  within rounding (a few lamports' worth).
+* **Pool fee** is a fixed 0.25%, kept by the pool (so locked with the
+  liquidity); there is no protocol share and no way to change it.
+* **Tokens or SOL given to a pool or curve** unasked are locked there for good.
+* **Delegates.** As with any SPL token, a delegate an owner approves can
+  sell the delegated tokens, on the curve or in the pool.
+* **Sandwiching.** Trades are open to front-running like any on-chain AMM;
+  the slippage limits on every buy and sell are the trader's protection.
+* **Compute.** A launch makes three calls (system, SPL Token, Token
+  Metadata) and a graduation three (SPL Token, the pool, SPL Token);
+  both fit the default 200,000 compute units in tests.
+* **Fixtures.** The tests load the Token Metadata program dumped from devnet
+  (`tests/fetch-fixtures.sh`); it isn't kept in this repository.
