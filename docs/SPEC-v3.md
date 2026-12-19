@@ -1,0 +1,294 @@
+# Rattle Launchpad v3: specification
+
+Two programs written in Rattle and compiled by rattle-svm: the **launchpad**
+(`programs/v3/launchpad.rt`) and the **pool** (`programs/v3/pool.rt`) that
+graduated launches move into. This document is the contract the programs,
+the reference model (`tests/src/model.rs`) and the tests are checked
+against. v2 (`programs/launchpad.rt`, `programs/pool.rt`) stays deployed
+and documented as it is.
+
+Status: devnet only, not audited by a third party; the Rattle contracts are
+not machine-checked yet (the prover run awaits a Linux build machine).
+
+## Design in one page
+
+* **Platforms.** Anyone can be a platform: a platform creates its own
+  config (a program address for its key and a number it picks) and launches
+  made under that config pay it platform fees. Configs never change once
+  created: a launch's terms are fixed for its lifetime.
+* **Quote token.** Every config names an SPL Token mint that trading is
+  priced in: USDC, any SPL token, or wrapped SOL (the app wraps and unwraps
+  SOL in the same transaction). One code path for every quote token.
+* **Fixed supply from the first second.** A launch mints its config's whole
+  total supply into the launch's own vault and removes the mint authority
+  in the same instruction. Nothing can ever mint again. The supply is split
+  into: tokens for sale, the pool's allotment, the creator's vesting, and a
+  leftover that goes to the config's leftover receiver at graduation.
+* **Curve.** Up to 16 segments. Segment i sells the tokens between
+  `end[i-1]` and `end[i]` (cumulative sold) on its own constant product over
+  virtual reserves `(vq[i], vt[i])`.
+* **Path-independent pricing.** The quote the curve holds for trading is a
+  function of the tokens sold, rounded up: `R = Q(s)`. A buy from `s` to
+  `s'` costs exactly `Q(s') − Q(s)`, a sell from `s` to `s'` returns exactly
+  `Q(s) − Q(s')`. Splitting or reordering trades can't change what anyone
+  pays in total, so rounding can't be farmed, and a curve can always buy
+  back every token it sold.
+* **Fees** are taken in the quote token on top of a buy and out of a sell,
+  rounded up. The rate is a base fee (fixed, or decaying linearly or
+  exponentially from the launch: the anti-sniper fee) plus an optional
+  dynamic fee that rises with recent price movement. The fee is split
+  between the creator (creator rewards, claimable any time), an optional
+  referrer (the app or bot that sent the trade, paid at once) and the
+  platform.
+* **Graduation.** Buys stop when every token for sale is sold; the buyer of
+  the last tokens pays only what they cost, so there is never a surplus to
+  share. Anyone may then graduate the launch: an optional migration fee
+  goes to platform and creator, the rest of the quote and the pool's
+  allotment open a pool at the curve's closing price, and the pool's
+  liquidity is locked forever in two positions, the creator's and the
+  platform's, which keep earning the pool's trading fees.
+* **Vesting.** An optional creator allocation unlocks linearly after
+  graduation, after an optional cliff.
+* **Proof badge.** Each launch records the source hash compiled into the
+  program (SHA-256 of the program sources with the hash itself zeroed), so
+  the app can show which source a launch's program was built from and
+  check the deployed bytes against it with the rattle-svm WebAssembly
+  compiler.
+
+## Units and rounding
+
+* Amounts are raw token units (u64). Times are slots. Rates are basis
+  points (bps, 1/10,000).
+* `⌈x⌉` and `⌊x⌋` are ceiling and floor of exact rational values; all
+  intermediate maths is in u128 and every bound below keeps it there.
+* Rounding always favours the curve or pool over the trader: what a trader
+  pays rounds up, what a trader receives rounds down.
+
+## Launchpad accounts
+
+All little-endian. `[32]` is a public key.
+
+### Config: program address `("config", partner, id as 8 bytes)`, 856 bytes
+
+| Offset | Field | Notes |
+|---:|---|---|
+| 0 | magic | `"RTCFGV3\0"` |
+| 8 | partner [32] | the platform that created it |
+| 40 | fee_recipient [32] | receives platform fees; owns the platform's LP position |
+| 72 | quote_mint [32] | an SPL Token mint (not Token-2022) |
+| 104 | leftover_receiver [32] | owner of the account the leftover goes to |
+| 136 | id | |
+| 144 | bump | |
+| 152 | token_decimals | 6..=9 |
+| 160 | total_supply | |
+| 168 | sale_amount `S` | `end[n-1]` |
+| 176 | pool_tokens | computed, see Graduation |
+| 184 | vest_amount | 0 = no vesting |
+| 192 | vest_cliff | slots after graduation |
+| 200 | vest_duration | slots after the cliff; 0 = all at the cliff |
+| 208 | threshold | `Q(S)`: quote raised when sold out |
+| 216 | migration_fee_bps | ≤ 1,000 |
+| 224 | migration_creator_bps | creator's share of the migration fee, ≤ 10,000 |
+| 232 | lp_creator_bps | creator's share of the locked liquidity, ≤ 10,000 |
+| 240 | pool_fee_bps | 1..=1,000 |
+| 248 | metadata_policy | 0 immutable, 1 creator may update, 2 partner may update |
+| 256 | fee_mode | 0 fixed, 1 linear decay, 2 exponential decay |
+| 264 | fee_start_bps | ≤ 5,000; the rate at launch |
+| 272 | fee_end_bps | ≤ fee_start_bps; the rate after the schedule |
+| 280 | fee_period | linear: slots to go from start to end; exponential: slots per step; > 0 unless fixed |
+| 288 | fee_reduction_bps | exponential: each step multiplies the rate by `(10,000 − r)/10,000`; 1..=9,999 |
+| 296 | dyn_max_bps | 0 = no dynamic fee; ≤ 2,000 |
+| 304 | dyn_factor | dynamic bps = `min(dyn_max, ⌊vol · dyn_factor / 10,000⌋)`; ≤ 100,000 |
+| 312 | dyn_half_life | slots for the volatility to halve; > 0 when dynamic |
+| 320 | creator_share_bps | creator's share of each trading fee, ≤ 10,000 |
+| 328 | referral_share_bps | referrer's share of the platform's part, ≤ 5,000 |
+| 336 | segment_count `n` | 1..=16 |
+| 344 + 32·i | segment i: `end[i]`, `vq[i]`, `vt[i]`, `q0[i]` | cumulative sold at its end; virtual quote; virtual tokens; the curve's quote at its start (computed by the program) |
+
+The config is 344 + 16 × 32 = 856 bytes.
+
+### Curve: created by the creator (a fresh keypair account the program owns), 384 bytes
+
+| Offset | Field |
+|---:|---|
+| 0 | magic `"RTCRVV3\0"` |
+| 8 | config [32] |
+| 40 | creator [32] |
+| 72 | mint [32] (program address `("mint", curve)`) |
+| 104 | source_hash [32] |
+| 136 | sold `s` |
+| 144 | reserve `R` (always `Q(s)`) |
+| 152 | creator_fees (quote, unclaimed) |
+| 160 | platform_fees (quote, unclaimed) |
+| 168 | state: 0 trading, 1 sold out, 2 graduated |
+| 176 | launch_slot |
+| 184 | vol (dynamic fee volatility, bps) |
+| 192 | vol_slot |
+| 200 | graduation_slot |
+| 208 | vest_claimed |
+| 216 | authority_bump (`("authority", curve)`) |
+| 224 | mint_bump |
+| 232 | base_vault_bump (`("base", curve)`) |
+| 240 | quote_vault_bump (`("quote", curve)`) |
+| 248 | pool [32], once graduated |
+| 280..384 | reserved, zero |
+
+The base vault and quote vault are SPL token accounts at the program
+addresses `("base", curve)` and `("quote", curve)`, owned by the authority
+`("authority", curve)`, created at launch.
+
+## The curve
+
+For segment i with `len[i] = end[i] − end[i−1]` (`end[−1] = 0`), at
+`o` tokens sold into the segment (`0 ≤ o ≤ len[i]`):
+
+    q_i(o) = ⌈ vq[i] · o / (vt[i] − o) ⌉
+
+and for `s` total sold, in segment i (the first with `s ≤ end[i]`; `s = 0`
+is in segment 0):
+
+    Q(s) = q0[i] + q_i(s − end[i−1]),   q0[0] = 0,   q0[i+1] = q0[i] + q_i(len[i])
+
+`Q` is non-decreasing, `Q(0) = 0`, and `threshold = Q(S)`.
+
+Config bounds, checked on chain: `1 ≤ n ≤ 16`; `len[i] ≥ 1`;
+`vt[i] > len[i]`; `1 ≤ vq[i] ≤ 2^48`; `vt[i] ≤ 2^60`; `threshold < 2^63`;
+`S + pool_tokens + vest_amount ≤ total_supply`; `total_supply < 2^63`.
+These keep every product below 2^128.
+
+The inverse, used by exact-in buys and exact-out sells:
+
+    maxSold(q) = the largest s ≤ S with Q(s) ≤ q
+
+found by taking the last segment whose `q0[i] ≤ q`, then
+`o = min(len[i], ⌊(q − q0[i]) · vt[i] / (vq[i] + q − q0[i])⌋)` and
+stepping `o` down while `q0[i] + q_i(o) > q` (at most one step).
+
+## Fees
+
+The rate on a trade at slot `t`, launched at `t0`, `e = t − t0`:
+
+* base, fixed: `fee_start_bps`.
+* base, linear: `end + ⌈(start − end) · (period − e) / period⌉` while
+  `e < period`, then `end`.
+* base, exponential: `max(end, ⌈start · ((10,000 − r)/10,000)^k⌉)`,
+  `k = min(⌊e / period⌋, 64)`, computed one step at a time, rounding up
+  at each step.
+* dynamic: `vol' = vol >> min(⌊(t − vol_slot) / half_life⌋, 63)`; the
+  dynamic part is `min(dyn_max, ⌊vol' · dyn_factor / 10,000⌋)`.
+* rate = base + dynamic (≤ 7,000).
+
+After a trade, `vol = min(vol' + move, 10^6)` and `vol_slot = t`, where
+`move` is the price change in bps, `⌊|p(s') − p(s)| · 10,000 / p(s)⌋` (0 if
+`p(s) = 0`), with the marginal price
+`p(s) = ⌊vq[i] · vt[i] · 2^16 / (vt[i] − o)^2⌋` in the segment of `s`.
+
+A trade's fee is `fee = ⌈amount · rate / 10,000⌉` on the quote amount the
+curve takes or gives. It splits as:
+
+    creator  = ⌊fee · creator_share_bps / 10,000⌋
+    referral = ⌊(fee − creator) · referral_share_bps / 10,000⌋   (only with a referrer)
+    platform = fee − creator − referral
+
+Creator and platform shares accrue in the curve and stay in the quote
+vault until claimed; the referral share is paid out at once.
+
+## Trading
+
+All four take slippage limits and fail with SLIPPAGE when they're not met.
+Buys need state 0; sells need state 0 (sells close at sell-out, as in v2,
+so graduation moves exact amounts).
+
+* **buy_exact_in(max_in, min_out)**: budget `b = ⌊max_in · 10,000 /
+  (10,000 + rate)⌋`; `s' = maxSold(R + b)`; tokens `s' − s ≥ 1`; cost
+  `c = Q(s') − R`; the buyer pays `c + ⌈c · rate / 10,000⌉ ≤ max_in`.
+* **buy_exact_out(amount, max_in)**: `s' = s + amount ≤ S`;
+  `c = Q(s') − R`; pays `c + fee ≤ max_in`.
+* **sell_exact_in(amount, min_out)**: `s' = s − amount`;
+  gross `g = R − Q(s')`; the seller gets `g − ⌈g · rate / 10,000⌉ ≥ min_out`.
+* **sell_exact_out(want, max_tokens)**: gross target
+  `g* = ⌈want · 10,000 / (10,000 − rate)⌉`, `s' = maxSold(R − g*)`,
+  tokens `s − s' ≤ max_tokens`; gets `g − fee ≥ want`.
+* When `s'` reaches `S`, state becomes 1 (sold out).
+
+A trade that moves no tokens or no quote fails with ZERO_AMOUNT.
+
+## Graduation
+
+Anyone may call `graduate` in state 1. With `T = threshold`:
+
+    migration_fee = ⌊T · migration_fee_bps / 10,000⌋
+      creator part = ⌊migration_fee · migration_creator_bps / 10,000⌋, the rest to the platform
+    pool quote    = T − migration_fee
+    pool tokens   = ⌊ ⌊pool quote · (vt − len) / vt⌋ · (vt − len) / vq ⌋   (last segment)
+
+(the pool opens at the curve's closing price `vq·vt/(vt − len)^2`, up to
+rounding). The launchpad then: transfers pool quote and pool tokens into
+the new pool's vaults, transfers the leftover
+`total_supply − S − pool_tokens − vest_amount` to the leftover receiver's
+token account, and asks the pool program to open the pool with two locked
+positions: the creator's `⌊L · lp_creator_bps / 10,000⌋` and the
+platform's (the fee recipient's) `L −` that, where `L` is the pool's
+initial liquidity. State becomes 2.
+
+## Vesting
+
+After graduation the creator may claim
+`unlocked − vest_claimed`, where with `e = t − graduation_slot`:
+`unlocked = 0` while `e < cliff`, then
+`vest_amount · min(e − cliff, duration) / duration` (rounded down; all of
+it when `duration = 0`).
+
+## Instructions (data starts with a u64 tag; numbers are u64)
+
+| Tag | Instruction | Accounts |
+|---:|---|---|
+| 0 | create_config(id, fee_recipient[32], leftover_receiver[32], 23 numbers, n, 3·n numbers) | config w, partner w s, quote mint, system |
+| 1 | launch(name, symbol, uri, first_buy_max_in, first_buy_min_out) | curve w s, config, creator w s, mint w, authority, base vault w, quote vault w, quote mint, metadata w, system, token, metadata program; plus creator's quote and base token accounts w when first_buy_max_in > 0 |
+| 2 | buy_exact_in(max_in, min_out) | curve w, config, trader s, trader quote w, trader base w, base vault w, quote vault w, authority, token, [referrer quote w] |
+| 3 | buy_exact_out(amount, max_in) | same |
+| 4 | sell_exact_in(amount, min_out) | same |
+| 5 | sell_exact_out(want, max_tokens) | same |
+| 6 | claim_creator_fees() | curve w, config, creator s, creator quote w, quote vault w, authority, token |
+| 7 | claim_platform_fees() | curve w, config, fee recipient s, recipient quote w, quote vault w, authority, token |
+| 8 | graduate() | see programs/v3/launchpad.rt |
+| 9 | claim_vesting() | curve w, config, creator s, creator base w, base vault w, authority, token |
+
+## Invariants (checked by the tests; the accounting ones also on chain)
+
+1. `R = Q(s)` after every instruction.
+2. Quote vault balance ≥ `R + creator_fees + platform_fees` while trading,
+   and no instruction changes the surplus (quote anyone sent unasked).
+3. Base vault balance = `total_supply − s − vest_claimed` before
+   graduation, `vest_amount − vest_claimed` after it.
+4. The mint's supply is `total_supply` forever and it has no mint or
+   freeze authority.
+5. Any sequence of trades by any traders that starts and ends at the same
+   `s` leaves `R` unchanged: traders as a whole lose exactly the fees.
+6. Fees add up: creator + referral + platform = fee, each ≥ 0.
+7. Rates stay within the config's caps; `0 ≤ s ≤ S`.
+8. Pool: `k = quote · tokens` never decreases across a swap; locked
+   positions can never be withdrawn; fees claimed never exceed fees taken.
+
+## Pool v3 (`programs/v3/pool.rt`)
+
+A constant-product pool with fees in the quote token, owned by its LP
+positions. One pool per base mint, at the program address `("pool", mint)`;
+only a launchpad v3 curve's authority can open one, for its own mint.
+
+Pool, 256 bytes: magic, launchpad curve [32], base mint [32], quote mint
+[32], base vault [32], quote vault [32], reserves (quote, base), total
+shares, fee_bps, acc (u128, quote fee per share, scaled by 2^64), fees
+owed, bumps.
+
+Positions: program addresses `("position", pool, owner)` for ordinary
+liquidity and `("locked", pool, owner)` for the graduation positions:
+owner [32], shares, fee debt (u128), locked flag.
+
+* swap_exact_in(side, amount_in, min_out): buying base pays
+  `fee = ⌈in · fee_bps / 10,000⌉` out of the quote in; selling base takes
+  the fee out of the quote out. Outputs round down.
+* add_liquidity(max_quote, max_base, min_shares) and
+  remove_liquidity(shares, min_quote, min_base) for ordinary positions.
+* claim_fees(): `acc · shares / 2^64 − debt`, rounded down.
+* Locked positions can claim fees and nothing else.
