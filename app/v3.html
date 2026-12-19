@@ -200,6 +200,7 @@
               <div><label for="cf-mig-fee">Migration fee %</label><input id="cf-mig-fee" inputmode="decimal"></div>
               <div><label for="cf-mig-creator">Creator's part %</label><input id="cf-mig-creator" inputmode="decimal"></div>
               <div><label for="cf-lp-creator">Creator's locked LP %</label><input id="cf-lp-creator" inputmode="decimal"></div>
+              <div class="span2"><label for="cf-graduate">Graduate into</label><select id="cf-graduate"><option value="own">its own pool (pool v3)</option><option value="cpmm">Raydium CPMM, LP locked</option><option value="cpmm-burn">Raydium CPMM, LP burned</option></select></div>
               <div><label for="cf-pool-fee">Pool fee %</label><input id="cf-pool-fee" inputmode="decimal"></div>
               <div><label for="cf-vest">Vesting (tokens)</label><input id="cf-vest" inputmode="decimal"></div>
               <div><label for="cf-cliff">Cliff (slots)</label><input id="cf-cliff" inputmode="numeric"></div>
@@ -287,6 +288,7 @@
       <button id="trade" class="btn primary" disabled>Buy</button>
       <p class="muted" id="holding"></p>
       <button id="graduate" class="btn" hidden>Graduate into its pool</button>
+      <p class="muted" id="graduate-cost" hidden></p>
     </div>
 
     <div class="pool-box stake-box" id="stake-box" hidden>
@@ -301,6 +303,13 @@
       <p class="estimate" id="s-estimate"></p>
       <div class="line"><span>Tokens <input id="s-amount" class="inline" inputmode="decimal" placeholder="amount" autocomplete="off"></span>
         <span class="lp-actions"><button id="s-stake" class="btn">Stake</button><button id="s-unstake" class="btn">Unstake</button><button id="s-claim" class="btn">Claim</button></span></div>
+    </div>
+
+    <div class="pool-box" id="cpmm-box" hidden>
+      <h3>Raydium CPMM pool</h3>
+      <p class="muted" id="cpmm-terms"></p>
+      <div class="line"><span><a id="cpmm-link" target="_blank" rel="noopener">Open the pool on Raydium</a></span>
+        <button id="cpmm-collect" class="btn">Collect pool fees</button></div>
     </div>
 
     <div class="pool-box" id="pool-box" hidden>

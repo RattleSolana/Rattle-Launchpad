@@ -219,7 +219,9 @@ function configLines(c) {
     ...(c.baseFees ? ["Buys pay their fee in the tokens bought, sells in the quote: fees accrue in both"] : []),
     ...(c.holderShareBps > 0n ? [`Holders who stake: ${pct(c.holderShareBps)} of each fee first (curve trades, until graduation); the rest splits as below`] : []),
     `Of each fee: creator ${pct(c.creatorShareBps)}, ${c.referralShareBps > 0n ? `referrer ${pct(c.referralShareBps)} of the rest${c.referrerAllowlist ? " (allowed referrers only)" : ""}` : "no referrals"}, platform the remainder`,
-    `Graduates at ${quoteText(c, c.threshold)}; migration fee ${pct(c.migrationFeeBps)}; locked liquidity ${pct(c.lpCreatorBps)} creator / ${pct(10_000n - c.lpCreatorBps)} platform; pool fee ${pct(c.poolFeeBps)}`,
+    c.graduateCpmm
+      ? `Graduates at ${quoteText(c, c.threshold)} into Raydium CPMM (AmmConfig ${c.cpmmIndex}, LP ${c.burnLp ? "burned" : "locked"}); migration fee ${pct(c.migrationFeeBps)}; Raydium's creator fee ${pct(c.lpCreatorBps)} creator / ${pct(10_000n - c.lpCreatorBps)} platform`
+      : `Graduates at ${quoteText(c, c.threshold)}; migration fee ${pct(c.migrationFeeBps)}; locked liquidity ${pct(c.lpCreatorBps)} creator / ${pct(10_000n - c.lpCreatorBps)} platform; pool fee ${pct(c.poolFeeBps)}`,
     c.vestAmount > 0n ? `Creator vesting: ${tokenText(c, c.vestAmount)} tokens over ${c.vestDuration} slots after a ${c.vestCliff}-slot cliff, from graduation` : "No creator vesting",
     `Metadata: ${v3.POLICIES[Number(c.metadataPolicy)]}`,
   ];
@@ -534,7 +536,7 @@ async function showDetailNow(address) {
   $("d-mcap").textContent = p === null ? "…" : priceText(c, p * (Number(c.totalSupply) / 10 ** Number(c.tokenDecimals)));
   $("d-raised").textContent = quoteText(c, curve.state === 2 ? c.threshold : curve.reserve);
   $("d-sold").textContent = `${((Number(curve.sold) / Number(c.saleAmount)) * 100).toFixed(1)}%`;
-  $("d-fee").textContent = curve.state === 0 ? pct(v3.rate(c, curve, slot)) : `pool ${pct(c.poolFeeBps)}`;
+  $("d-fee").textContent = curve.state === 0 ? pct(v3.rate(c, curve, slot)) : c.graduateCpmm ? "Raydium CPMM" : `pool ${pct(c.poolFeeBps)}`;
   open.trades = null;
   showChart(open);
   loadHolders(open);
@@ -732,6 +734,10 @@ async function refreshWalletNow() {
   if (open !== o) return;
   $("holding").textContent = me ? `You hold ${tokenText(c, baseBal)} ${open.symbol} and ${quoteText(c, open.quoteBal)}.` : "Connect a wallet to trade.";
   $("graduate").hidden = !(me && curve.state === 1);
+  $("graduate").textContent = c.graduateCpmm ? "Graduate into Raydium CPMM" : "Graduate into its pool";
+  $("graduate-cost").hidden = !(me && curve.state === 1 && c.graduateCpmm);
+  if (me && curve.state === 1 && c.graduateCpmm) showCpmmCost(o).catch(() => {});
+  showCpmm(o);
   $("mode-out").hidden = curve.state === 2; // the pool swaps exact in
 
   const isCreator = me && curve.creator.equals(me);
@@ -947,10 +953,40 @@ $("trade").onclick = async () => {
   if (await send(tx, `${side === "buy" ? "Buy" : "Sell"} ${o.name}`)) await reshow(o);
 };
 
+/** What graduating into CPMM costs the caller: CPMM's create-pool fee (from its AmmConfig) and its rents. */
+async function showCpmmCost(o) {
+  const c = o.config;
+  const k = v3.cpmmKeys(o.keys, c.quoteMint, c.cpmmIndex);
+  const a = await patient(() => conn.getAccountInfo(k.ammConfig));
+  if (open !== o || !a) return;
+  const fee = v3.cpmmCreatePoolFee(a.data);
+  o.cpmmFee = fee;
+  $("graduate-cost").textContent = `Graduating creates the pool on Raydium's CPMM. You pay its create-pool fee, ${sol(fee)} SOL, and about 0.016 SOL of rent for its accounts; the transaction lends ${sol(fee + v3.CPMM_RENT_ALLOWANCE)} SOL and gives back what CPMM doesn't use.`;
+}
+const sol = (lamports) => (Number(lamports) / 1e9).toLocaleString("en-US", { maximumFractionDigits: 4 });
+
+/** A CPMM launch's pool, once graduated: a link to it, and the creator fee anyone may collect into the curve. */
+function showCpmm(o) {
+  const c = o.config, curve = o.curve;
+  const shown = c.graduateCpmm && curve.state === 2;
+  $("cpmm-box").hidden = !shown;
+  if (!shown) return;
+  $("cpmm-link").href = v3.raydiumPoolUrl(curve.pool);
+  $("cpmm-terms").textContent = `The liquidity is ${c.burnLp ? "burned LP: nobody can withdraw it" : "locked with this launch's authority for good"}. Raydium's creator fee on the pool's swaps goes to this launch: collecting it (anyone may) adds it to the rewards above, ${pct(c.lpCreatorBps)} creator / ${pct(10_000n - c.lpCreatorBps)} platform.`;
+  $("cpmm-collect").hidden = !wallet?.publicKey;
+}
+
+$("cpmm-collect").onclick = async () => {
+  const o = open;
+  if (!o) return;
+  if (await send(v3.claimCpmmFeesTx(o.keys, o.config, wallet.publicKey), `Collect pool fees for ${o.name}`)) await reshow(o);
+};
+
 $("graduate").onclick = async () => {
   const o = open;
   if (!o) return;
-  if (await send(v3.graduateTx(o.keys, o.config, wallet.publicKey), `Graduate ${o.name}`)) {
+  const tx = o.config.graduateCpmm ? v3.graduateCpmmTx(o.keys, o.config, wallet.publicKey) : v3.graduateTx(o.keys, o.config, wallet.publicKey);
+  if (await send(tx, `Graduate ${o.name}`)) {
     await loadLaunches();
     await reshow(o);
   }
@@ -1575,6 +1611,8 @@ function applyTemplate() {
   F("mig-creator").value = bpsText(t.migrationCreatorBps);
   F("lp-creator").value = bpsText(t.lpCreatorBps);
   F("pool-fee").value = bpsText(t.poolFeeBps);
+  F("graduate").value = t.cpmm ? (t.cpmm.burnLp ? "cpmm-burn" : "cpmm") : "own";
+  F("pool-fee").disabled = !!t.cpmm;
   F("vest").value = whole(t.vestAmount, td);
   F("cliff").value = String(t.vestCliff);
   F("duration").value = String(t.vestDuration);
@@ -1629,6 +1667,7 @@ function readNewConfig() {
       dynMaxBps: bps("dyn-max", "Volatility fee"), dynFactor: int("dyn-factor", "Volatility factor"), dynHalfLife: int("dyn-half", "Half-life"),
       creatorShareBps: bps("creator", "Creator share"), referralShareBps: bps("referral", "Referral share"),
       holderShareBps: bps("holder", "Holders' share"),
+      cpmm: F("graduate").value === "own" ? null : { index: 0n, burnLp: F("graduate").value === "cpmm-burn" },
       baseFees: F("base-fees").checked, referrerAllowlist: F("allowlist").checked,
       segments,
     };
@@ -1761,3 +1800,12 @@ setInterval(async () => {
   // The activation wait and the unstake lock count down with the slot.
   if (stake?.pos && !$("stake-box").hidden) try { showStakeState(); } catch (e) { console.warn("staking:", e); }
 }, 4_000);
+
+// Raydium CPMM sets its own swap fee (its AmmConfig): the config's pool fee is then 0.
+document.getElementById("cf-graduate").addEventListener("change", (e) => {
+  const fee = document.getElementById("cf-pool-fee");
+  const cpmm = e.target.value !== "own";
+  fee.disabled = cpmm;
+  fee.value = cpmm ? "0" : fee.value === "0" ? "0.3" : fee.value;
+  fee.dispatchEvent(new Event("input", { bubbles: true }));
+});

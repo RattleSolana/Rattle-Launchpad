@@ -25,7 +25,11 @@
 // spends about 0.007 SOL, the new config's rent). The holder-rewards steps
 // (a config with a holders' share, a launch, stake, rewards, claim,
 // unstake) need programs with holder rewards on devnet: HOLDERS=1 adds
-// them, ONLY=holders runs just them.
+// them, ONLY=holders runs just them. The Raydium CPMM steps (a CPMM
+// config, a launch, buy-out, graduation into CPMM, its pool box and the
+// fee collect) need graduate_cpmm on devnet and about 0.2 SOL (CPMM's
+// 0.15 SOL create-pool fee and rents): CPMM=1 adds them, ONLY=cpmm runs
+// just them.
 //
 // CHROME_PROFILE=<dir> gives Chrome a profile directory of its own, where
 // the default temporary one won't do.
@@ -472,6 +476,66 @@ try {
     await waitFor("Unstake: done");
     pos = v3.decodeHolder((await conn.getAccountInfo(posKey)).data, posKey);
     await check(pos.staked === 0n, "unstaked: every token back");
+  }
+
+  if (process.env.CPMM === "1" || only === "cpmm") {
+    step("Raydium CPMM: a CPMM config, a launch, buy-out, graduation into CPMM, its pool box");
+    await page.evaluate(() => document.getElementById("close")?.click());
+    await page.click('.nav-tab[data-view="platform"]');
+    await page.waitForFunction(() => /\(you\)/.test(document.getElementById("plat-who").textContent));
+    const tplC = await page.$eval("#cf-template", (sel, cfg) => [...sel.options].find((o) => o.textContent.includes(cfg.slice(0, 4)))?.value, state.config);
+    await page.select("#cf-template", tplC);
+    await page.select("#cf-graduate", "cpmm");
+    await check(await page.$eval("#cf-pool-fee", (el) => el.disabled && el.value === "0"), "choosing CPMM sets the pool fee to 0 (CPMM's AmmConfig sets it)");
+    await page.waitForFunction(() => document.getElementById("cfg-error").hidden);
+    const beforeC = new Set(await page.$$eval(".plat-config", (cs) => cs.map((c) => c.dataset.config)));
+    await page.click("#cfg-create");
+    await waitFor("Create config #");
+    await page.waitForFunction((n) => document.querySelectorAll(".plat-config").length > n, {}, beforeC.size);
+    const cc = (await page.$$eval(".plat-config", (cs) => cs.map((c) => c.dataset.config))).find((k) => !beforeC.has(k));
+    const ccfg = v3.decodeConfig((await conn.getAccountInfo(new PublicKey(cc))).data, new PublicKey(cc));
+    await check(ccfg.graduateCpmm && !ccfg.burnLp && ccfg.cpmmIndex === 0n && ccfg.poolFeeBps === 0n, `config ${cc} graduates into CPMM on AmmConfig 0, LP locked`);
+
+    await page.click('.nav-tab[data-view="launch"]');
+    const ci = await page.$eval("#config", (sel, cfg) => [...sel.options].findIndex((o) => o.textContent.startsWith(cfg.slice(0, 4))), cc);
+    await page.select("#config", String(ci));
+    await check(/Raydium CPMM/.test(await text("terms")), "the wizard says where it graduates");
+    const cname = `E2E v3 ${Date.now() % 100000}`;
+    await page.click("#wiz-next");
+    await type("name", cname);
+    await type("symbol", "E2EC");
+    await page.click("#wiz-next");
+    await type("first-buy", "5");
+    await page.waitForSelector("#launch:not([disabled])");
+    await page.click("#launch");
+    await waitFor(`Launch ${cname}: done`);
+    await page.waitForFunction(() => document.getElementById("detail").open);
+    const ccurveKey = new PublicKey((await text("d-key")).match(/curve (\S+)/)[1]);
+    let ccurve = v3.decodeCurve((await conn.getAccountInfo(ccurveKey)).data, ccurveKey);
+    const cleft = ccfg.saleAmount - ccurve.sold;
+    const cwhole = cleft / 10n ** ccfg.tokenDecimals;
+    const cfrac = (cleft % 10n ** ccfg.tokenDecimals).toString().padStart(Number(ccfg.tokenDecimals), "0");
+    await tradeOnce("buy", "out", `${cwhole}.${cfrac}`, `Buy ${cname}: done`);
+    await page.waitForSelector("#graduate:not([hidden])");
+    await check(/Raydium CPMM/.test(await text("graduate")), "the button says Raydium CPMM");
+    await page.waitForFunction(() => /create-pool fee, 0\.15 SOL/.test(document.getElementById("graduate-cost").textContent), { timeout: 60_000 });
+    await check(true, `the cost is shown before signing: ${(await text("graduate-cost")).slice(0, 90)}…`);
+    const solBefore = await conn.getBalance(keypair.publicKey);
+    await page.click("#graduate");
+    await waitFor(`Graduate ${cname}: done`);
+    const spent = (solBefore - (await conn.getBalance(keypair.publicKey))) / 1e9;
+    await check(spent > 0.15 && spent < 0.19, `graduation cost ${spent.toFixed(4)} SOL (CPMM's fee, rents, the leftover account and the transaction fee)`);
+    ccurve = v3.decodeCurve((await conn.getAccountInfo(ccurveKey)).data, ccurveKey);
+    const ck = v3.cpmmKeys(v3.launchKeys(ccurveKey), ccfg.quoteMint, 0n);
+    await check(ccurve.state === 2 && ccurve.pool.equals(ck.pool), `graduated into CPMM pool ${ck.pool.toBase58()}`);
+    await check((await v3.fetchBalance(conn, v3.launchKeys(ccurveKey).authority, ck.lpMint)) > 0n, "the LP is locked with the launch's authority");
+    await page.waitForSelector("#cpmm-box:not([hidden])");
+    await check((await page.$eval("#cpmm-link", (a) => a.href)).includes(ck.pool.toBase58()), "the pool box links to the pool on Raydium");
+    await check(/locked/.test(await text("cpmm-terms")), `the pool box: ${(await text("cpmm-terms")).slice(0, 80)}…`);
+    // Collecting with no swaps yet: CPMM has nothing to pay, and the page says the call failed (nothing is spent but the fee).
+    await page.click("#cpmm-collect");
+    await page.waitForFunction(() => [...document.querySelectorAll(".toast")].some((t) => /Collect pool fees/.test(t.textContent)), { timeout: 300_000 });
+    await check(true, `collect before any swap: ${await page.$$eval(".toast", (ts) => ts.map((t) => t.textContent).find((x) => /Collect pool fees/.test(x)).slice(0, 100))}`);
   }
 
   console.log(process.env.ONLY === "platform"

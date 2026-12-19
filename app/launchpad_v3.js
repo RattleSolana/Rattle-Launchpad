@@ -4,7 +4,7 @@
 // the page shows is what the program will do.
 
 import {
-  Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction,
+  ComputeBudgetProgram, Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction,
 } from "@solana/web3.js";
 import { Buffer } from "buffer";
 
@@ -14,6 +14,14 @@ export const METADATA_PROGRAM_ID = new PublicKey("metaqbxxUerdq28cj1RbAWkYQm3ybz
 export const TOKEN_PROGRAM_ID = new PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 export const ATA_PROGRAM_ID = new PublicKey("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
 export const NATIVE_MINT = new PublicKey("So11111111111111111111111111111111111111112");
+/** Raydium CPMM on devnet, and its create-pool fee receiver (SPEC-v3, Graduation to Raydium CPMM). */
+export const CPMM_PROGRAM_ID = new PublicKey("DRaycpLY18LhpbydsBWbVJtxpNv9oXPgjRSfpF2bWpYb");
+export const CPMM_FEE_RECEIVER = new PublicKey("3oE58BKVt8KuYkGxx8zBojugnymWmBiyafWgMrnb6eYy");
+export const GRADUATE_CPMM = 64n;
+export const BURN_LP = 128n;
+export const CPMM_INDEX_SHIFT = 32n;
+/** What graduate_cpmm lends the curve's authority beyond the create-pool fee; the change comes back. */
+export const CPMM_RENT_ALLOWANCE = 50_000_000n;
 export const SOURCE_REPO = "https://github.com/RattleSolana/Rattle-Launchpad";
 
 export const CONFIG_SIZE = 856;
@@ -63,6 +71,8 @@ export const ERRORS = {
   24: "not sold out yet", 25: "already graduated", 26: "vault not empty",
   27: "not graduated yet", 28: "nothing to claim yet", 29: "locked liquidity can't be withdrawn",
   30: "not a usable token account",
+  // Raydium CPMM's own errors, through graduate_cpmm and claim_cpmm_fees.
+  6000: "the Raydium pool isn't open yet", 6014: "nothing to collect yet: the pool has had no swaps since the last collect",
 };
 
 // ------------------------------------------------------------- encoding
@@ -431,7 +441,9 @@ export function checkConfig(p) {
     bad(p.totalSupply <= 0n || p.totalSupply >= 1n << 63n, "the total supply is out of range") ??
     bad(p.migrationFeeBps > 1_000n, "the migration fee is at most 10%") ??
     bad(p.migrationCreatorBps > BPS || p.lpCreatorBps > BPS, "a share is at most 100%") ??
-    bad(p.poolFeeBps === 0n || p.poolFeeBps > 1_000n, "the pool fee is above 0 and at most 10%") ??
+    bad(!p.cpmm && (p.poolFeeBps === 0n || p.poolFeeBps > 1_000n), "the pool fee is above 0 and at most 10%") ??
+    bad(!!p.cpmm && p.poolFeeBps !== 0n, "a Raydium CPMM pool takes its fee from its AmmConfig: set the pool fee to 0") ??
+    bad(!!p.cpmm && (p.cpmm.index < 0n || p.cpmm.index > 0xffffn), "the AmmConfig index is 0 to 65,535") ??
     bad(p.metadataPolicy > 2n, "unknown metadata policy") ??
     bad(fm > 2n, "unknown fee schedule") ??
     bad(p.feeStartBps > 5_000n, "the starting fee is at most 50%") ??
@@ -505,6 +517,7 @@ export function previewConfig(p) {
 export function createConfigIx(partner, id, quoteMint, feeRecipient, leftoverReceiver, p) {
   const nums = PARAM_NAMES.map((n) => (n === "feeMode"
     ? p.feeMode | (p.baseFees ? BASE_FEES : 0n) | (p.referrerAllowlist ? REFERRER_ALLOWLIST : 0n) | ((p.holderShareBps ?? 0n) << HOLDER_SHARE_SHIFT)
+      | (p.cpmm ? GRADUATE_CPMM | (p.cpmm.burnLp ? BURN_LP : 0n) | (p.cpmm.index << CPMM_INDEX_SHIFT) : 0n)
     : p[n]));
   const segs = p.segments.flatMap(([e, vq, vt]) => [e, vq, vt]);
   return ix(PROGRAM_ID, [w(configAddress(partner, id)), ws(partner), r(quoteMint), r(SystemProgram.programId)],
@@ -697,6 +710,63 @@ export function graduateTx(l, config, payer) {
       w(p.pool), r(p.authority), w(p.baseVault), w(p.quoteVault), w(p.creatorPosition), w(p.platformPosition),
     ], bytes(8)));
 }
+
+// ------------------------------------------------------- Raydium CPMM
+
+const u16be = (n) => Uint8Array.of(Number(n) >> 8, Number(n) & 0xff);
+const lt = (a, b) => { const x = a.toBytes(), y = b.toBytes(); for (let i = 0; i < 32; i++) if (x[i] !== y[i]) return x[i] < y[i]; return false; };
+
+/** CPMM's accounts for a launch's pool on AmmConfig `index` (mints in CPMM's byte order). */
+export function cpmmKeys(l, quoteMint, index) {
+  const ammConfig = pda([enc("amm_config"), u16be(index)], CPMM_PROGRAM_ID);
+  const [mint0, mint1] = lt(l.mint, quoteMint) ? [l.mint, quoteMint] : [quoteMint, l.mint];
+  const pool = pda([enc("pool"), ammConfig.toBytes(), mint0.toBytes(), mint1.toBytes()], CPMM_PROGRAM_ID);
+  const lpMint = pda([enc("pool_lp_mint"), pool.toBytes()], CPMM_PROGRAM_ID);
+  return {
+    ammConfig, pool, lpMint, mint0, mint1,
+    authority: pda([enc("vault_and_lp_mint_auth_seed")], CPMM_PROGRAM_ID),
+    lpAccount: ata(l.authority, lpMint),
+    vault0: pda([enc("pool_vault"), pool.toBytes(), mint0.toBytes()], CPMM_PROGRAM_ID),
+    vault1: pda([enc("pool_vault"), pool.toBytes(), mint1.toBytes()], CPMM_PROGRAM_ID),
+    observation: pda([enc("observation"), pool.toBytes()], CPMM_PROGRAM_ID),
+    feeShare: pda([enc("creator_fee_share"), l.authority.toBytes(), ammConfig.toBytes()], CPMM_PROGRAM_ID),
+  };
+}
+
+/** The AmmConfig's create-pool fee (lamports), from its account data. */
+export const cpmmCreatePoolFee = (data) => u64(data, 36);
+
+/** graduate_cpmm: the payer lends the create-pool fee and CPMM's rents, and gets the change back. */
+export function graduateCpmmTx(l, config, payer) {
+  const k = cpmmKeys(l, config.quoteMint, config.cpmmIndex);
+  const leftover = ata(config.leftoverReceiver, l.mint);
+  return new Transaction().add(
+    ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }),
+    createAtaIx(payer, config.leftoverReceiver, l.mint),
+    ix(PROGRAM_ID, [
+      w(l.curve), r(config.address), ws(payer), r(l.mint), w(l.authority), w(l.baseVault), w(l.quoteVault),
+      r(config.quoteMint), w(leftover), r(TOKEN_PROGRAM_ID), r(SystemProgram.programId), r(CPMM_PROGRAM_ID),
+      r(k.ammConfig), r(k.authority), w(k.pool), w(k.lpMint), w(k.lpAccount), w(k.vault0), w(k.vault1),
+      w(CPMM_FEE_RECEIVER), w(k.observation), r(ATA_PROGRAM_ID),
+    ], bytes(17)));
+}
+
+/** claim_cpmm_fees (anyone): creates the curve authority's two associated accounts if needed (the caller pays), then collects. */
+export function claimCpmmFeesTx(l, config, payer) {
+  const k = cpmmKeys(l, config.quoteMint, config.cpmmIndex);
+  return new Transaction().add(
+    ComputeBudgetProgram.setComputeUnitLimit({ units: 300_000 }),
+    createAtaIx(payer, l.authority, l.mint),
+    createAtaIx(payer, l.authority, config.quoteMint),
+    ix(PROGRAM_ID, [
+      w(l.curve), r(config.address), w(l.authority), w(l.baseVault), w(l.quoteVault), r(l.mint), r(config.quoteMint),
+      r(TOKEN_PROGRAM_ID), r(SystemProgram.programId), r(CPMM_PROGRAM_ID), r(k.authority), w(k.pool), r(k.ammConfig),
+      w(k.vault0), w(k.vault1), w(ata(l.authority, l.mint)), w(ata(l.authority, config.quoteMint)), r(ATA_PROGRAM_ID), r(k.feeShare),
+    ], bytes(18)));
+}
+
+/** The pool on Raydium's site (devnet). */
+export const raydiumPoolUrl = (pool) => `https://raydium.io/liquidity/increase/?mode=add&pool_id=${pool.toBase58()}&cluster=devnet`;
 
 export function vestTx(l, creator) {
   return new Transaction().add(createAtaIx(creator, creator, l.mint), claimVestingIx(l, creator, ata(creator, l.mint)));
