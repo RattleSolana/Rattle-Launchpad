@@ -821,6 +821,15 @@ fn random_launches_match_the_model() {
     random_launches(false, 0x7633_0002);
 }
 
+/// Regression: at V3_VM_CASES=400 this seed drains the liquidity
+/// provider's base, after which the model accepted an add the provider
+/// couldn't pay for and the harness expected it to succeed (the program
+/// correctly refused it). The harness now skips such adds.
+#[test]
+fn random_launches_with_a_drained_provider_match_the_model() {
+    random_launches(false, 0x7633_2022);
+}
+
 /// The same, quoted in wrapped SOL: SPL Token's native accounts move
 /// lamports with every transfer.
 #[test]
@@ -1148,6 +1157,12 @@ fn random_launches(native: bool, seed: u64) {
                     let res = want.add(&mut pos, mq, mb, 0);
                     let r = env.send(&[env.add_ix(&l, &lp, mq, mb, 0)], &[&lp.kp]);
                     match res {
+                        // The model can't know balances: an add needing more
+                        // than the provider holds (its base can run out) fails
+                        // in the token program.
+                        Ok((_, q, b)) if q > lp_quote || b > lp_base => {
+                            assert!(r.is_err(), "an add beyond the provider's balance");
+                        }
                         Ok((_, q, b)) => {
                             r.unwrap();
                             lp_quote -= q;
