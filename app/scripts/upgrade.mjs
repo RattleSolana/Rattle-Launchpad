@@ -36,7 +36,7 @@ async function retry(f) {
     try {
       return await f();
     } catch (e) {
-      if (i >= 8 || !/429|Too many|rate/i.test(String(e?.message ?? e))) throw e;
+      if (i >= 20 || !/429|Too many|rate/i.test(String(e?.message ?? e))) throw e;
       await sleep(2000 * 2 ** Math.min(i, 4));
     }
   }
@@ -112,7 +112,7 @@ for (let at = 0; at < so.length; at += CHUNK) {
     data: Buffer.concat([u32(1), u32(at), len, bytes]), // Write { offset, bytes }
   })]);
   process.stdout.write(`\rwrote ${Math.min(at + CHUNK, so.length)} / ${so.length}`);
-  await sleep(250);
+  await sleep(600);
 }
 console.log();
 
