@@ -1,7 +1,11 @@
-//! The token launchpad in Solana's VM, with the real SPL Token and associated
-//! token account programs: a reference model, invariants over random trading,
-//! the fee split, the anti-sniper fee, graduation, and one test per attack
-//! the program must refuse.
+//! The token launchpad in Solana's VM, with the real SPL Token, associated
+//! token account and Token Metadata programs and the Rattle Pool: a reference
+//! model, invariants over random trading, the fee split, the anti-sniper fee,
+//! token metadata, graduation into the pool, pool swaps against a model, and
+//! one test per attack the programs must refuse.
+//!
+//! The Token Metadata program isn't in this repository: fetch it from devnet
+//! first with `./fetch-fixtures.sh` (needs the Solana CLI).
 
 use litesvm::LiteSVM;
 use solana_account::Account;
@@ -21,7 +25,11 @@ const PLATFORM_BPS: u64 = 30;
 const MAX_CREATOR_BPS: u64 = 200;
 const CREATOR_BPS: u64 = 70;
 const TX_FEE: u64 = 5000;
-const CURVE_SIZE: usize = 280;
+const CURVE_SIZE: usize = 328;
+const POOL_SIZE: usize = 112;
+const NAME: &str = "Rattle Test";
+const SYMBOL: &str = "RTEST";
+const URI: &str = "https://example.com/rattle-test.json";
 
 // Error codes.
 const NOT_OWNED: u32 = 4;
@@ -29,10 +37,19 @@ const NOT_SIGNER: u32 = 5;
 const WRONG_PROGRAM: u32 = 20;
 const WRONG_ADDRESS: u32 = 21;
 const WRONG_MINT: u32 = 22;
+const SOLD_OUT: u32 = 14;
+const BAD_PARAMS: u32 = 18;
+const NOT_SOLD_OUT: u32 = 24;
+const ALREADY_GRADUATED: u32 = 25;
+const NOT_MINT_AUTHORITY: u32 = 24;
+
+fn compile(name: &str) -> Vec<u8> {
+    let path = format!("{}/../programs/{name}.rt", env!("CARGO_MANIFEST_DIR"));
+    rattle_svm::compile(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
 
 fn program() -> Vec<u8> {
-    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../programs/launchpad.rt")).unwrap();
-    rattle_svm::compile(&src).unwrap()
+    compile("launchpad")
 }
 
 // ------------------------------------------------------------------ model
@@ -75,10 +92,11 @@ struct Curve {
     rtok: u64,
     creator_fees: u64,
     platform_fees: u64,
-    graduated: bool,
+    sold_out: bool,
     raised: u64,
 }
 
+#[derive(Clone, Copy)]
 struct Model {
     c: Curve,
     p: Params,
@@ -88,7 +106,7 @@ struct Model {
 
 impl Model {
     fn new(p: Params, platform_bps: u64, launch_slot: u64) -> Model {
-        let c = Curve { vsol: p.vsol, vtok: p.vtok, rsol: 0, rtok: p.for_sale, creator_fees: 0, platform_fees: 0, graduated: false, raised: 0 };
+        let c = Curve { vsol: p.vsol, vtok: p.vtok, rsol: 0, rtok: p.for_sale, creator_fees: 0, platform_fees: 0, sold_out: false, raised: 0 };
         Model { c, p, platform_bps, launch_slot }
     }
 
@@ -115,7 +133,7 @@ impl Model {
     /// (tokens out, SOL paid), or None if the program must refuse.
     fn buy(&mut self, sol_in: u64, now: u64) -> Option<(u64, u64)> {
         let c = self.c;
-        if c.graduated || c.rtok == 0 || sol_in == 0 {
+        if c.sold_out || c.rtok == 0 || sol_in == 0 {
             return None;
         }
         let rate = self.rate(now);
@@ -141,7 +159,7 @@ impl Model {
         self.c.rsol += net;
         self.c.rtok -= out;
         if self.c.rtok == 0 {
-            self.c.graduated = true;
+            self.c.sold_out = true;
             self.c.raised = self.c.rsol;
         }
         Some((out, net + fee))
@@ -149,7 +167,7 @@ impl Model {
 
     fn sell(&mut self, tokens: u64, now: u64) -> Option<u64> {
         let c = self.c;
-        if tokens == 0 {
+        if c.sold_out || tokens == 0 {
             return None;
         }
         let gross = mul_div(c.vsol, tokens, c.vtok + tokens);
@@ -178,6 +196,24 @@ fn system_program() -> Address {
 
 fn token_program() -> Address {
     Address::from_str("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA").unwrap()
+}
+
+fn metadata_program() -> Address {
+    Address::from_str("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s").unwrap()
+}
+
+fn pool_program() -> Address {
+    Address::from_str("CTwqqteERsMoPD4v4UDi1ZQyaRcve4wvrJpCUD99aPk8").unwrap()
+}
+
+/// The pool's vault authority: ("authority", pool) under the pool program.
+fn pool_authority(pool: &Address) -> Address {
+    Address::find_program_address(&[b"authority", pool.as_ref()], &pool_program()).0
+}
+
+/// The mint's metadata account.
+fn metadata_address(mint: &Address) -> Address {
+    Address::find_program_address(&[b"metadata", metadata_program().as_ref(), mint.as_ref()], &metadata_program()).0
 }
 
 fn ata_program() -> Address {
@@ -209,13 +245,46 @@ fn config_data(tag: u64, platform_bps: u64, max_creator_bps: u64, recipient: &Ad
     d
 }
 
-fn launch_data(p: &Params, mint_lamports: u64) -> Vec<u8> {
+/// The token's name, symbol and URI.
+#[derive(Clone, Debug)]
+struct Meta {
+    name: Vec<u8>,
+    symbol: Vec<u8>,
+    uri: Vec<u8>,
+}
+
+impl Default for Meta {
+    fn default() -> Meta {
+        Meta { name: NAME.into(), symbol: SYMBOL.into(), uri: URI.into() }
+    }
+}
+
+/// Copies up to `n` bytes of `v` into an `n`-byte field.
+fn field(v: &[u8], n: usize) -> Vec<u8> {
+    let mut f = vec![0u8; n];
+    let k = v.len().min(n);
+    f[..k].copy_from_slice(&v[..k]);
+    f
+}
+
+fn launch_data(p: &Params, m: &Meta, mint_lamports: u64) -> Vec<u8> {
     let mut d = 2u64.to_le_bytes().to_vec();
-    d.extend_from_slice(&[b'T'; 32]);
+    d.extend_from_slice(&field(&m.name, 32));
     for w in [p.vsol, p.vtok, p.for_sale, p.creator_bps, p.sniper_bps, p.sniper_slots, mint_lamports] {
         d.extend_from_slice(&w.to_le_bytes());
     }
+    for w in [m.name.len(), m.symbol.len(), m.uri.len()] {
+        d.extend_from_slice(&(w as u64).to_le_bytes());
+    }
+    d.extend_from_slice(&field(&m.symbol, 16));
+    d.extend_from_slice(&field(&m.uri, 200));
+    assert_eq!(d.len(), 336);
     d
+}
+
+/// The pool's token allotment, fixed at launch: ⌊(V0 − S) · S / V0⌋.
+fn pool_tokens(p: &Params) -> u64 {
+    mul_div(p.vtok - p.for_sale, p.for_sale, p.vtok)
 }
 
 struct Env {
@@ -236,6 +305,10 @@ impl Env {
         let mut svm = LiteSVM::new().with_mainnet_features();
         let id = Address::new_unique();
         svm.add_program(id, &program()).unwrap();
+        svm.add_program(pool_program(), &compile("pool")).unwrap();
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/mpl_token_metadata.so");
+        assert!(std::path::Path::new(fixture).exists(), "missing {fixture}: run tests/fetch-fixtures.sh");
+        svm.add_program_from_file(metadata_program(), fixture).unwrap();
         let admin = Keypair::new();
         let recipient = Keypair::new();
         svm.airdrop(&admin.pubkey(), 100 * SOL).unwrap();
@@ -296,8 +369,12 @@ impl Env {
     }
 
     fn launch_ix(&self, curve: &Address, config: &Address, creator: &Address, p: &Params) -> Instruction {
+        self.launch_ix_meta(curve, config, creator, p, &Meta::default())
+    }
+
+    fn launch_ix_meta(&self, curve: &Address, config: &Address, creator: &Address, p: &Params, m: &Meta) -> Instruction {
         let rent = self.svm.minimum_balance_for_rent_exemption(82);
-        self.ix(launch_data(p, rent), vec![
+        self.ix(launch_data(p, m, rent), vec![
             AccountMeta::new(*curve, true),
             AccountMeta::new_readonly(*config, false),
             AccountMeta::new(*creator, true),
@@ -305,6 +382,8 @@ impl Env {
             AccountMeta::new_readonly(self.authority(curve), false),
             AccountMeta::new_readonly(system_program(), false),
             AccountMeta::new_readonly(token_program(), false),
+            AccountMeta::new(metadata_address(&self.mint(curve)), false),
+            AccountMeta::new_readonly(metadata_program(), false),
         ])
     }
 
@@ -404,7 +483,7 @@ impl Env {
             rtok: w(32),
             creator_fees: w(40),
             platform_fees: w(48),
-            graduated: w(200) != 0,
+            sold_out: w(200) != 0,
             raised: w(216),
         };
         (c, w(56), a.lamports)
@@ -433,6 +512,131 @@ impl Env {
     fn lamports(&self, key: &Address) -> u64 {
         self.svm.get_account(key).map(|a| a.lamports).unwrap_or(0)
     }
+
+    /// The pool's vault: the associated token account of its authority.
+    fn vault(&self, pool: &Address, curve: &Address) -> Address {
+        ata(&pool_authority(pool), &self.mint(curve))
+    }
+
+    fn graduate_ix(&self, curve: &Address, pool: &Address) -> Instruction {
+        self.ix(words(7, &[]), vec![
+            AccountMeta::new(*curve, false),
+            AccountMeta::new(*pool, true),
+            AccountMeta::new(self.vault(pool, curve), false),
+            AccountMeta::new(self.mint(curve), false),
+            AccountMeta::new_readonly(self.authority(curve), false),
+            AccountMeta::new_readonly(token_program(), false),
+            AccountMeta::new_readonly(pool_program(), false),
+        ])
+    }
+
+    /// A new blank pool account and its vault, as a client makes them.
+    fn new_pool(&mut self, payer: &Keypair, curve: &Address) -> Keypair {
+        let pool = Keypair::new();
+        let key = pool.pubkey();
+        self.blank_owned(&key, POOL_SIZE, pool_program());
+        let create = self.create_ata_ix(&payer.pubkey(), &pool_authority(&key), curve);
+        self.send(&[create], &[payer]).unwrap();
+        pool
+    }
+
+    /// Graduates `curve` into a fresh pool, paid for by `payer`.
+    fn try_graduate(&mut self, payer: &Keypair, curve: &Address) -> (Address, Result<Vec<String>, String>) {
+        let pool = self.new_pool(payer, curve);
+        let ix = self.graduate_ix(curve, &pool.pubkey());
+        let r = self.send(&[ix], &[payer, &pool]);
+        (pool.pubkey(), r)
+    }
+
+    fn pool(&self, key: &Address) -> Pool {
+        let a = self.svm.get_account(key).unwrap();
+        let w = |i: usize| u64::from_le_bytes(a.data[i..i + 8].try_into().unwrap());
+        Pool { sol: w(72), tokens: w(80), base: w(88) }
+    }
+
+    fn pool_buy_ix(&self, user: &Address, pool: &Address, curve: &Address, sol_in: u64, min_out: u64) -> Instruction {
+        Instruction {
+            program_id: pool_program(),
+            accounts: vec![
+                AccountMeta::new(*pool, false),
+                AccountMeta::new(*user, true),
+                AccountMeta::new(self.wallet(user, curve), false),
+                AccountMeta::new(self.vault(pool, curve), false),
+                AccountMeta::new_readonly(pool_authority(pool), false),
+                AccountMeta::new_readonly(system_program(), false),
+                AccountMeta::new_readonly(token_program(), false),
+            ],
+            data: words(1, &[sol_in, min_out]),
+        }
+    }
+
+    fn pool_sell_ix(&self, user: &Address, pool: &Address, curve: &Address, tokens: u64, min_out: u64) -> Instruction {
+        Instruction {
+            program_id: pool_program(),
+            accounts: vec![
+                AccountMeta::new(*pool, false),
+                AccountMeta::new(*user, true),
+                AccountMeta::new(self.wallet(user, curve), false),
+                AccountMeta::new(self.vault(pool, curve), false),
+                AccountMeta::new_readonly(token_program(), false),
+            ],
+            data: words(2, &[tokens, min_out]),
+        }
+    }
+
+    fn pool_buy(&mut self, user: &User, pool: &Address, curve: &Address, sol_in: u64, min_out: u64) -> Result<Vec<String>, String> {
+        let k = user.kp.pubkey();
+        let create = self.create_ata_ix(&k, &k, curve);
+        let ix = self.pool_buy_ix(&k, pool, curve, sol_in, min_out);
+        self.send(&[create, ix], &[&user.kp])
+    }
+
+    fn pool_sell(&mut self, user: &User, pool: &Address, curve: &Address, tokens: u64, min_out: u64) -> Result<Vec<String>, String> {
+        let ix = self.pool_sell_ix(&user.kp.pubkey(), pool, curve, tokens, min_out);
+        self.send(&[ix], &[&user.kp])
+    }
+
+    fn token_amount(&self, account: &Address) -> u64 {
+        let a = self.svm.get_account(account).unwrap();
+        u64::from_le_bytes(a.data[64..72].try_into().unwrap())
+    }
+
+    /// Launches with `p` and buys every token for sale; returns the curve.
+    fn sold_out(&mut self, creator: &Keypair, p: &Params) -> (Address, User) {
+        let curve = self.launch(creator, p);
+        let u = self.user();
+        self.svm.airdrop(&u.kp.pubkey(), 100_000 * SOL).unwrap();
+        self.buy(&u, &curve, 50_000 * SOL, p.for_sale).unwrap();
+        assert!(self.curve(&curve).0.sold_out);
+        (curve, u)
+    }
+}
+
+/// A pool's reserves and rent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Pool {
+    sol: u64,
+    tokens: u64,
+    base: u64,
+}
+
+const POOL_FEE_BPS: u64 = 25;
+
+/// The pool's swap: the fee comes off the input, the output rounds down.
+fn swap_out(amount_in: u64, reserve_in: u64, reserve_out: u64) -> u64 {
+    let net = amount_in - bps_up(amount_in, POOL_FEE_BPS);
+    mul_div(reserve_out, net, reserve_in + net)
+}
+
+/// The pool's books: lamports = rent + SOL reserve, the vault holds the
+/// token reserve, and k never fell below `k0`.
+fn assert_pool_books(env: &Env, pool: &Address, curve: &Address, k0: u128) -> u128 {
+    let s = env.pool(pool);
+    assert_eq!(env.lamports(pool), s.base + s.sol, "pool lamports drifted: {s:?}");
+    assert_eq!(env.token_amount(&env.vault(pool, curve)), s.tokens, "vault and token reserve differ");
+    let k = s.sol as u128 * s.tokens as u128;
+    assert!(k >= k0, "k fell: {k} < {k0}");
+    k
 }
 
 fn code(r: Result<Vec<String>, String>) -> u32 {
@@ -663,7 +867,7 @@ fn a_round_trip_never_profits() {
 }
 
 #[test]
-fn selling_out_graduates_charges_only_the_cost_and_keeps_sells_open() {
+fn selling_out_charges_only_the_cost_and_closes_the_curve() {
     let mut env = Env::new();
     let cr = funded(&mut env);
     let p = Params::default();
@@ -678,22 +882,20 @@ fn selling_out_graduates_charges_only_the_cost_and_keeps_sells_open() {
     assert!(paid < 200 * SOL);
     let before = env.lamports(&k);
     let logs = env.buy(&u, &curve, 200 * SOL, FOR_SALE).unwrap();
-    assert!(logs.iter().any(|l| l.contains("graduated")));
+    assert!(logs.iter().any(|l| l.contains("sold out")));
     assert_eq!(before - env.lamports(&k), paid + TX_FEE, "the buyer pays only what the last tokens cost");
     assert_eq!(env.balance(&k, &curve), FOR_SALE);
     let (c, _, _) = env.curve(&curve);
     assert_eq!(c, model.c);
-    assert!(c.graduated);
+    assert!(c.sold_out);
     assert_eq!(c.raised, c.rsol);
     assert_books(&env, &curve, &p);
 
+    // Sold out, the curve is closed both ways until it graduates.
     let v = env.user();
-    assert_eq!(code(env.buy(&v, &curve, SOL, 0)), 14, "no buys after graduation");
-    let half = FOR_SALE / 2;
-    let got = model.sell(half, env.slot()).unwrap();
-    env.sell(&u, &curve, half, got).unwrap();
+    assert_eq!(code(env.buy(&v, &curve, SOL, 0)), SOLD_OUT, "no buys once sold out");
+    assert_eq!(code(env.sell(&u, &curve, FOR_SALE / 2, 0)), SOLD_OUT, "no sells once sold out");
     assert_eq!(env.curve(&curve).0, model.c);
-    assert_eq!(code(env.buy(&v, &curve, SOL, 0)), 14, "still no buys once graduated");
     assert_books(&env, &curve, &p);
 }
 
@@ -758,10 +960,15 @@ fn bad_launch_parameters_are_refused() {
     let u = env.user();
     env.svm.airdrop(&u.kp.pubkey(), 50_000 * SOL).unwrap();
     env.buy(&u, &curve, 20_000 * SOL, 0).unwrap();
-    assert!(env.curve(&curve).0.graduated);
+    assert!(env.curve(&curve).0.sold_out);
+    // ... and in the pool it graduates into, selling every token sold.
+    let (pool, r) = env.try_graduate(&cr, &curve);
+    r.unwrap();
     let held = env.balance(&u.kp.pubkey(), &curve);
-    env.sell(&u, &curve, held, 0).unwrap();
-    assert_books(&env, &curve, &p);
+    let s = env.pool(&pool);
+    let out = swap_out(held, s.tokens, s.sol);
+    env.pool_sell(&u, &pool, &curve, held, out).unwrap();
+    assert_pool_books(&env, &pool, &curve, s.sol as u128 * s.tokens as u128);
 }
 
 #[test]
@@ -881,7 +1088,7 @@ fn attacks_are_refused() {
     // A fake curve with the same layout and generous numbers, owned by someone else.
     let fake = Address::new_unique();
     let mut data = vec![0u8; CURVE_SIZE];
-    data[..8].copy_from_slice(&0x3256_5255_4345_5452u64.to_le_bytes());
+    data[..8].copy_from_slice(&0x3356_5255_4345_5452u64.to_le_bytes());
     data[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
     data[16..24].copy_from_slice(&1u64.to_le_bytes());
     data[240..272].copy_from_slice(env.mint(&curve).as_ref());
@@ -974,4 +1181,471 @@ fn attacks_are_refused() {
     assert_eq!(env.balance(&vk, &curve), victim_tokens);
     assert_eq!(env.balance(&ak, &curve), 0);
     assert_books(&env, &curve, &p);
+}
+
+// ----------------------------------------------------- metadata and pool
+
+/// A Token Metadata account's fields: (update authority, mint, name, symbol,
+/// uri, seller fee bps, is_mutable). Names and symbols come back padded with
+/// zero bytes, which this trims.
+fn read_metadata(data: &[u8]) -> (Address, Address, String, String, String, u16, bool) {
+    assert_eq!(data[0], 4, "key: MetadataV1");
+    let ua = Address::try_from(&data[1..33]).unwrap();
+    let mint = Address::try_from(&data[33..65]).unwrap();
+    let mut at = 65;
+    let mut string = || {
+        let n = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+        let v = String::from_utf8(data[at + 4..at + 4 + n].to_vec()).unwrap().trim_end_matches('\0').to_string();
+        at += 4 + n;
+        v
+    };
+    let (name, symbol, uri) = (string(), string(), string());
+    let fee = u16::from_le_bytes(data[at..at + 2].try_into().unwrap());
+    assert_eq!(data[at + 2], 0, "no creators");
+    let primary_sale = data[at + 3];
+    assert_eq!(primary_sale, 0);
+    (ua, mint, name, symbol, uri, fee, data[at + 4] != 0)
+}
+
+#[test]
+fn launch_creates_immutable_metadata() {
+    let mut env = Env::new();
+    let c = funded(&mut env);
+    let p = Params::default();
+    let curve = env.launch(&c, &p);
+    let mint = env.mint(&curve);
+    let acc = env.svm.get_account(&metadata_address(&mint)).expect("metadata account");
+    assert_eq!(acc.owner, metadata_program());
+    let (ua, m, name, symbol, uri, fee, mutable) = read_metadata(&acc.data);
+    assert_eq!(ua, env.authority(&curve), "update authority: the curve's program address");
+    assert_eq!(m, mint);
+    assert_eq!((name.as_str(), symbol.as_str(), uri.as_str()), (NAME, SYMBOL, URI));
+    assert_eq!(fee, 0);
+    assert!(!mutable, "nobody can change the metadata");
+    assert_eq!(env.curve_word(&curve, 280), pool_tokens(&p), "pool allotment fixed at launch");
+    assert_eq!(env.curve_word(&curve, 320), 0, "not graduated");
+
+    // The longest name, symbol and URI the metadata program takes, and an
+    // empty URI.
+    let longest = Meta { name: vec![b'n'; 32], symbol: vec![b's'; 10], uri: vec![b'u'; 200] };
+    let empty_uri = Meta { uri: vec![], ..Meta::default() };
+    for m in [longest, empty_uri] {
+        let curve_kp = Keypair::new();
+        let ck = curve_kp.pubkey();
+        env.blank(&ck, CURVE_SIZE);
+        let ix = env.launch_ix_meta(&ck, &env.config.pubkey(), &c.pubkey(), &p, &m);
+        env.send(&[ix], &[&c, &curve_kp]).unwrap();
+        let acc = env.svm.get_account(&metadata_address(&env.mint(&ck))).unwrap();
+        let (_, _, name, symbol, uri, _, _) = read_metadata(&acc.data);
+        assert_eq!((name.into_bytes(), symbol.into_bytes(), uri.into_bytes()), (m.name, m.symbol, m.uri));
+    }
+}
+
+#[test]
+fn metadata_bounds_and_attacks_are_refused() {
+    let mut env = Env::new();
+    let c = funded(&mut env);
+    let p = Params::default();
+    let config = env.config.pubkey();
+    let fresh = |env: &mut Env| {
+        let kp = Keypair::new();
+        env.blank(&kp.pubkey(), CURVE_SIZE);
+        kp
+    };
+    for (what, m) in [
+        ("empty name", Meta { name: vec![], ..Meta::default() }),
+        ("name over 32 bytes", Meta { name: vec![b'n'; 33], ..Meta::default() }),
+        ("empty symbol", Meta { symbol: vec![], ..Meta::default() }),
+        ("symbol over 10 bytes", Meta { symbol: vec![b's'; 11], ..Meta::default() }),
+        ("URI over 200 bytes", Meta { uri: vec![b'u'; 201], ..Meta::default() }),
+    ] {
+        let kp = fresh(&mut env);
+        let mut ix = env.launch_ix_meta(&kp.pubkey(), &config, &c.pubkey(), &p, &Meta::default());
+        // Lengths past the fields can't be encoded by launch_data; write them by hand.
+        let d = &mut ix.data;
+        let name = field(&m.name, 32);
+        d[8..40].copy_from_slice(&name);
+        d[96..104].copy_from_slice(&(m.name.len() as u64).to_le_bytes());
+        d[104..112].copy_from_slice(&(m.symbol.len() as u64).to_le_bytes());
+        d[112..120].copy_from_slice(&(m.uri.len() as u64).to_le_bytes());
+        assert_eq!(code(env.send(&[ix], &[&c, &kp])), BAD_PARAMS, "{what}");
+    }
+    // A length that would read past the instruction data.
+    let kp = fresh(&mut env);
+    let mut ix = env.launch_ix(&kp.pubkey(), &config, &c.pubkey(), &p);
+    ix.data[112..120].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert_eq!(code(env.send(&[ix], &[&c, &kp])), BAD_PARAMS, "huge URI length");
+
+    // A fake metadata program, which would write whatever it liked.
+    let kp = fresh(&mut env);
+    let mut ix = env.launch_ix(&kp.pubkey(), &config, &c.pubkey(), &p);
+    ix.accounts[8].pubkey = env.id;
+    assert_eq!(code(env.send(&[ix], &[&c, &kp])), WRONG_PROGRAM, "fake metadata program");
+
+    // A metadata account that isn't the mint's: another launch's, or any other.
+    let other = env.launch(&c, &p);
+    let kp = fresh(&mut env);
+    let mut ix = env.launch_ix(&kp.pubkey(), &config, &c.pubkey(), &p);
+    ix.accounts[7].pubkey = metadata_address(&env.mint(&other));
+    assert_eq!(code(env.send(&[ix], &[&c, &kp])), WRONG_ADDRESS, "another mint's metadata address");
+    let kp = fresh(&mut env);
+    let mut ix = env.launch_ix(&kp.pubkey(), &config, &c.pubkey(), &p);
+    ix.accounts[7].pubkey = Address::new_unique();
+    assert_eq!(code(env.send(&[ix], &[&c, &kp])), WRONG_ADDRESS, "a made-up metadata address");
+    // ... and it must be writable.
+    let kp = fresh(&mut env);
+    let mut ix = env.launch_ix(&kp.pubkey(), &config, &c.pubkey(), &p);
+    ix.accounts[7].is_writable = false;
+    assert_eq!(code(env.send(&[ix], &[&c, &kp])), 6, "read-only metadata account");
+}
+
+#[test]
+fn graduation_moves_exact_amounts_into_a_locked_pool() {
+    let mut env = Env::new();
+    let cr = funded(&mut env);
+    let p = Params::default();
+    let (curve, _) = env.sold_out(&cr, &p);
+    let (c0, base, lamports0) = env.curve(&curve);
+    let raised = c0.rsol;
+    assert_eq!(raised, c0.raised);
+    let (vsol_end, vtok_end) = (c0.vsol, c0.vtok);
+
+    let caller = funded(&mut env);
+    let (pool, r) = env.try_graduate(&caller, &curve);
+    let logs = r.unwrap();
+    assert!(logs.iter().any(|l| l.contains("graduated")));
+
+    // The curve: its SOL reserve gone to the pool, its fees still there.
+    let (c, base1, lamports) = env.curve(&curve);
+    assert_eq!(base1, base);
+    assert_eq!(c.rsol, 0);
+    assert_eq!((c.creator_fees, c.platform_fees), (c0.creator_fees, c0.platform_fees));
+    assert_eq!(lamports, lamports0 - raised);
+    assert_eq!(lamports, base + c.creator_fees + c.platform_fees);
+    assert_eq!(env.curve_word(&curve, 320), 1, "graduated");
+    let rec = env.svm.get_account(&curve).unwrap();
+    assert_eq!(&rec.data[288..320], pool.as_ref(), "the curve records its pool");
+
+    // The pool: exactly the SOL raised and the allotment fixed at launch.
+    let s = env.pool(&pool);
+    assert_eq!(s.sol, raised);
+    assert_eq!(s.tokens, pool_tokens(&p));
+    assert_eq!(env.token_amount(&env.vault(&pool, &curve)), pool_tokens(&p));
+    assert_eq!(env.lamports(&pool), env.svm.minimum_balance_for_rent_exemption(POOL_SIZE) + raised);
+    let pa = env.svm.get_account(&pool).unwrap();
+    assert_eq!(&pa.data[8..40], env.mint(&curve).as_ref());
+    assert_eq!(&pa.data[40..72], env.vault(&pool, &curve).as_ref());
+
+    // The supply is fixed: for sale + pool tokens, and no mint authority.
+    let mint = env.svm.get_account(&env.mint(&curve)).unwrap();
+    assert_eq!(&mint.data[0..4], &0u32.to_le_bytes(), "mint authority removed");
+    assert_eq!(env.supply(&curve), p.for_sale + pool_tokens(&p));
+
+    // Price continuity: the pool opens at the curve's closing price, to
+    // within rounding (here, better than one part in a million).
+    let curve_price = vsol_end as f64 / vtok_end as f64;
+    let pool_price = s.sol as f64 / s.tokens as f64;
+    assert!(((pool_price - curve_price) / curve_price).abs() < 1e-6, "pool {pool_price} vs curve {curve_price}");
+
+    // Fees are still claimable after graduation.
+    env.claim_creator(&curve, &cr).unwrap();
+    let rec = env.recipient.insecure_clone();
+    let config = env.config.pubkey();
+    env.claim_platform(&curve, &config, &rec).unwrap();
+    let (c, base2, lamports) = env.curve(&curve);
+    assert_eq!((c.creator_fees, c.platform_fees, lamports), (0, 0, base2));
+}
+
+#[test]
+fn nobody_graduates_early_or_twice() {
+    let mut env = Env::new();
+    let cr = funded(&mut env);
+    let p = Params::default();
+    let caller = funded(&mut env);
+
+    // Not sold out: before any buy, and with one token left.
+    let curve = env.launch(&cr, &p);
+    assert_eq!(code(env.try_graduate(&caller, &curve).1), NOT_SOLD_OUT, "graduate before any buy");
+    let u = env.user();
+    let model = Model::new(p, PLATFORM_BPS, env.slot());
+    let mut m = model;
+    // Buy all but a few tokens: find the SOL that leaves some unsold.
+    let mut lo = SOL;
+    let mut hi = 200 * SOL;
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2;
+        let mut t = m;
+        match t.buy(mid, env.slot()) {
+            Some((out, _)) if out < p.for_sale => lo = mid,
+            _ => hi = mid,
+        }
+    }
+    let (out, _) = m.buy(lo, env.slot()).unwrap();
+    assert!(out < p.for_sale);
+    env.buy(&u, &curve, lo, 0).unwrap();
+    assert!(!env.curve(&curve).0.sold_out);
+    assert_eq!(code(env.try_graduate(&caller, &curve).1), NOT_SOLD_OUT, "graduate with tokens left");
+
+    // Sold out: graduate once, then never again, into any pool.
+    env.buy(&u, &curve, 10 * SOL, 0).unwrap();
+    let (pool, r) = env.try_graduate(&caller, &curve);
+    r.unwrap();
+    let s = env.pool(&pool);
+    assert_eq!(code(env.try_graduate(&caller, &curve).1), ALREADY_GRADUATED, "graduate twice");
+    let mut ix = env.graduate_ix(&curve, &pool);
+    ix.accounts[1].is_signer = false;
+    assert_eq!(code(env.send(&[ix], &[&caller])), ALREADY_GRADUATED, "graduate twice into the same pool");
+    assert_eq!(env.pool(&pool), s);
+    assert_eq!(env.supply(&curve), p.for_sale + pool_tokens(&p));
+}
+
+#[test]
+fn graduation_attacks_are_refused() {
+    let mut env = Env::new();
+    let cr = funded(&mut env);
+    let p = Params::default();
+    let (curve, _) = env.sold_out(&cr, &p);
+    let other = env.launch(&cr, &p);
+    let attacker = funded(&mut env);
+    let ak = attacker.pubkey();
+    let snapshot = env.curve(&curve);
+
+    // A fake pool program, which would keep the SOL.
+    let pool = env.new_pool(&attacker, &curve);
+    let mut ix = env.graduate_ix(&curve, &pool.pubkey());
+    ix.accounts[6].pubkey = env.id;
+    assert_eq!(code(env.send(&[ix], &[&attacker, &pool])), WRONG_PROGRAM, "fake pool program");
+
+    // A vault the attacker owns: the pool program refuses it.
+    let create = env.create_ata_ix(&ak, &ak, &curve);
+    env.send(&[create], &[&attacker]).unwrap();
+    let mut ix = env.graduate_ix(&curve, &pool.pubkey());
+    ix.accounts[2].pubkey = env.wallet(&ak, &curve);
+    assert_eq!(code(env.send(&[ix], &[&attacker, &pool])), WRONG_ADDRESS, "vault owned by the attacker");
+
+    // A vault of another mint.
+    let create = env.create_ata_ix(&ak, &pool_authority(&pool.pubkey()), &other);
+    env.send(&[create], &[&attacker]).unwrap();
+    let mut ix = env.graduate_ix(&curve, &pool.pubkey());
+    ix.accounts[2].pubkey = env.vault(&pool.pubkey(), &other);
+    assert_eq!(code(env.send(&[ix], &[&attacker, &pool])), WRONG_MINT, "vault of another mint");
+
+    // A pool account not owned by the pool program, or not signed for.
+    let fake = Keypair::new();
+    env.blank_owned(&fake.pubkey(), POOL_SIZE, ak);
+    let create = env.create_ata_ix(&ak, &pool_authority(&fake.pubkey()), &curve);
+    env.send(&[create], &[&attacker]).unwrap();
+    let ix = env.graduate_ix(&curve, &fake.pubkey());
+    assert_eq!(code(env.send(&[ix], &[&attacker, &fake])), NOT_OWNED, "pool owned by someone else");
+    let mut ix = env.graduate_ix(&curve, &pool.pubkey());
+    ix.accounts[1].is_signer = false;
+    assert!(env.send(&[ix], &[&attacker]).is_err(), "pool account not signed for");
+
+    // Another launch's mint or mint authority.
+    let mut ix = env.graduate_ix(&curve, &pool.pubkey());
+    ix.accounts[3].pubkey = env.mint(&other);
+    assert_eq!(code(env.send(&[ix], &[&attacker, &pool])), WRONG_MINT, "another launch's mint");
+    let mut ix = env.graduate_ix(&curve, &pool.pubkey());
+    ix.accounts[4].pubkey = env.authority(&other);
+    assert_eq!(code(env.send(&[ix], &[&attacker, &pool])), WRONG_ADDRESS, "another launch's mint authority");
+
+    // Opening a pool for a launch's mint directly, without its mint authority,
+    // before graduation: refused, so nobody can set the opening price.
+    let squat = env.new_pool(&attacker, &other);
+    let create = Instruction {
+        program_id: pool_program(),
+        accounts: vec![
+            AccountMeta::new(squat.pubkey(), true),
+            AccountMeta::new_readonly(env.vault(&squat.pubkey(), &other), false),
+            AccountMeta::new_readonly(env.mint(&other), false),
+            AccountMeta::new_readonly(ak, true),
+            AccountMeta::new(Address::new_unique(), false),
+        ],
+        data: words(0, &[SOL]),
+    };
+    assert_eq!(code(env.send(&[create.clone()], &[&attacker, &squat])), NOT_MINT_AUTHORITY, "pool for a mint the caller doesn't control");
+    let mut unsigned = create;
+    unsigned.accounts[3] = AccountMeta::new_readonly(env.authority(&other), false);
+    assert_eq!(code(env.send(&[unsigned], &[&attacker, &squat])), NOT_MINT_AUTHORITY, "the mint authority, unsigned");
+
+    assert_eq!(env.curve(&curve), snapshot, "an attack changed the curve");
+    // The honest graduation still works afterwards.
+    let ix = env.graduate_ix(&curve, &pool.pubkey());
+    env.send(&[ix], &[&attacker, &pool]).unwrap();
+    assert_eq!(env.pool(&pool.pubkey()).tokens, pool_tokens(&p));
+}
+
+#[test]
+fn pool_swaps_match_the_model_and_k_never_falls() {
+    let mut env = Env::new();
+    let cr = funded(&mut env);
+    let p = Params::default();
+    let (curve, holder) = env.sold_out(&cr, &p);
+    let (pool, r) = env.try_graduate(&cr, &curve);
+    r.unwrap();
+    let mut model = env.pool(&pool);
+    let mut k = assert_pool_books(&env, &pool, &curve, 0);
+    let users: Vec<User> = (0..3).map(|_| env.user()).collect();
+    let mut rng = 0x2545_f491_4f6c_dd1du64;
+    let mut next = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let mut held = vec![0u64; users.len()];
+    for _ in 0..60 {
+        let i = (next() % users.len() as u64) as usize;
+        let k_user = users[i].kp.pubkey();
+        if next() % 2 == 0 || held[i] == 0 {
+            let sol_in = 1 + next() % (20 * SOL);
+            let out = swap_out(sol_in, model.sol, model.tokens);
+            let before = env.lamports(&k_user);
+            env.pool_buy(&users[i], &pool, &curve, sol_in, out).unwrap();
+            model.sol += sol_in;
+            model.tokens -= out;
+            held[i] += out;
+            assert_eq!(env.balance(&k_user, &curve), held[i]);
+            assert!(before - env.lamports(&k_user) >= sol_in);
+        } else {
+            let tokens = 1 + next() % held[i];
+            let out = swap_out(tokens, model.tokens, model.sol);
+            let before = env.lamports(&k_user);
+            let r = env.pool_sell(&users[i], &pool, &curve, tokens, out);
+            if out == 0 {
+                assert_eq!(code(r), 12);
+                continue;
+            }
+            r.unwrap();
+            model.sol -= out;
+            model.tokens += tokens;
+            held[i] -= tokens;
+            assert_eq!(env.lamports(&k_user), before + out - TX_FEE);
+        }
+        assert_eq!(env.pool(&pool), model);
+        k = assert_pool_books(&env, &pool, &curve, k);
+    }
+
+    // Everyone who bought on the curve can sell into the pool.
+    let all = env.balance(&holder.kp.pubkey(), &curve);
+    let out = swap_out(all, model.tokens, model.sol);
+    env.pool_sell(&holder, &pool, &curve, all, out).unwrap();
+    model.sol -= out;
+    model.tokens += all;
+    assert_eq!(env.pool(&pool), model);
+    assert_pool_books(&env, &pool, &curve, k);
+}
+
+#[test]
+fn pool_liquidity_cannot_be_withdrawn_and_attacks_are_refused() {
+    let mut env = Env::new();
+    let cr = funded(&mut env);
+    let p = Params::default();
+    let (curve, holder) = env.sold_out(&cr, &p);
+    let (pool, r) = env.try_graduate(&cr, &curve);
+    r.unwrap();
+    let other = env.launch(&cr, &p);
+    let attacker = env.user();
+    let ak = attacker.kp.pubkey();
+    env.pool_buy(&attacker, &pool, &curve, SOL, 0).unwrap();
+    env.buy(&attacker, &other, SOL, 0).unwrap();
+    let snapshot = env.pool(&pool);
+    let vault = env.vault(&pool, &curve);
+
+    // There is no instruction that takes liquidity out.
+    for tag in [3u64, 4, 5, 100] {
+        let ix = Instruction {
+            program_id: pool_program(),
+            accounts: vec![AccountMeta::new(pool, false), AccountMeta::new(ak, true)],
+            data: words(tag, &[snapshot.sol, snapshot.tokens]),
+        };
+        assert_eq!(code(env.send(&[ix], &[&attacker.kp])), 1, "pool instruction {tag}");
+    }
+    // The vault's owner is the pool's program address: nobody else can move its tokens.
+    let mut d = vec![3u8];
+    d.extend_from_slice(&snapshot.tokens.to_le_bytes());
+    let steal = Instruction {
+        program_id: token_program(),
+        accounts: vec![AccountMeta::new(vault, false), AccountMeta::new(env.wallet(&ak, &curve), false), AccountMeta::new_readonly(ak, true)],
+        data: d,
+    };
+    assert!(env.send(&[steal], &[&attacker.kp]).is_err(), "transfer out of the vault");
+    // Re-creating a live pool, or creating one now that the mint has no authority.
+    let create = Instruction {
+        program_id: pool_program(),
+        accounts: vec![
+            AccountMeta::new(pool, false),
+            AccountMeta::new_readonly(vault, false),
+            AccountMeta::new_readonly(env.mint(&curve), false),
+            AccountMeta::new_readonly(ak, true),
+            AccountMeta::new(Address::new_unique(), false),
+        ],
+        data: words(0, &[1]),
+    };
+    assert_eq!(code(env.send(&[create], &[&attacker.kp])), NOT_SIGNER, "re-create the live pool");
+    let fresh = env.new_pool(&attacker.kp, &curve);
+    let create = Instruction {
+        program_id: pool_program(),
+        accounts: vec![
+            AccountMeta::new(fresh.pubkey(), true),
+            AccountMeta::new_readonly(env.vault(&fresh.pubkey(), &curve), false),
+            AccountMeta::new_readonly(env.mint(&curve), false),
+            AccountMeta::new_readonly(ak, true),
+            AccountMeta::new(Address::new_unique(), false),
+        ],
+        data: words(0, &[1]),
+    };
+    assert_eq!(code(env.send(&[create], &[&attacker.kp, &fresh])), NOT_MINT_AUTHORITY, "second pool after graduation");
+
+    // Swaps: the vault as the buyer's account, a fake vault or authority,
+    // another mint's tokens, a missing signature, tokens not held, slippage.
+    let mut ix = env.pool_buy_ix(&ak, &pool, &curve, SOL, 0);
+    ix.accounts[2].pubkey = vault;
+    // The vault is already in the list, so this is a duplicate account (3);
+    // the pool also refuses the vault as a trader's account outright.
+    assert_eq!(code(env.send(&[ix], &[&attacker.kp])), 3, "vault as the buyer's token account");
+    let mut ix = env.pool_buy_ix(&ak, &pool, &curve, SOL, 0);
+    ix.accounts[3].pubkey = env.wallet(&ak, &curve);
+    assert!(env.send(&[ix], &[&attacker.kp]).is_err(), "fake vault");
+    let mut ix = env.pool_buy_ix(&ak, &pool, &curve, SOL, 0);
+    let stand_in = Keypair::new();
+    ix.accounts[4] = AccountMeta::new_readonly(stand_in.pubkey(), true);
+    assert_eq!(code(env.send(&[ix], &[&attacker.kp, &stand_in])), WRONG_ADDRESS, "fake vault authority");
+    let mut ix = env.pool_sell_ix(&ak, &pool, &curve, 1, 0);
+    ix.accounts[2].pubkey = env.wallet(&ak, &other);
+    assert_eq!(code(env.send(&[ix], &[&attacker.kp])), WRONG_MINT, "another launch's tokens");
+    let hk = holder.kp.pubkey();
+    let mut ix = env.pool_sell_ix(&hk, &pool, &curve, 1, 0);
+    ix.accounts[1].is_signer = false;
+    assert_eq!(code(env.send(&[ix], &[&attacker.kp])), NOT_SIGNER, "sell without the owner's signature");
+    let mut ix = env.pool_sell_ix(&ak, &pool, &curve, 1, 0);
+    ix.accounts[2].pubkey = env.wallet(&hk, &curve);
+    assert!(env.send(&[ix], &[&attacker.kp]).is_err(), "sell someone else's tokens");
+    let mut ix = env.pool_buy_ix(&ak, &pool, &curve, SOL, 0);
+    ix.accounts[5].pubkey = env.id;
+    assert_eq!(code(env.send(&[ix], &[&attacker.kp])), WRONG_PROGRAM, "fake system program");
+    let mut ix = env.pool_sell_ix(&ak, &pool, &curve, 1, 0);
+    ix.accounts[4].pubkey = env.id;
+    assert_eq!(code(env.send(&[ix], &[&attacker.kp])), WRONG_PROGRAM, "fake token program");
+    let held = env.balance(&ak, &curve);
+    assert_eq!(code(env.pool_sell(&attacker, &pool, &curve, held + 1, 0)), 15, "sell tokens not held");
+    assert_eq!(code(env.pool_buy(&attacker, &pool, &curve, SOL, u64::MAX)), 13, "buy slippage");
+    assert_eq!(code(env.pool_sell(&attacker, &pool, &curve, held, u64::MAX)), 13, "sell slippage");
+    assert_eq!(code(env.pool_buy(&attacker, &pool, &curve, 0, 0)), 12, "buy nothing");
+    // A fake pool: right layout, generous reserves, wrong owner.
+    let fake = Address::new_unique();
+    let mut a = env.svm.get_account(&pool).unwrap();
+    a.owner = ak;
+    a.data[72..80].copy_from_slice(&u64::MAX.to_le_bytes());
+    env.svm.set_account(fake, a).unwrap();
+    let mut ix = env.pool_sell_ix(&ak, &pool, &curve, held, 0);
+    ix.accounts[0].pubkey = fake;
+    assert_eq!(code(env.send(&[ix], &[&attacker.kp])), NOT_OWNED, "fake pool");
+    // A stray transfer to the pool is a gift: it changes neither reserve.
+    let stray = transfer(&ak, &pool, SOL);
+    env.send(&[stray], &[&attacker.kp]).unwrap();
+
+    assert_eq!(env.pool(&pool), snapshot, "an attack changed the pool");
+    assert_eq!(env.token_amount(&vault), snapshot.tokens);
+    assert_eq!(env.lamports(&pool), snapshot.base + snapshot.sol + SOL);
 }

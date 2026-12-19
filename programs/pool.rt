@@ -1,0 +1,674 @@
+#![dialect(Rust)]
+//! Rattle Pool: a constant-product pool between SOL and one SPL token, which
+//! a launch graduates into when its bonding curve sells out.
+//!
+//! A pool holds its SOL as its own lamports and its tokens in a vault: an SPL
+//! token account whose owner is the program address for ("authority", pool).
+//! Swaps go both ways. The fee (FEE_BPS of the input, rounded up) stays in
+//! the pool, so x · y never falls.
+//!
+//! Liquidity is locked for good: the pool issues no LP tokens and has no
+//! instruction that takes liquidity out. Only the token's mint authority can
+//! create a pool for a mint (it must sign), so nobody can open a pool for a
+//! launch's token before the launch graduates into its own.
+//!
+//! The pool account is created by its user with the system program (owner:
+//! this program), then initialized here:
+//!
+//!   Pool, 112 bytes
+//!    0 magic
+//!    8 mint
+//!   40 vault
+//!   72 SOL reserve (lamports)
+//!   80 token reserve
+//!   88 base lamports (rent; the pool always holds base + SOL reserve)
+//!   96 authority bump
+//!  104 created at slot
+//!
+//! Instructions (first 8 bytes: tag):
+//!   0 create(sol)                  [pool w s, vault, mint, mint authority s,
+//!                                   source w]
+//!   1 buy(sol_in, min_tokens_out)  [pool w, buyer w s, buyer token account w,
+//!                                   vault w, authority, system, token]
+//!   2 sell(tokens_in, min_sol_out) [pool w, seller w s, seller token account w,
+//!                                   vault w, token]
+//!
+//! `create` takes as reserves the `sol` lamports the pool was sent before the
+//! call and every token in the vault. `source` is the account that SOL came
+//! from within the same instruction (a launch's curve): it is listed so the
+//! runtime sees both sides of that move.
+
+use sol::*;
+
+const UNKNOWN_INSTRUCTION: u64 = 1;
+const WRONG_ACCOUNT_COUNT: u64 = 2;
+const DUPLICATE_ACCOUNT: u64 = 3;
+const NOT_OWNED: u64 = 4;
+const NOT_SIGNER: u64 = 5;
+const NOT_WRITABLE: u64 = 6;
+const BAD_DATA: u64 = 7;
+const ALREADY_INITIALIZED: u64 = 8;
+const WRONG_ACCOUNT_TYPE: u64 = 9;
+const ZERO_AMOUNT: u64 = 12;
+const SLIPPAGE: u64 = 13;
+const INSUFFICIENT_BALANCE: u64 = 15;
+const ACCOUNTING: u64 = 16;
+const TOO_SMALL: u64 = 17;
+const WRONG_PROGRAM: u64 = 20;
+const WRONG_ADDRESS: u64 = 21;
+const WRONG_MINT: u64 = 22;
+const CALL_FAILED: u64 = 23;
+const NOT_MINT_AUTHORITY: u64 = 24;
+
+const POOL_MAGIC: u64 = 0x3130_4c4f_4f50_5452; // "RTPOOL01"
+const FEE_BPS: u64 = 25;
+const BPS: u64 = 10_000;
+
+// Pool fields.
+const MAGIC: u64 = 0;
+const POOL_MINT: u64 = 8;
+const VAULT: u64 = 40;
+const SOL_RESERVE: u64 = 72;
+const TOKEN_RESERVE: u64 = 80;
+const BASE_LAMPORTS: u64 = 88;
+const AUTHORITY_BUMP: u64 = 96;
+const CREATED_SLOT: u64 = 104;
+const POOL_SIZE: u64 = 112;
+
+// SPL Token accounts.
+const MINT_SIZE: u64 = 82;
+const MINT_AUTHORITY_TAG: u64 = 0;
+const MINT_AUTHORITY: u64 = 4;
+const TOKEN_ACCOUNT_MINT: u64 = 0;
+const TOKEN_ACCOUNT_OWNER: u64 = 32;
+const TOKEN_ACCOUNT_AMOUNT: u64 = 64;
+const TOKEN_ACCOUNT_SIZE: u64 = 165;
+
+const LOW_32: u64 = 0xffff_ffff;
+
+/// SPL Token's program id.
+fn token_program_id() -> u64 {
+    b"\x06\xdd\xf6\xe1\xd7\x65\xa1\x93\xd9\xcb\xe1\x46\xce\xeb\x79\xac\x1c\xb4\x85\xed\x5f\x5b\x37\x91\x3a\x8c\xf5\x85\x7e\xff\x00\xa9".as_ptr()
+}
+
+/// The system program's id: 32 zero bytes.
+fn system_program_id() -> u64 {
+    b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".as_ptr()
+}
+
+// ------------------------------------------------------------------ maths
+
+/// The high 64 bits of the 128-bit product a · b.
+fn mul_hi(a: u64, b: u64) -> u64 {
+    let a0 = a & LOW_32;
+    let a1 = a >> 32;
+    let b0 = b & LOW_32;
+    let b1 = b >> 32;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 32) + (p01 & LOW_32) + (p10 & LOW_32);
+    p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32)
+}
+
+/// ⌊a · b / c⌋, computed in 128 bits. Aborts if c is 0 or the result
+/// doesn't fit 64 bits.
+fn mul_div(a: u64, b: u64, c: u64) -> u64 {
+    let hi = mul_hi(a, b);
+    let mut lo = a.wrapping_mul(b);
+    if c == 0 || hi >= c {
+        log("mul_div: result does not fit 64 bits");
+        sol::abort();
+    }
+    let mut rem = hi;
+    let mut q: u64 = 0;
+    let mut i: u64 = 0;
+    while i < 64 {
+        let carry = rem >> 63;
+        rem = (rem << 1) | (lo >> 63);
+        lo = lo << 1;
+        q = q << 1;
+        if carry == 1 || rem >= c {
+            rem = rem.wrapping_sub(c);
+            q = q | 1;
+        }
+        i += 1;
+    }
+    q
+}
+
+/// ⌈amount · bps / 10000⌉, without overflow for any amount when bps ≤ 10000.
+fn bps_up(amount: u64, bps: u64) -> u64 {
+    amount / BPS * bps + (amount % BPS * bps + BPS - 1) / BPS
+}
+
+/// What a swap of `amount_in` pays out of `reserve_out`: the fee comes off
+/// the input first, and the result rounds down, in the pool's favour.
+fn swap_out(amount_in: u64, reserve_in: u64, reserve_out: u64) -> u64 {
+    let net = amount_in - bps_up(amount_in, FEE_BPS);
+    mul_div(reserve_out, net, reserve_in + net)
+}
+
+// Cross-program invocation helpers for rattle-svm programs.
+//
+// Copy this block into a program (rattle-svm compiles one file at a time).
+// It builds the C-ABI structs that `sol::invoke_signed` takes in the heap,
+// which the runtime gives every program at 0x3_0000_0000 (32 KiB):
+//
+//   HEAP +    0  SolInstruction   { program_id, metas, n_metas, data, data_len }
+//   HEAP +   64  SolAccountMeta[8] { key, is_writable: u8, is_signer: u8 }   16 bytes each
+//   HEAP +  256  SolAccountInfo[8] { key, lamports, data_len, data, owner,
+//                                    rent_epoch, is_signer, is_writable, executable }  56 bytes each
+//   HEAP +  768  instruction data, up to 256 bytes
+//   HEAP + 1024  SolSignerSeed[8]  { address, length }   16 bytes each
+//   HEAP + 1280  SolSignerSeeds[1] { seeds, n_seeds }
+//   HEAP + 1344  a derived address, 32 bytes
+//   HEAP + 1376  its bump seed, 1 byte
+//
+// Account infos must point at the account's own fields in the input region;
+// the runtime checks that.
+// ---------------------------------------------------------------------------
+
+const HEAP: u64 = 0x3_0000_0000;
+const CPI_IX: u64 = HEAP;
+const CPI_METAS: u64 = HEAP + 64;
+const CPI_INFOS: u64 = HEAP + 256;
+const CPI_DATA: u64 = HEAP + 768;
+const CPI_SEEDS: u64 = HEAP + 1024;
+const CPI_SIGNERS: u64 = HEAP + 1280;
+const CPI_ADDRESS: u64 = HEAP + 1344;
+const CPI_BUMP: u64 = HEAP + 1376;
+
+// An account in the input region, from the address of its header.
+const ACC_IS_SIGNER: u64 = 1;
+const ACC_IS_WRITABLE: u64 = 2;
+const ACC_EXECUTABLE: u64 = 3;
+const ACC_KEY: u64 = 8;
+const ACC_OWNER: u64 = 40;
+const ACC_LAMPORTS: u64 = 72;
+const ACC_DATA_LEN: u64 = 80;
+const ACC_DATA: u64 = 88;
+const ACC_GROWTH_ROOM: u64 = 10240;
+
+/// The header of the account after the one at `at`.
+fn next_account(at: u64) -> u64 {
+    let end = at + ACC_DATA + load_u64(at + ACC_DATA_LEN) + ACC_GROWTH_ROOM;
+    ((end + 7) & !7) + 8
+}
+
+/// The header of account `index`. Callers must first check there are no
+/// duplicate accounts, which have a short header.
+fn account(input: u64, index: u64) -> u64 {
+    let mut at = input + 8;
+    let mut i: u64 = 0;
+    while i < index {
+        at = next_account(at);
+        i += 1;
+    }
+    at
+}
+
+/// Whether there are exactly `count` accounts and none is a duplicate.
+fn accounts_ok(input: u64, count: u64) -> bool {
+    if load_u64(input) != count {
+        return false;
+    }
+    let mut at = input + 8;
+    let mut i: u64 = 0;
+    while i < count {
+        if load_u8(at) != 0xff {
+            return false;
+        }
+        at = next_account(at);
+        i += 1;
+    }
+    true
+}
+
+/// The address of the program id, which follows the instruction data.
+fn program_id_at(input: u64) -> u64 {
+    let len_at = account(input, load_u64(input));
+    len_at + 8 + load_u64(len_at)
+}
+
+/// The instruction data's address; its length is the u64 just before it.
+fn ix_data_at(input: u64) -> u64 {
+    account(input, load_u64(input)) + 8
+}
+
+/// Whether the 32 bytes at `a` and at `b` are equal.
+fn key_eq(a: u64, b: u64) -> bool {
+    load_u64(a) == load_u64(b)
+        && load_u64(a + 8) == load_u64(b + 8)
+        && load_u64(a + 16) == load_u64(b + 16)
+        && load_u64(a + 24) == load_u64(b + 24)
+}
+
+/// Fills account info `slot` from the account whose header is at `acc`.
+fn cpi_info(slot: u64, acc: u64) {
+    let at = CPI_INFOS + slot * 56;
+    store_u64(at, acc + ACC_KEY);
+    store_u64(at + 8, acc + ACC_LAMPORTS);
+    store_u64(at + 16, load_u64(acc + ACC_DATA_LEN));
+    store_u64(at + 24, acc + ACC_DATA);
+    store_u64(at + 32, acc + ACC_OWNER);
+    store_u64(at + 40, load_u64(next_account(acc) - 8));
+    store_u8(at + 48, load_u8(acc + ACC_IS_SIGNER));
+    store_u8(at + 49, load_u8(acc + ACC_IS_WRITABLE));
+    store_u8(at + 50, load_u8(acc + ACC_EXECUTABLE));
+}
+
+/// Fills account meta `slot`: the key at `key`, and its flags.
+fn cpi_meta(slot: u64, key: u64, writable: bool, signer: bool) {
+    let at = CPI_METAS + slot * 16;
+    store_u64(at, key);
+    store_u8(at + 8, writable as u8);
+    store_u8(at + 9, signer as u8);
+}
+
+/// Fills seed `slot` with `len` bytes at `addr`.
+fn cpi_seed(slot: u64, addr: u64, len: u64) {
+    let at = CPI_SEEDS + slot * 16;
+    store_u64(at, addr);
+    store_u64(at + 8, len);
+}
+
+/// Calls the program whose id is at `program`, with `n_metas` metas, the
+/// instruction data at CPI_DATA (`data_len` bytes) and `n_infos` infos. With
+/// `n_seeds` > 0, this program signs for the address of seeds 0..n_seeds.
+fn cpi_call(program: u64, n_metas: u64, data_len: u64, n_infos: u64, n_seeds: u64) -> u64 {
+    store_u64(CPI_IX, program);
+    store_u64(CPI_IX + 8, CPI_METAS);
+    store_u64(CPI_IX + 16, n_metas);
+    store_u64(CPI_IX + 24, CPI_DATA);
+    store_u64(CPI_IX + 32, data_len);
+    if n_seeds == 0 {
+        return invoke_signed(CPI_IX, CPI_INFOS, n_infos, 0, 0);
+    }
+    store_u64(CPI_SIGNERS, CPI_SEEDS);
+    store_u64(CPI_SIGNERS + 8, n_seeds);
+    invoke_signed(CPI_IX, CPI_INFOS, n_infos, CPI_SIGNERS, 1)
+}
+
+/// Finds the address and bump for seeds 0..n_seeds under `program`, into
+/// CPI_ADDRESS and CPI_BUMP; then adds the bump as seed n_seeds.
+fn cpi_find_address(n_seeds: u64, program: u64) {
+    if try_find_program_address(CPI_SEEDS, n_seeds, program, CPI_ADDRESS, CPI_BUMP) != 0 {
+        log("no program address for these seeds");
+        sol::abort();
+    }
+    cpi_seed(n_seeds, CPI_BUMP, 1);
+}
+// --------------------------------------------------------- end of helpers
+
+// --------------------------------------------------------------- accounts
+
+/// 0 if there are exactly `count` accounts and none is a duplicate; else an
+/// error.
+fn check_accounts(input: u64, count: u64) -> u64 {
+    if load_u64(input) != count {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    let mut at = input + 8;
+    let mut i: u64 = 0;
+    while i < count {
+        if load_u8(at) != 0xff {
+            return DUPLICATE_ACCOUNT;
+        }
+        at = next_account(at);
+        i += 1;
+    }
+    0
+}
+
+fn signer(at: u64) -> bool {
+    load_u8(at + ACC_IS_SIGNER) != 0
+}
+
+fn writable(at: u64) -> bool {
+    load_u8(at + ACC_IS_WRITABLE) != 0
+}
+
+/// The SOL the pool holds beyond its rent and reserve, which no instruction
+/// may change. Aborts if the pool holds less than that.
+fn surplus(pool: u64) -> u64 {
+    let d = pool + ACC_DATA;
+    load_u64(pool + ACC_LAMPORTS) - load_u64(d + BASE_LAMPORTS) - load_u64(d + SOL_RESERVE)
+}
+
+/// Seeds 0..3 for the pool's vault authority: ("authority", pool, bump).
+fn authority_seeds(pool: u64) {
+    cpi_seed(0, "authority".as_ptr(), 9);
+    cpi_seed(1, pool + ACC_KEY, 32);
+    cpi_seed(2, pool + ACC_DATA + AUTHORITY_BUMP, 1);
+}
+
+/// Checks that `pool` is an initialized pool of this program; returns 0 or
+/// an error.
+fn check_pool(pool: u64, program_id: u64) -> u64 {
+    if !key_eq(pool + ACC_OWNER, program_id) {
+        return NOT_OWNED;
+    }
+    if load_u64(pool + ACC_DATA_LEN) < POOL_SIZE {
+        return TOO_SMALL;
+    }
+    if load_u64(pool + ACC_DATA + MAGIC) != POOL_MAGIC {
+        return WRONG_ACCOUNT_TYPE;
+    }
+    if !writable(pool) {
+        return NOT_WRITABLE;
+    }
+    0
+}
+
+/// Checks a trader's token account: an SPL token account of the pool's mint
+/// that isn't the vault; returns 0 or an error.
+fn trader_account(account: u64, pool: u64) -> u64 {
+    if !key_eq(account + ACC_OWNER, token_program_id()) {
+        return NOT_OWNED;
+    }
+    if load_u64(account + ACC_DATA_LEN) < TOKEN_ACCOUNT_SIZE {
+        return TOO_SMALL;
+    }
+    if !key_eq(account + ACC_DATA + TOKEN_ACCOUNT_MINT, pool + ACC_DATA + POOL_MINT) {
+        return WRONG_MINT;
+    }
+    if key_eq(account + ACC_KEY, pool + ACC_DATA + VAULT) {
+        return WRONG_ADDRESS;
+    }
+    if !writable(account) {
+        return NOT_WRITABLE;
+    }
+    0
+}
+
+// ----------------------------------------------------------- instructions
+
+fn create(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
+    let e = check_accounts(input, 5);
+    if e != 0 {
+        return e;
+    }
+    if data_len != 16 {
+        return BAD_DATA;
+    }
+    let pool = account(input, 0);
+    let vault = account(input, 1);
+    let mint = account(input, 2);
+    let mint_authority = account(input, 3);
+    if !key_eq(pool + ACC_OWNER, program_id) {
+        return NOT_OWNED;
+    }
+    if load_u64(pool + ACC_DATA_LEN) < POOL_SIZE {
+        return TOO_SMALL;
+    }
+    if !writable(pool) {
+        return NOT_WRITABLE;
+    }
+    // It must sign, so nobody can initialize a pool account someone else made.
+    if !signer(pool) {
+        return NOT_SIGNER;
+    }
+    let d = pool + ACC_DATA;
+    if load_u64(d + MAGIC) != 0 {
+        return ALREADY_INITIALIZED;
+    }
+
+    // Only the mint's own mint authority opens a pool for it.
+    if !key_eq(mint + ACC_OWNER, token_program_id()) {
+        return NOT_OWNED;
+    }
+    if load_u64(mint + ACC_DATA_LEN) < MINT_SIZE {
+        return TOO_SMALL;
+    }
+    if load_u32(mint + ACC_DATA + MINT_AUTHORITY_TAG) != 1
+        || !key_eq(mint + ACC_DATA + MINT_AUTHORITY, mint_authority + ACC_KEY)
+        || !signer(mint_authority)
+    {
+        return NOT_MINT_AUTHORITY;
+    }
+
+    // The vault: a token account of the mint, owned by ("authority", pool).
+    if !key_eq(vault + ACC_OWNER, token_program_id()) {
+        return NOT_OWNED;
+    }
+    if load_u64(vault + ACC_DATA_LEN) < TOKEN_ACCOUNT_SIZE {
+        return TOO_SMALL;
+    }
+    if !key_eq(vault + ACC_DATA + TOKEN_ACCOUNT_MINT, mint + ACC_KEY) {
+        return WRONG_MINT;
+    }
+    cpi_seed(0, "authority".as_ptr(), 9);
+    cpi_seed(1, pool + ACC_KEY, 32);
+    cpi_find_address(2, program_id);
+    if !key_eq(vault + ACC_DATA + TOKEN_ACCOUNT_OWNER, CPI_ADDRESS) {
+        return WRONG_ADDRESS;
+    }
+
+    let sol = load_u64(data + 8);
+    let tokens = load_u64(vault + ACC_DATA + TOKEN_ACCOUNT_AMOUNT);
+    if sol == 0 || tokens == 0 {
+        return ZERO_AMOUNT;
+    }
+    let lamports = load_u64(pool + ACC_LAMPORTS);
+    if lamports < sol {
+        return INSUFFICIENT_BALANCE;
+    }
+    memcpy(d + POOL_MINT, mint + ACC_KEY, 32);
+    memcpy(d + VAULT, vault + ACC_KEY, 32);
+    store_u64(d + SOL_RESERVE, sol);
+    store_u64(d + TOKEN_RESERVE, tokens);
+    store_u64(d + BASE_LAMPORTS, lamports - sol);
+    store_u64(d + AUTHORITY_BUMP, load_u8(CPI_BUMP) as u64);
+    store_u64(d + CREATED_SLOT, slot());
+    store_u64(d + MAGIC, POOL_MAGIC);
+    log("pool created: sol, tokens");
+    log_u64(sol, tokens, 0, 0, 0);
+    0
+}
+
+fn buy(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
+    let e = check_accounts(input, 7);
+    if e != 0 {
+        return e;
+    }
+    if data_len != 24 {
+        return BAD_DATA;
+    }
+    let pool = account(input, 0);
+    let buyer = account(input, 1);
+    let destination = account(input, 2);
+    let vault = account(input, 3);
+    let authority = account(input, 4);
+    let system = account(input, 5);
+    let token = account(input, 6);
+    let e = check_pool(pool, program_id);
+    if e != 0 {
+        return e;
+    }
+    if !writable(buyer) || !writable(vault) {
+        return NOT_WRITABLE;
+    }
+    if !signer(buyer) {
+        return NOT_SIGNER;
+    }
+    if !key_eq(system + ACC_KEY, system_program_id()) || !key_eq(token + ACC_KEY, token_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    let d = pool + ACC_DATA;
+    if !key_eq(vault + ACC_KEY, d + VAULT) {
+        return WRONG_ADDRESS;
+    }
+    authority_seeds(pool);
+    if create_program_address(CPI_SEEDS, 3, program_id, CPI_ADDRESS) != 0 || !key_eq(CPI_ADDRESS, authority + ACC_KEY) {
+        return WRONG_ADDRESS;
+    }
+    let e = trader_account(destination, pool);
+    if e != 0 {
+        return e;
+    }
+    let sol_in = load_u64(data + 8);
+    let min_out = load_u64(data + 16);
+    if sol_in == 0 {
+        return ZERO_AMOUNT;
+    }
+    let sol_reserve = load_u64(d + SOL_RESERVE);
+    let token_reserve = load_u64(d + TOKEN_RESERVE);
+    let out = swap_out(sol_in, sol_reserve, token_reserve);
+    if out == 0 {
+        return ZERO_AMOUNT;
+    }
+    if out < min_out {
+        log("slippage: would receive");
+        log_u64(out, min_out, 0, 0, 0);
+        return SLIPPAGE;
+    }
+    let extra = surplus(pool);
+
+    // Take the SOL: the system program moves it from the buyer, who signed.
+    store_u32(CPI_DATA, 2);
+    store_u64(CPI_DATA + 4, sol_in);
+    cpi_meta(0, buyer + ACC_KEY, true, true);
+    cpi_meta(1, pool + ACC_KEY, true, false);
+    cpi_info(0, buyer);
+    cpi_info(1, pool);
+    cpi_info(2, system);
+    if cpi_call(system + ACC_KEY, 2, 12, 3, 0) != 0 {
+        return CALL_FAILED;
+    }
+    store_u64(d + SOL_RESERVE, sol_reserve + sol_in);
+    store_u64(d + TOKEN_RESERVE, token_reserve - out);
+    if surplus(pool) != extra {
+        return ACCOUNTING;
+    }
+
+    // Transfer { amount } out of the vault, signed by its authority.
+    store_u8(CPI_DATA, 3);
+    store_u64(CPI_DATA + 1, out);
+    cpi_meta(0, vault + ACC_KEY, true, false);
+    cpi_meta(1, destination + ACC_KEY, true, false);
+    cpi_meta(2, authority + ACC_KEY, false, true);
+    cpi_info(0, vault);
+    cpi_info(1, destination);
+    cpi_info(2, authority);
+    cpi_info(3, token);
+    authority_seeds(pool);
+    if cpi_call(token + ACC_KEY, 3, 9, 4, 3) != 0 {
+        return CALL_FAILED;
+    }
+    log("pool buy: sol in, tokens out");
+    log_u64(sol_in, out, 0, 0, 0);
+    0
+}
+
+fn sell(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
+    let e = check_accounts(input, 5);
+    if e != 0 {
+        return e;
+    }
+    if data_len != 24 {
+        return BAD_DATA;
+    }
+    let pool = account(input, 0);
+    let seller = account(input, 1);
+    let source = account(input, 2);
+    let vault = account(input, 3);
+    let token = account(input, 4);
+    let e = check_pool(pool, program_id);
+    if e != 0 {
+        return e;
+    }
+    if !writable(seller) || !writable(vault) {
+        return NOT_WRITABLE;
+    }
+    if !signer(seller) {
+        return NOT_SIGNER;
+    }
+    if !key_eq(token + ACC_KEY, token_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    let d = pool + ACC_DATA;
+    if !key_eq(vault + ACC_KEY, d + VAULT) {
+        return WRONG_ADDRESS;
+    }
+    let e = trader_account(source, pool);
+    if e != 0 {
+        return e;
+    }
+    let tokens_in = load_u64(data + 8);
+    let min_out = load_u64(data + 16);
+    if tokens_in == 0 {
+        return ZERO_AMOUNT;
+    }
+    if tokens_in > load_u64(source + ACC_DATA + TOKEN_ACCOUNT_AMOUNT) {
+        return INSUFFICIENT_BALANCE;
+    }
+    let sol_reserve = load_u64(d + SOL_RESERVE);
+    let token_reserve = load_u64(d + TOKEN_RESERVE);
+    let out = swap_out(tokens_in, token_reserve, sol_reserve);
+    if out == 0 {
+        return ZERO_AMOUNT;
+    }
+    if out < min_out {
+        log("slippage: would receive");
+        log_u64(out, min_out, 0, 0, 0);
+        return SLIPPAGE;
+    }
+    let extra = surplus(pool);
+
+    // Transfer { amount } into the vault: SPL Token checks the seller owns
+    // the tokens and signed.
+    store_u8(CPI_DATA, 3);
+    store_u64(CPI_DATA + 1, tokens_in);
+    cpi_meta(0, source + ACC_KEY, true, false);
+    cpi_meta(1, vault + ACC_KEY, true, false);
+    cpi_meta(2, seller + ACC_KEY, false, true);
+    cpi_info(0, source);
+    cpi_info(1, vault);
+    cpi_info(2, seller);
+    cpi_info(3, token);
+    if cpi_call(token + ACC_KEY, 3, 9, 4, 0) != 0 {
+        return CALL_FAILED;
+    }
+    store_u64(d + SOL_RESERVE, sol_reserve - out);
+    store_u64(d + TOKEN_RESERVE, token_reserve + tokens_in);
+    store_u64(pool + ACC_LAMPORTS, load_u64(pool + ACC_LAMPORTS) - out);
+    store_u64(seller + ACC_LAMPORTS, load_u64(seller + ACC_LAMPORTS) + out);
+    if surplus(pool) != extra {
+        return ACCOUNTING;
+    }
+    log("pool sell: tokens in, sol out");
+    log_u64(tokens_in, out, 0, 0, 0);
+    0
+}
+
+#[entrypoint]
+fn entrypoint(input: u64) -> u64 {
+    let n = load_u64(input);
+    if n == 0 || n > 7 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    let e = check_accounts(input, n);
+    if e != 0 {
+        return e;
+    }
+    let len_at = account(input, n);
+    let data_len = load_u64(len_at);
+    if data_len < 8 {
+        return BAD_DATA;
+    }
+    let data = len_at + 8;
+    let program_id = data + data_len;
+    let tag = load_u64(data);
+    if tag == 0 {
+        return create(input, data, data_len, program_id);
+    }
+    if tag == 1 {
+        return buy(input, data, data_len, program_id);
+    }
+    if tag == 2 {
+        return sell(input, data, data_len, program_id);
+    }
+    UNKNOWN_INSTRUCTION
+}

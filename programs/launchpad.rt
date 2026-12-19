@@ -11,12 +11,30 @@
 //! for ("mint", curve). Its mint authority is the program address for
 //! ("authority", curve), and it has no freeze authority. A buy mints tokens
 //! straight into the buyer's token account; a sell burns them, signed by the
-//! seller. So the mint's supply always equals the tokens sold.
+//! seller. So the mint's supply always equals the tokens sold. At launch the
+//! token gets its metadata (name, symbol, URI) through the Token Metadata
+//! program, immutable, with the same program address as update authority.
+//!
+//! Graduation. When the last token for sale is bought, the curve is sold out
+//! and closes: no more buys or sells. Anyone may then call `graduate`, which
+//! moves the SOL raised (fees stay behind for their owners to claim) and the
+//! pool's token allotment into a Rattle Pool (programs/pool.rt), then removes
+//! the mint authority, so the supply is fixed for good. The pool has no LP
+//! tokens and no way to take liquidity out: it is locked.
+//!
+//! The pool's allotment is fixed at launch, so the most tokens there will
+//! ever be is tokens for sale + pool tokens. With V0 virtual tokens and S
+//! tokens for sale, the curve sells out at virtual tokens V1 = V0 − S, and
+//!   pool tokens = ⌊V1 · S / V0⌋.
+//! That makes the pool's opening price the curve's closing price: the SOL
+//! raised is R = X1 − X0 (X the virtual SOL; X1 = X0 · V0 / V1), and
+//! R / (V1 · S / V0) = X0 · V0 / V1² = X1 / V1. Rounding moves it by at most
+//! a few lamports' worth.
 //!
 //! Accounts this program owns (each created by its user with the system
 //! program, then initialized here):
 //!
-//!   Config, 96 bytes          Curve, 280 bytes
+//!   Config, 96 bytes          Curve, 328 bytes
 //!    0 magic                    0 magic
 //!    8 admin (32)               8 virtual SOL
 //!   40 fee recipient (32)      16 virtual tokens
@@ -33,13 +51,16 @@
 //!                             176 launch slot
 //!                             184 anti-sniper fee, bps
 //!                             192 anti-sniper slots
-//!                             200 graduated (0 or 1)
+//!                             200 sold out (0 or 1)
 //!                             208 tokens for sale at launch
-//!                             216 SOL raised at graduation
+//!                             216 SOL raised when it sold out
 //!                             224 virtual SOL at launch
 //!                             232 virtual tokens at launch
 //!                             240 mint (32)
 //!                             272 the mint authority's bump seed
+//!                             280 pool tokens (minted at graduation)
+//!                             288 pool (32), once graduated
+//!                             320 graduated (0 or 1)
 //!
 //! SOL accounting, checked around every instruction that moves SOL:
 //!   curve lamports ≥ base lamports + real SOL + creator fees + platform fees
@@ -50,14 +71,23 @@
 //!   0 init_config(platform_bps, max_creator_bps, recipient[32])  [config w s, admin s]
 //!   1 update_config(platform_bps, max_creator_bps, recipient[32]) [config w, admin s]
 //!   2 launch(name[32], virtual_sol, virtual_tokens, tokens_for_sale,
-//!            creator_bps, sniper_bps, sniper_slots, mint_lamports)
-//!       [curve w s, config, creator w s, mint w, mint authority, system, token]
+//!            creator_bps, sniper_bps, sniper_slots, mint_lamports,
+//!            name_len, symbol_len, uri_len, symbol[16], uri[200])
+//!       [curve w s, config, creator w s, mint w, mint authority, system, token,
+//!        metadata w, metadata program]
+//!     name 1..32 bytes, symbol 1..10, URI 0..200 (the metadata program's
+//!     limits); the name is the first name_len bytes of name[32].
 //!   3 buy(sol_in, min_tokens_out)
 //!       [curve w, buyer w s, buyer's token account w, mint w, mint authority, system, token]
 //!   4 sell(tokens_in, min_sol_out)
 //!       [curve w, seller w s, seller's token account w, mint w, token]
 //!   5 claim_creator_fees()                  [curve w, creator w s]
 //!   6 claim_platform_fees()                 [curve w, config, recipient w s]
+//!   7 graduate()
+//!       [curve w, pool w s, pool vault w, mint w, mint authority, token, pool program]
+//!     The pool account is a blank account of the pool program, created and
+//!     signed for by the caller; the vault is a token account of the mint
+//!     owned by the pool's ("authority", pool) address.
 //!
 //! A buy pays at most `sol_in`: when it would buy past the last token for
 //! sale, it buys exactly the rest and pays only what they cost.
@@ -69,8 +99,9 @@
 //! slots. The anti-sniper fee goes to the platform, so a creator gains
 //! nothing by sniping their own launch.
 //!
-//! When the last token for sale is bought, the curve graduates: buys stop,
-//! the SOL raised is recorded, and sells stay open so no one is locked in.
+//! When the last token for sale is bought, the curve sells out: the SOL
+//! raised is recorded and the curve closes until it graduates into its pool,
+//! where trading goes on.
 
 use sol::*;
 
@@ -96,10 +127,12 @@ const WRONG_PROGRAM: u64 = 20;
 const WRONG_ADDRESS: u64 = 21;
 const WRONG_MINT: u64 = 22;
 const CALL_FAILED: u64 = 23;
+const NOT_SOLD_OUT: u64 = 24;
+const ALREADY_GRADUATED: u64 = 25;
 
 /// Tags that tell the account types apart, so one can't pose as another.
 const CONFIG_MAGIC: u64 = 0x4749_464e_4f43_5452; // "RTCONFIG"
-const CURVE_MAGIC: u64 = 0x3256_5255_4345_5452; // "RTECURV2"
+const CURVE_MAGIC: u64 = 0x3356_5255_4345_5452; // "RTECURV3"
 
 /// Bounds on what a config and a launch may choose.
 const MAX_PLATFORM_BPS: u64 = 500;
@@ -112,6 +145,9 @@ const MAX_VIRTUAL_TOKENS: u64 = 1_000_000_000_000_000_000;
 const BPS: u64 = 10_000;
 const DECIMALS: u8 = 6;
 const MINT_SIZE: u64 = 82;
+const MAX_NAME_LEN: u64 = 32;
+const MAX_SYMBOL_LEN: u64 = 10;
+const MAX_URI_LEN: u64 = 200;
 
 // Config fields.
 const MAGIC: u64 = 0;
@@ -137,14 +173,34 @@ const PLATFORM_BPS: u64 = 168;
 const LAUNCH_SLOT: u64 = 176;
 const SNIPER_BPS: u64 = 184;
 const SNIPER_SLOTS: u64 = 192;
-const GRADUATED: u64 = 200;
+const SOLD_OUT_FLAG: u64 = 200;
 const TOKENS_FOR_SALE: u64 = 208;
 const RAISED_SOL: u64 = 216;
 const START_VIRTUAL_SOL: u64 = 224;
 const START_VIRTUAL_TOKENS: u64 = 232;
 const MINT: u64 = 240;
 const AUTHORITY_BUMP: u64 = 272;
-const CURVE_SIZE: u64 = 280;
+const POOL_TOKENS: u64 = 280;
+const POOL: u64 = 288;
+const GRADUATED: u64 = 320;
+const CURVE_SIZE: u64 = 328;
+
+// Launch instruction data.
+const LAUNCH_DATA_SIZE: u64 = 336;
+const NAME_LEN: u64 = 96;
+const SYMBOL_LEN: u64 = 104;
+const URI_LEN: u64 = 112;
+const SYMBOL: u64 = 120;
+const URI: u64 = 136;
+
+// Where the Token Metadata call's data goes: it can be longer than the
+// helpers' 256-byte data area.
+const META_DATA: u64 = 0x3_0000_0800; // HEAP + 2048
+// launch's account addresses, kept for create_metadata. They must be found
+// before any call: a call that resizes an account (as creating the mint
+// does) changes its data length but not where later accounts sit, so
+// walking the accounts again afterwards goes wrong.
+const LAUNCH_ACCOUNTS: u64 = 0x3_0000_0a00; // HEAP + 2560
 
 // An SPL token account's fields.
 const TOKEN_ACCOUNT_MINT: u64 = 0;
@@ -156,6 +212,16 @@ const LOW_32: u64 = 0xffff_ffff;
 /// SPL Token's program id.
 fn token_program_id() -> u64 {
     b"\x06\xdd\xf6\xe1\xd7\x65\xa1\x93\xd9\xcb\xe1\x46\xce\xeb\x79\xac\x1c\xb4\x85\xed\x5f\x5b\x37\x91\x3a\x8c\xf5\x85\x7e\xff\x00\xa9".as_ptr()
+}
+
+/// The Token Metadata program's id (metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s).
+fn metadata_program_id() -> u64 {
+    b"\x0b\x70\x65\xb1\xe3\xd1\x7c\x45\x38\x9d\x52\x7f\x6b\x04\xc3\xcd\x58\xb8\x6c\x73\x1a\xa0\xfd\xb5\x49\xb6\xd1\xbc\x03\xf8\x29\x46".as_ptr()
+}
+
+/// The Rattle Pool program's id (CTwqqteERsMoPD4v4UDi1ZQyaRcve4wvrJpCUD99aPk8).
+fn pool_program_id() -> u64 {
+    b"\xaa\x57\xaa\xdb\x42\xf2\xe6\x27\xc6\xf2\xb1\xb8\xf9\xd7\x8d\xae\x74\x61\x82\x63\x31\xfb\xea\x89\xcc\x1b\xe8\x20\x64\xc2\x73\x05".as_ptr()
 }
 
 /// The system program's id: 32 zero bytes.
@@ -623,12 +689,66 @@ fn update_config(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
 }
 
 
+/// Writes a Borsh string, `len` bytes at `from`, to `at`; returns the
+/// address after it.
+fn borsh_string(at: u64, from: u64, len: u64) -> u64 {
+    store_u32(at, len as u32);
+    memcpy(at + 4, from, len);
+    at + 4 + len
+}
+
+/// Creates the mint's metadata through the Token Metadata program:
+/// CreateMetadataAccountV3, immutable, with the mint authority as update
+/// authority, no creators, collection or uses. The creator pays its rent.
+/// Takes launch's instruction data; its accounts are at LAUNCH_ACCOUNTS.
+fn create_metadata(data: u64) -> u64 {
+    let curve = load_u64(LAUNCH_ACCOUNTS);
+    let creator = load_u64(LAUNCH_ACCOUNTS + 16);
+    let mint = load_u64(LAUNCH_ACCOUNTS + 24);
+    let authority = load_u64(LAUNCH_ACCOUNTS + 32);
+    let system = load_u64(LAUNCH_ACCOUNTS + 40);
+    let metadata = load_u64(LAUNCH_ACCOUNTS + 56);
+    let meta_program = load_u64(LAUNCH_ACCOUNTS + 64);
+    store_u8(META_DATA, 33);
+    let mut at = borsh_string(META_DATA + 1, data + 8, load_u64(data + NAME_LEN));
+    at = borsh_string(at, data + SYMBOL, load_u64(data + SYMBOL_LEN));
+    at = borsh_string(at, data + URI, load_u64(data + URI_LEN));
+    store_u16(at, 0); // seller fee, bps
+    store_u8(at + 2, 0); // creators: none
+    store_u8(at + 3, 0); // collection: none
+    store_u8(at + 4, 0); // uses: none
+    store_u8(at + 5, 0); // is_mutable: no
+    store_u8(at + 6, 0); // collection details: none
+    let len = at + 7 - META_DATA;
+    cpi_meta(0, metadata + ACC_KEY, true, false);
+    cpi_meta(1, mint + ACC_KEY, false, false);
+    cpi_meta(2, authority + ACC_KEY, false, true);
+    cpi_meta(3, creator + ACC_KEY, true, true);
+    cpi_meta(4, authority + ACC_KEY, false, true);
+    cpi_meta(5, system + ACC_KEY, false, false);
+    cpi_info(0, metadata);
+    cpi_info(1, mint);
+    cpi_info(2, authority);
+    cpi_info(3, creator);
+    cpi_info(4, system);
+    cpi_info(5, meta_program);
+    store_u64(CPI_IX, meta_program + ACC_KEY);
+    store_u64(CPI_IX + 8, CPI_METAS);
+    store_u64(CPI_IX + 16, 6);
+    store_u64(CPI_IX + 24, META_DATA);
+    store_u64(CPI_IX + 32, len);
+    authority_seeds(curve);
+    store_u64(CPI_SIGNERS, CPI_SEEDS);
+    store_u64(CPI_SIGNERS + 8, 3);
+    invoke_signed(CPI_IX, CPI_INFOS, 6, CPI_SIGNERS, 1)
+}
+
 fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
-    let e = check_accounts(input, 7);
+    let e = check_accounts(input, 9);
     if e != 0 {
         return e;
     }
-    if data_len != 96 {
+    if data_len != LAUNCH_DATA_SIZE {
         return BAD_DATA;
     }
     let curve = account(input, 0);
@@ -638,6 +758,13 @@ fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     let authority = account(input, 4);
     let system = account(input, 5);
     let token = account(input, 6);
+    let metadata = account(input, 7);
+    let meta_program = account(input, 8);
+    let mut i: u64 = 0;
+    while i < 9 {
+        store_u64(LAUNCH_ACCOUNTS + i * 8, account(input, i));
+        i += 1;
+    }
     let e = blank_account(curve, program_id, CURVE_SIZE);
     if e != 0 {
         return e;
@@ -649,10 +776,13 @@ fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     if !signer(creator) {
         return NOT_SIGNER;
     }
-    if !writable(creator) || !writable(mint) {
+    if !writable(creator) || !writable(mint) || !writable(metadata) {
         return NOT_WRITABLE;
     }
-    if !key_eq(system + ACC_KEY, system_program_id()) || !key_eq(token + ACC_KEY, token_program_id()) {
+    if !key_eq(system + ACC_KEY, system_program_id())
+        || !key_eq(token + ACC_KEY, token_program_id())
+        || !key_eq(meta_program + ACC_KEY, metadata_program_id())
+    {
         return WRONG_PROGRAM;
     }
     let virtual_sol = load_u64(data + 40);
@@ -662,6 +792,9 @@ fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     let sniper_bps = load_u64(data + 72);
     let sniper_slots = load_u64(data + 80);
     let mint_lamports = load_u64(data + 88);
+    let name_len = load_u64(data + NAME_LEN);
+    let symbol_len = load_u64(data + SYMBOL_LEN);
+    let uri_len = load_u64(data + URI_LEN);
     let c = config + ACC_DATA;
     // These bounds keep every later price computation inside 64 bits:
     // virtual minus real tokens never changes, and starts at no less than a
@@ -674,7 +807,17 @@ fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
         || creator_bps > load_u64(c + CONFIG_MAX_CREATOR_BPS)
         || sniper_bps > MAX_SNIPER_BPS
         || sniper_slots > MAX_SNIPER_SLOTS
+        || name_len == 0
+        || name_len > MAX_NAME_LEN
+        || symbol_len == 0
+        || symbol_len > MAX_SYMBOL_LEN
+        || uri_len > MAX_URI_LEN
     {
+        return BAD_PARAMS;
+    }
+    // The pool's allotment: see the formula at the top of this file.
+    let pool_tokens = mul_div(virtual_tokens - for_sale, for_sale, virtual_tokens);
+    if pool_tokens == 0 {
         return BAD_PARAMS;
     }
     let d = curve + ACC_DATA;
@@ -719,6 +862,20 @@ fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
         return CALL_FAILED;
     }
 
+    // The metadata, at ("metadata", metadata program, mint) under that program.
+    cpi_seed(0, "metadata".as_ptr(), 8);
+    cpi_seed(1, metadata_program_id(), 32);
+    cpi_seed(2, mint + ACC_KEY, 32);
+    if try_find_program_address(CPI_SEEDS, 3, metadata_program_id(), CPI_ADDRESS, CPI_BUMP) != 0 {
+        return WRONG_ADDRESS;
+    }
+    if !key_eq(CPI_ADDRESS, metadata + ACC_KEY) {
+        return WRONG_ADDRESS;
+    }
+    if create_metadata(data) != 0 {
+        return CALL_FAILED;
+    }
+
     store_u64(d + VIRTUAL_SOL, virtual_sol);
     store_u64(d + VIRTUAL_TOKENS, virtual_tokens);
     store_u64(d + REAL_SOL, 0);
@@ -734,12 +891,14 @@ fn launch(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     store_u64(d + LAUNCH_SLOT, slot());
     store_u64(d + SNIPER_BPS, sniper_bps);
     store_u64(d + SNIPER_SLOTS, sniper_slots);
-    store_u64(d + GRADUATED, 0);
+    store_u64(d + SOLD_OUT_FLAG, 0);
     store_u64(d + TOKENS_FOR_SALE, for_sale);
     store_u64(d + RAISED_SOL, 0);
     store_u64(d + START_VIRTUAL_SOL, virtual_sol);
     store_u64(d + START_VIRTUAL_TOKENS, virtual_tokens);
     copy32(d + MINT, mint + ACC_KEY);
+    store_u64(d + POOL_TOKENS, pool_tokens);
+    store_u64(d + GRADUATED, 0);
     store_u64(d + MAGIC, CURVE_MAGIC);
     log("launched");
     0
@@ -785,7 +944,7 @@ fn buy(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     let min_tokens_out = load_u64(data + 16);
     let d = curve + ACC_DATA;
     let real_tokens = load_u64(d + REAL_TOKENS);
-    if load_u64(d + GRADUATED) != 0 || real_tokens == 0 {
+    if load_u64(d + SOLD_OUT_FLAG) != 0 || real_tokens == 0 {
         return SOLD_OUT;
     }
     if sol_in == 0 {
@@ -840,9 +999,9 @@ fn buy(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     store_u64(d + REAL_SOL, load_u64(d + REAL_SOL) + net);
     store_u64(d + REAL_TOKENS, real_tokens - tokens_out);
     if tokens_out == real_tokens {
-        store_u64(d + GRADUATED, 1);
+        store_u64(d + SOLD_OUT_FLAG, 1);
         store_u64(d + RAISED_SOL, load_u64(d + REAL_SOL));
-        log("graduated: SOL raised");
+        log("sold out, ready to graduate: SOL raised");
         log_u64(load_u64(d + REAL_SOL), 0, 0, 0, 0);
     }
     if surplus(curve) != extra {
@@ -898,6 +1057,10 @@ fn sell(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     let e = token_account_of(source, curve);
     if e != 0 {
         return e;
+    }
+    if load_u64(curve + ACC_DATA + SOLD_OUT_FLAG) != 0 {
+        // Sold out: trading goes on in the pool.
+        return SOLD_OUT;
     }
     let tokens_in = load_u64(data + 8);
     let min_sol_out = load_u64(data + 16);
@@ -1042,10 +1205,118 @@ fn claim_platform_fees(input: u64, data_len: u64, program_id: u64) -> u64 {
     0
 }
 
+/// Moves a sold-out curve's SOL and the pool's token allotment into a new
+/// Rattle Pool, then removes the mint authority. Anyone may call it, once.
+fn graduate(input: u64, data_len: u64, program_id: u64) -> u64 {
+    let e = check_accounts(input, 7);
+    if e != 0 {
+        return e;
+    }
+    if data_len != 8 {
+        return BAD_DATA;
+    }
+    let curve = account(input, 0);
+    let pool = account(input, 1);
+    let vault = account(input, 2);
+    let mint = account(input, 3);
+    let authority = account(input, 4);
+    let token = account(input, 5);
+    let pool_program = account(input, 6);
+    let e = program_account(curve, program_id, CURVE_MAGIC, CURVE_SIZE);
+    if e != 0 {
+        return e;
+    }
+    if !writable(curve) || !writable(pool) || !writable(vault) || !writable(mint) {
+        return NOT_WRITABLE;
+    }
+    if !key_eq(pool_program + ACC_KEY, pool_program_id()) {
+        return WRONG_PROGRAM;
+    }
+    let e = check_token_accounts(curve, mint, authority, token, program_id);
+    if e != 0 {
+        return e;
+    }
+    let e = token_account_of(vault, curve);
+    if e != 0 {
+        return e;
+    }
+    let d = curve + ACC_DATA;
+    if load_u64(d + GRADUATED) != 0 {
+        return ALREADY_GRADUATED;
+    }
+    if load_u64(d + SOLD_OUT_FLAG) == 0 {
+        return NOT_SOLD_OUT;
+    }
+    let extra = surplus(curve);
+    let sol = load_u64(d + REAL_SOL);
+    let tokens = load_u64(d + POOL_TOKENS);
+
+    // MintTo { pool tokens } into the vault.
+    store_u8(CPI_DATA, 7);
+    store_u64(CPI_DATA + 1, tokens);
+    cpi_meta(0, mint + ACC_KEY, true, false);
+    cpi_meta(1, vault + ACC_KEY, true, false);
+    cpi_meta(2, authority + ACC_KEY, false, true);
+    cpi_info(0, mint);
+    cpi_info(1, vault);
+    cpi_info(2, authority);
+    cpi_info(3, token);
+    authority_seeds(curve);
+    if cpi_call(token + ACC_KEY, 3, 9, 4, 3) != 0 {
+        return CALL_FAILED;
+    }
+
+    // The SOL raised goes to the pool; the fees stay for their owners.
+    store_u64(d + REAL_SOL, 0);
+    store_u64(d + GRADUATED, 1);
+    copy32(d + POOL, pool + ACC_KEY);
+    pay(curve, pool, sol);
+    if surplus(curve) != extra {
+        return ACCOUNTING;
+    }
+
+    // Pool create(sol), signed by the mint authority. The curve goes along
+    // as the SOL's source, so the runtime sees both sides of the move.
+    store_u64(CPI_DATA, 0);
+    store_u64(CPI_DATA + 8, sol);
+    cpi_meta(0, pool + ACC_KEY, true, true);
+    cpi_meta(1, vault + ACC_KEY, false, false);
+    cpi_meta(2, mint + ACC_KEY, false, false);
+    cpi_meta(3, authority + ACC_KEY, false, true);
+    cpi_meta(4, curve + ACC_KEY, true, false);
+    cpi_info(0, pool);
+    cpi_info(1, vault);
+    cpi_info(2, mint);
+    cpi_info(3, authority);
+    cpi_info(4, curve);
+    cpi_info(5, pool_program);
+    authority_seeds(curve);
+    if cpi_call(pool_program + ACC_KEY, 5, 16, 6, 3) != 0 {
+        return CALL_FAILED;
+    }
+
+    // SetAuthority { mint tokens, none }: the supply is fixed from here on.
+    store_u8(CPI_DATA, 6);
+    store_u8(CPI_DATA + 1, 0);
+    store_u8(CPI_DATA + 2, 0);
+    cpi_meta(0, mint + ACC_KEY, true, false);
+    cpi_meta(1, authority + ACC_KEY, false, true);
+    cpi_info(0, mint);
+    cpi_info(1, authority);
+    cpi_info(2, token);
+    authority_seeds(curve);
+    if cpi_call(token + ACC_KEY, 2, 3, 3, 3) != 0 {
+        return CALL_FAILED;
+    }
+    log("graduated: sol, tokens into the pool");
+    log_u64(sol, tokens, 0, 0, 0);
+    0
+}
+
 #[entrypoint]
 fn entrypoint(input: u64) -> u64 {
     let n = load_u64(input);
-    if n == 0 || n > 7 {
+    if n == 0 || n > 9 {
         return WRONG_ACCOUNT_COUNT;
     }
     let e = check_accounts(input, n);
@@ -1080,6 +1351,9 @@ fn entrypoint(input: u64) -> u64 {
     }
     if tag == 6 {
         return claim_platform_fees(input, data_len, program_id);
+    }
+    if tag == 7 {
+        return graduate(input, data_len, program_id);
     }
     UNKNOWN_INSTRUCTION
 }
