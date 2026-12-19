@@ -103,6 +103,16 @@ $("connect").onclick = async () => {
 /** Signs with the wallet, then with any new accounts' keypairs, and sends. */
 async function send(tx, what, signers = []) {
   try {
+    // The app unwraps the SOL it wraps for a trade by closing the wrapped-SOL
+    // account after. If you already had that account (with wrapped SOL of
+    // your own in it), it stays open: only what the app opened is closed.
+    const wsol = v3.ata(wallet.publicKey, v3.NATIVE_MINT);
+    const closes = tx.instructions.filter((i) => i.programId.equals(v3.TOKEN_PROGRAM_ID) && i.data.length === 1 && i.data[0] === 9 && i.keys[0].pubkey.equals(wsol));
+    let kept = false;
+    if (closes.length && (await conn.getAccountInfo(wsol))) {
+      tx.instructions = tx.instructions.filter((i) => !closes.includes(i));
+      kept = true;
+    }
     const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash();
     tx.feePayer = wallet.publicKey;
     tx.recentBlockhash = blockhash;
@@ -112,7 +122,7 @@ async function send(tx, what, signers = []) {
     await conn.confirmTransaction({ signature: sig, blockhash, lastValidBlockHeight }, "confirmed");
     const status = await conn.getSignatureStatus(sig);
     if (status.value?.err) throw new Error(JSON.stringify(status.value.err));
-    toast(`${what}: done.`, explorer("tx", sig));
+    toast(`${what}: done.${kept ? " Your wrapped-SOL account was already open, so it stays open (unwrap it in your wallet when you like)." : ""}`, explorer("tx", sig));
     await showBalance();
     return sig;
   } catch (e) {
@@ -558,10 +568,25 @@ async function loadHolders(o) {
 
 // A commit that verified once shows its badge on every launch built from it,
 // for the rest of this browser session (Verify again after an upgrade).
-function showVerified(commit) {
-  const badge = document.querySelector("#d-badge .verified");
-  badge?.remove();
-  const kept = commit && sessionStorage.getItem(`verified:${commit}`);
+// What is deployed now: the slots both programs were last deployed in. A
+// verification is kept for these, so an upgrade (even to bytes from the same
+// commit) asks for it again.
+async function deployedKey() {
+  const progs = await conn.getMultipleAccountsInfo([v3.PROGRAM_ID, v3.POOL_PROGRAM_ID]);
+  const data = progs.map((a) => new PublicKey(a.data.slice(4, 36)));
+  const pds = await conn.getMultipleAccountsInfo(data, { dataSlice: { offset: 4, length: 8 } });
+  return pds.map((a) => a.data.readBigUInt64LE(0).toString()).join(":");
+}
+
+async function showVerified(commit) {
+  const o = open;
+  document.querySelector("#d-badge .verified")?.remove();
+  if (!commit) return;
+  let key;
+  try { key = `verified:${commit}:${await deployedKey()}`; } catch { return; }
+  if (open !== o) return;
+  document.querySelector("#d-badge .verified")?.remove();
+  const kept = sessionStorage.getItem(key);
   if (!kept) return;
   $("d-badge").append(Object.assign(document.createElement("span"), { className: "badge verified", textContent: "✓ source verified", title: kept }));
 }
@@ -712,7 +737,7 @@ $("verify").onclick = async () => {
       ? `✓ The deployed launchpad and pool are exactly what commit ${commit.slice(0, 10)} compiles to (${a.size} and ${b.size} bytes).`
       : `✗ Launchpad: ${a.why}; pool: ${b.why}. The programs were upgraded since, or not built from that commit.`;
     if (a.same && b.same) {
-      sessionStorage.setItem(`verified:${commit}`, $("verify-result").textContent);
+      sessionStorage.setItem(`verified:${commit}:${await deployedKey()}`, $("verify-result").textContent);
       showVerified(commit);
     }
   } catch (e) {
@@ -770,6 +795,8 @@ function plan() {
   else { kind = v3.KIND.sellExactOut; a = amount; b = open.baseBal; }
   const q = v3.quoteTrade(c, curve, kind, a, kind === v3.KIND.buyExactOut ? 1n << 62n : b, at, ref);
   if (q.error) return { error: v3.ERRORS[q.error] };
+  // A buy that would leave you no tokens (the sale's last, fee-in-tokens buy can) isn't worth sending.
+  if (buy && q.receives === 0n) return { error: "this buy would get you no tokens after the fee" };
   if (kind === v3.KIND.buyExactIn) b = (q.receives * keep) / 10_000n;
   if (kind === v3.KIND.buyExactOut) b = (q.pays * extra) / 10_000n;
   if (kind === v3.KIND.sellExactIn) b = (q.gets * keep) / 10_000n;
@@ -805,7 +832,7 @@ $("trade").onclick = async () => {
   const me = wallet.publicKey;
   let tx;
   if (p.pool) {
-    tx = v3.swapTx(keys.mint, c.quoteMint, me, p.side, p.amount, p.min);
+    tx = v3.swapTx(keys.mint, c.quoteMint, me, p.side, p.amount, p.min, !!pool?.lpEnabled);
   } else {
     let referrer = null;
     // The referral share is paid in the fee's token: the referrer needs an account for it.

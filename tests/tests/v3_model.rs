@@ -359,14 +359,14 @@ fn lp_tokens_keep_the_books() {
             let lp_op = match rng.below(8) {
                 0 => {
                     let amt = rng.wide(pool.quote);
-                    if pool.buy(amt, 0).is_ok() {
+                    if pool.buy_lp(&mut lp, amt, 0).is_ok() {
                         vault_q += amt as u128;
                     }
                     false
                 }
                 1 => {
                     let amt = rng.wide(pool.base);
-                    if let Ok(out) = pool.sell(amt, 0) {
+                    if let Ok(out) = pool.sell_lp(&mut lp, amt, 0) {
                         vault_q -= out as u128;
                     }
                     false
@@ -434,7 +434,11 @@ fn lp_tokens_keep_the_books() {
                     false
                 }
             };
-            if lp_op && pool.quote > before.quote && pool.shares == before.shares {
+            // Swaps sweep as they go (L-1): nothing is left for an LP
+            // instruction to move the price with.
+            assert_eq!(pool.unstaked_fees(&lp), 0, "no fees wait to be swept");
+            // (count swaps that swept something: fees taken while LP was unstaked)
+            if !lp_op && pool.acc > before.acc && held.iter().sum::<u64>() > 0 {
                 done[4] += 1;
             }
             if lp_op {

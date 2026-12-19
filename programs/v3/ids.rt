@@ -27,8 +27,9 @@ pub fn system_program_id() -> u64 {
     b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".as_ptr()
 }
 
-/// SHA-256 of the v3 sources with these 32 bytes zeroed (see docs/SPEC-v3.md).
-/// Filled in by the build; zero in the sources.
+/// The git commit the programs were built from (20 bytes, then 12 zero
+/// bytes), written in by the build in place of these 32 zero bytes; each
+/// launch records it. docs/SPEC-v3.md, "Source hash".
 pub fn source_hash() -> u64 {
     b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".as_ptr()
 }

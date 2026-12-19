@@ -388,7 +388,7 @@ Instructions (tag, then u64 numbers):
 | Tag | Instruction | Accounts |
 |---:|---|---|
 | 0 | open(quote, base) | pool w, authority, base vault w, quote vault w, creator's locked position w, platform's locked position w, base mint, quote mint, curve, config, curve authority s, curve base vault w, curve quote vault w, payer w s, system, token |
-| 1 | swap(side, amount_in, min_out) | pool w, authority, base vault w, quote vault w, trader s, trader quote w, trader base w, token |
+| 1 | swap(side, amount_in, min_out) | pool w, authority, base vault w, quote vault w, trader s, trader quote w, trader base w, token, (LP state w, once LP is enabled) |
 | 2 | add_liquidity(max_quote, max_base, min_shares) | pool w, position w, owner w s, owner quote w, owner base w, base vault w, quote vault w, system, token |
 | 3 | remove_liquidity(shares, min_quote, min_base) | pool w, position w, owner s, owner quote w, owner base w, base vault w, quote vault w, authority, token |
 | 4 | claim_fees() | pool w, position w, owner s, owner quote w, quote vault w, authority, token |
@@ -457,7 +457,10 @@ into the reserve*: before any instruction that changes `S` or `staked`,
     unstaked fees = ⌊(acc − mark) · (S − staked) / 2^64⌋    (as in claim_fees)
     quote reserve += unstaked fees;  fees owed −= unstaked fees;  mark = acc
 
-That compounds unstaked holders' fees into the reserve, which every LP
+Swaps sweep too, right after taking their fee, so fees never wait for
+the next LP instruction (where adding them to the reserve all at once
+would move the price in one step that a sandwich could take: third
+review, L-1). That compounds unstaked holders' fees into the reserve, which every LP
 token owns a share of: unstaked LP earns only its share of its own fees,
 and the rest goes to all LP, staked or not. Stake to earn all of them.
 Rounding down everywhere keeps the positions' claims plus sweeps within
@@ -474,8 +477,11 @@ moves no reserve, so it can't capture a sweep.
 | 8 | stake(lp) | pool w, LP state w, position w, owner w s, owner LP w, stake vault w, system, token |
 | 9 | unstake(lp) | pool w, LP state w, position w, owner s, owner LP w, stake vault w, authority, token |
 
-* **enable_lp**: anyone, once per pool (ALREADY_INITIALIZED after); the
-  payer pays the three accounts' rent. Mints `S` LP into the stake vault
+* **enable_lp**: permissionless and irreversible: anyone, once per pool
+  (ALREADY_INITIALIZED after), and there is no way back. It migrates every
+  existing position, locked or not, to staked LP; from then on tags 2 and 3
+  refuse and liquidity moves only as LP. The payer pays the three
+  accounts' rent. Mints `S` LP into the stake vault
   (every existing share is in a position), sets `staked = S`, `mark = acc`,
   and marks the pool. Works for pools opened before LP tokens existed:
   nothing about their positions changes.
@@ -487,7 +493,8 @@ moves no reserve, so it can't capture a sweep.
   `⌊lp · base / S⌋`. Never touches staked LP, so locked liquidity can't
   leave.
 * **stake**: sweep; settles the position (creating an unlocked one at
-  `("position", pool, owner)` on first use; LOCKED for a locked one), moves `lp` from the owner's LP
+  `("position", pool, owner)` on first use, paid for by the owner: that
+  rent stays locked, as positions are never closed; LOCKED for a locked one), moves `lp` from the owner's LP
   account into the stake vault, `shares += lp`, `staked += lp`.
 * **unstake**: sweep; LOCKED for locked positions; settles, `shares −= lp`,
   `staked −= lp`, moves `lp` from the stake vault to the owner's LP account.

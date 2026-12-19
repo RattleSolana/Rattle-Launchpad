@@ -66,7 +66,7 @@ if (!p.lpEnabled) {
 }
 
 // Fees for everyone: a buy on the pool.
-await send("pool: buy with 20 USDC", v3.swapTx(l.mint, usdc, me, 0, 20_000_000n, 0n));
+await send("pool: buy with 20 USDC", v3.swapTx(l.mint, usdc, me, 0, 20_000_000n, 0n, true));
 
 // Add for LP: minted LP = min(q·S/Q, b·S/B), after the sweep (which moves no shares).
 p = await pool();
@@ -89,7 +89,7 @@ await send("pool: stake half the LP", v3.stakeTx(l.mint, me, half));
 let st = await lpState();
 const pos = v3.decodePosition((await conn.getAccountInfo(myPos)).data);
 check(pos.shares >= half && (await amount(pk.stakeVault)) === st.staked, "stake: the position and the stake vault");
-await send("pool: sell 2,000,000 tokens", v3.swapTx(l.mint, usdc, me, 1, 2_000_000_000_000n, 0n));
+await send("pool: sell 2,000,000 tokens", v3.swapTx(l.mint, usdc, me, 1, 2_000_000_000_000n, 0n, true));
 await send("pool: claim the staked LP's fees", v3.poolClaimTx(l.mint, usdc, myPos, me));
 await send("pool: unstake it", v3.unstakeTx(l.mint, me, half));
 st = await lpState();

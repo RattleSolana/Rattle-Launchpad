@@ -517,6 +517,16 @@ impl Env {
 
     fn swap_ix(&self, l: &Launch, t: &Trader, side: u64, amount: u64, min_out: u64) -> Instruction {
         let p = l.pool();
+        let lp_on = self.svm.get_account(&p.pool).map_or(false, |a| a.data.len() > 249 && a.data[249] != 0);
+        let mut i = self.swap_ix_without_lp(l, t, side, amount, min_out);
+        if lp_on {
+            i.accounts.push(AccountMeta::new(pda(&[b"lp-state", p.pool.as_ref()], &pool_id()), false));
+        }
+        i
+    }
+
+    fn swap_ix_without_lp(&self, l: &Launch, t: &Trader, side: u64, amount: u64, min_out: u64) -> Instruction {
+        let p = l.pool();
         ix(pool_id(), words(1, &[side, amount, min_out]), vec![
             AccountMeta::new(p.pool, false),
             AccountMeta::new_readonly(p.authority, false),
@@ -1607,6 +1617,9 @@ fn compute_budgets() {
     let pos = position_address(&l.pool().pool, &h.t.kp.pubkey());
     let stake = { let ix = env.stake_ix(&l, &pos, &h, 1 << 10); units(&mut env, &[ix], &[&h.t.kp]) };
     let remove = { let ix = env.remove_lp_ix(&l, &h, 1 << 10, 0, 0); units(&mut env, &[ix], &[&h.t.kp]) };
+    let lp_swap = { let ix = env.swap_ix(&l, &t, 0, 1_000_000, 0); units(&mut env, &[ix], &[&t.kp]) };
+    eprintln!("pool swap with LP enabled (sweeping): {lp_swap}, {} more than without", lp_swap as i64 - swap as i64);
+    assert!(lp_swap < swap + 5_000, "sweeping costs a swap little");
     eprintln!("compute units: launch {launch}, buy {buy}, graduate {graduate}, pool swap {swap}, enable_lp {enable}, add_lp {add}, stake {stake}, remove_lp {remove}");
     assert!(launch < 400_000 && buy < 200_000 && graduate < 1_000_000 && swap < 200_000);
     assert!(enable < 200_000 && add < 200_000 && stake < 200_000 && remove < 200_000);
@@ -1967,12 +1980,12 @@ fn lp_tokens_match_the_model() {
             let (want, r): (Result<(), model::Error>, _) = match rng.below(7) {
                 0 => {
                     let amt = rng.wide(1 << 33) + 1;
-                    let want = pool.buy(amt, 0).map(|_| ());
+                    let want = pool.buy_lp(&mut lp, amt, 0).map(|_| ());
                     (want, env.send(&[env.swap_ix(&l, &h.t, 0, amt, 0)], &[&h.t.kp]))
                 }
                 1 => {
                     let amt = rng.range(1, env.amount(&h.t.base).max(1));
-                    let want = pool.sell(amt, 0).map(|_| ());
+                    let want = pool.sell_lp(&mut lp, amt, 0).map(|_| ());
                     (want, env.send(&[env.swap_ix(&l, &h.t, 1, amt, 0)], &[&h.t.kp]))
                 }
                 2 => {
@@ -2275,4 +2288,44 @@ fn only_allowed_referrers_are_paid() {
     // And allowed again.
     env.send(&[allow_ix(&config, &partner.pubkey(), &friend.pubkey())], &[&partner]).unwrap();
     env.send(&[with_entry(buy(&env, Some(friend_quote)), &entry)], &[&t.kp]).unwrap();
+}
+
+/// Third review, L-1: with LP enabled, a swap sweeps unstaked LP's share of
+/// its fee at once, so no LP instruction finds fees waiting and moves the
+/// price with them; a swap without the LP state is refused, and one with
+/// it on a pool without LP too.
+#[test]
+fn swaps_sweep_so_lp_instructions_move_no_price() {
+    let mut env = Env::new();
+    let (l, _, _, t, _) = graduated(&mut env);
+    let p = l.pool();
+    let k = lp_keys(&l);
+    let mut with = env.swap_ix(&l, &t, 0, 1 << 30, 0);
+    with.accounts.push(AccountMeta::new(k.state, false));
+    expect_code(env.send(&[with], &[&t.kp]), 2, "an LP state on a pool without LP");
+    let payer = env.user();
+    env.send(&[env.enable_lp_ix(&l, &payer.pubkey())], &[&payer]).unwrap();
+    let h = env.holder(&l, &t, 1 << 45);
+    env.send(&[env.add_lp_ix(&l, &h, 1 << 34, 1 << 45, 0)], &[&h.t.kp]).unwrap(); // unstaked LP
+    expect_code(env.send(&[env.swap_ix_without_lp(&l, &t, 0, 1 << 30, 0)], &[&t.kp]), 2, "a swap without the LP state");
+    let mut wrong = env.swap_ix(&l, &t, 0, 1 << 30, 0);
+    *wrong.accounts.last_mut().unwrap() = AccountMeta::new(Address::new_unique(), false);
+    assert!(env.send(&[wrong], &[&t.kp]).is_err(), "a swap with a stand-in LP state");
+    for i in 0..6 {
+        let before_q = read_pool(&env.data(&p.pool)).quote;
+        env.send(&[env.swap_ix(&l, &t, i % 2, if i % 2 == 0 { 1 << 34 } else { 1 << 44 }, 0)], &[&t.kp]).unwrap();
+        let pool = read_pool(&env.data(&p.pool));
+        let lp = read_lp(&env.data(&k.state));
+        assert_eq!(lp.mark, pool.acc, "the swap swept");
+        assert_eq!(pool.unstaked_fees(&lp), 0);
+        let _ = before_q;
+        // An LP instruction now: the quote per base is what the swap left.
+        let (q0, b0) = (pool.quote as u128, pool.base as u128);
+        env.send(&[env.remove_lp_ix(&l, &h, 1 << 10, 0, 0)], &[&h.t.kp]).unwrap();
+        let after = read_pool(&env.data(&p.pool));
+        // Removing takes ⌊lp·Q/S⌋ and ⌊lp·B/S⌋: the price moves by rounding only.
+        let (q1, b1) = (after.quote as u128, after.base as u128);
+        let moved = (q1 * b0).abs_diff(q0 * b1);
+        assert!(moved * 1_000_000 <= q0 * b1, "an LP instruction moved the price by more than rounding");
+    }
 }

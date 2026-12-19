@@ -330,8 +330,29 @@ substitution matrix), `the_fee_mode_takes_only_its_known_bits`.
 * Tests: `launch_mints_the_fixed_supply_and_records_the_source`,
   `the_page_hashes_the_sources_as_the_build_does`.
 
+## Third review (independent)
+
+An independent review of everything from `2f5b9c9` to `5094e74` (fees in
+both tokens, LP tokens, the client changes) found no critical, high or
+medium issues. Its findings and what was done:
+
+| # | Finding | Severity | Fix | Test |
+|---|---|---|---|---|
+| T-1 (L-1) | Sweep sandwich: unstaked LP's fees waited in `fees_owed` until the next LP instruction, which added them to the quote reserve at once, moving the price by F/Q; profitable to sandwich once the waiting fees passed about 4·fee_bps of the reserve | Low | Swaps sweep right after taking their fee, so nothing waits: once LP is enabled a swap takes the LP state (checked like every LP instruction) and refuses without it. Cost: 2,277 compute units a swap (13,284 against 11,007) | `swaps_sweep_so_lp_instructions_move_no_price`; the model checks after every step that no fees wait (`lp_tokens_keep_the_books`) and the VM matches it (`lp_tokens_match_the_model`) |
+| T-2 (L-2) | `enable_lp` is permissionless and irreversible and migrates every existing position; tags 2 and 3 refuse afterwards; the rent of positions made by staking stays locked. None of this was said where users would see it | Low | Stated in the spec, here, and on the pool page before the button | docs |
+| T-3 (I-1) | The app would send a buy that gets nothing (the completing fee-in-tokens buy may leave the buyer 0) | Info | The page refuses a buy whose tokens received is 0 | page |
+| T-4 (I-2) | The app closed the wallet's wrapped-SOL account after a SOL trade even if the wallet already had one, unwrapping SOL it held there; the verified badge was cached by commit alone; a comment in `ids.rt` described `source_hash()` wrongly | Info | The page leaves a wrapped-SOL account it didn't open alone, and says so; the badge is kept per commit and per the slots both programs were last deployed in, so any upgrade asks again; the comment says it holds the commit | page, comment |
+| T-5 (I-3) | The upgrade-authority risk should be restated for v3 | Info | Restated under the trust model below | docs |
+
 ## Trust model and known limitations
 
+* **The upgrade authority can change everything.** Both v3 programs are
+  upgradeable, and one key (the deployer's, on devnet) can replace their
+  code at any time: every invariant here holds only for the code that is
+  deployed. "Verify this program" and the badges check the deployed bytes
+  at the moment they run, not afterwards. A real deployment would put the
+  authority behind a multisig and a timelock, or make the programs
+  immutable.
 * **Partners set the terms.** A config is the partner's and fixed once
   created: fee schedule, shares, curve, supply, vesting and recipients.
   Creators choose a config; traders should read it (the app shows it).

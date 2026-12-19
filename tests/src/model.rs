@@ -688,6 +688,20 @@ impl Pool {
         lp.mark = self.acc;
     }
 
+    /// A buy on a pool with LP enabled: the swap then sweeps (third review, L-1).
+    pub fn buy_lp(&mut self, lp: &mut Lp, quote_in: u64, min_out: u64) -> Result<u64> {
+        let out = self.buy(quote_in, min_out)?;
+        self.sweep(lp);
+        Ok(out)
+    }
+
+    /// A sell on a pool with LP enabled: the swap then sweeps.
+    pub fn sell_lp(&mut self, lp: &mut Lp, base_in: u64, min_out: u64) -> Result<u64> {
+        let out = self.sell(base_in, min_out)?;
+        self.sweep(lp);
+        Ok(out)
+    }
+
     /// Fees unstaked LP would sweep now.
     pub fn unstaked_fees(&self, lp: &Lp) -> u64 {
         share_of(self.acc - lp.mark, self.shares - lp.staked)

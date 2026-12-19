@@ -12,7 +12,7 @@
 //!        system, token]
 //!   1 swap(side, amount_in, min_out)   side 0 buys base with quote, 1 sells base
 //!       [pool w, authority, base vault w, quote vault w, trader s, trader quote w,
-//!        trader base w, token]
+//!        trader base w, token, (LP state w, once LP is enabled)]
 //!   2 add_liquidity(max_quote, max_base, min_shares)
 //!       [pool w, position w, owner w s, owner quote w, owner base w,
 //!        base vault w, quote vault w, system, token]
@@ -490,7 +490,16 @@ fn open(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
 // ------------------------------------------------------------------- swap
 
 fn swap(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
-    if load_u64(input) != 8 {
+    // Once LP is enabled the swap takes the LP state, to sweep unstaked
+    // LP's share of its fee into the reserve at once (third review, L-1:
+    // fees left unswept until the next LP instruction moved the price
+    // there in one step, which a sandwich could take).
+    let lp_on = load_u8(account(input, 0) + ACC_DATA + POOL_LP_FLAG) != 0;
+    let mut want: u64 = 8;
+    if lp_on {
+        want = 9;
+    }
+    if load_u64(input) != want {
         return WRONG_ACCOUNT_COUNT;
     }
     if data_len != 32 {
@@ -507,6 +516,14 @@ fn swap(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     let e = check_pool(pool, authority, base_vault, quote_vault, token, program_id);
     if e != 0 {
         return e;
+    }
+    let mut state: u64 = 0;
+    if lp_on {
+        state = account(input, 8);
+        let e = check_lp(pool, state, 0, 0, program_id);
+        if e != 0 {
+            return e;
+        }
     }
     if !signer(trader) {
         return NOT_SIGNER;
@@ -545,6 +562,9 @@ fn swap(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
         p.quote = p.quote + net;
         p.base = p.base - out;
         take_fee(d, fee);
+        if lp_on {
+            sweep(d, state + ACC_DATA);
+        }
         if token_transfer(token, trader_quote, quote_vault, trader, amount, 0) != 0 {
             return CALL_FAILED;
         }
@@ -565,6 +585,9 @@ fn swap(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
         p.quote = p.quote - gross;
         p.base = p.base + amount;
         take_fee(d, fee);
+        if lp_on {
+            sweep(d, state + ACC_DATA);
+        }
         if token_transfer(token, trader_base, base_vault, trader, amount, 0) != 0 {
             return CALL_FAILED;
         }

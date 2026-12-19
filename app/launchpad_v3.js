@@ -543,12 +543,15 @@ export function vestTx(l, creator) {
   return new Transaction().add(createAtaIx(creator, creator, l.mint), claimVestingIx(l, creator, ata(creator, l.mint)));
 }
 
-export function swapTx(mint, quoteMint, trader, side, amount, minOut) {
+/** A pool swap; `lpEnabled` (decodePool's) adds the LP state the swap then needs. */
+export function swapTx(mint, quoteMint, trader, side, amount, minOut, lpEnabled = false) {
   const p = poolKeys(mint);
   const tx = new Transaction().add(createAtaIx(trader, trader, quoteMint), createAtaIx(trader, trader, mint));
   if (side === 0) addAll(tx, wrapIfNative(trader, quoteMint, amount));
-  tx.add(ix(POOL_PROGRAM_ID, [w(p.pool), r(p.authority), w(p.baseVault), w(p.quoteVault), rs(trader),
-    w(ata(trader, quoteMint)), w(ata(trader, mint)), r(TOKEN_PROGRAM_ID)], bytes(1, side, amount, minOut)));
+  const keys = [w(p.pool), r(p.authority), w(p.baseVault), w(p.quoteVault), rs(trader),
+    w(ata(trader, quoteMint)), w(ata(trader, mint)), r(TOKEN_PROGRAM_ID)];
+  if (lpEnabled) keys.push(w(p.lpState));
+  tx.add(ix(POOL_PROGRAM_ID, keys, bytes(1, side, amount, minOut)));
   if (quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(ata(trader, quoteMint), trader));
   return tx;
 }
