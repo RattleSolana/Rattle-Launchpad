@@ -1,19 +1,23 @@
 // The launchpad program's accounts, maths and transactions, shared by the
-// page and its tests. Mirrors programs/launchpad.rt.
+// page and its tests. Mirrors programs/launchpad.rt: every launch is a real
+// SPL token, minted to the buyer's associated token account on a buy and
+// burned on a sell.
 
 import {
   Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction,
 } from "@solana/web3.js";
 import { Buffer } from "buffer";
 
-export const PROGRAM_ID = new PublicKey("GXtVJ9CzVojhKpSB62B769VNFcbyxSyEp6gXbKrPoQc7");
-export const CONFIG = new PublicKey("CnSA1dHQToL4vCEwwc8n8RYVfJCP6SuY8geMBxZDiNhW");
+export const PROGRAM_ID = new PublicKey("H2kFhnUoupgexVgoF2qNBJjovqxwGzdAWLA1QU8FeGCH");
+export const CONFIG = new PublicKey("4yourJMcPGT12Xym2TS4iwFBdrkxmQByjvYveyMcrNSg");
 export const CONFIG_SIZE = 96;
-export const CURVE_SIZE = 240;
-export const POSITION_SIZE = 80;
+export const CURVE_SIZE = 280;
+export const MINT_SIZE = 82;
+export const TOKEN_PROGRAM_ID = new PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+export const ATA_PROGRAM_ID = new PublicKey("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+export const DECIMALS = 6;
 const CONFIG_MAGIC = 0x4749_464e_4f43_5452n;
-const CURVE_MAGIC = 0x4556_5255_4345_5452n;
-const POSITION_MAGIC = 0x4e4f_4954_4953_4f50n;
+const CURVE_MAGIC = 0x3256_5255_4345_5452n;
 
 /** What the page offers by default when launching. */
 export const DEFAULTS = {
@@ -30,10 +34,12 @@ export const ERRORS = {
   1: "unknown instruction", 2: "wrong number of accounts", 3: "duplicate account",
   4: "account not owned by the program", 5: "missing signature", 6: "account not writable",
   7: "bad instruction data", 8: "already initialized", 9: "wrong account type",
-  10: "position belongs to another curve", 11: "not your account", 12: "amount is zero",
+  11: "not your account", 12: "amount is zero",
   13: "price moved past your slippage limit", 14: "sold out: this launch graduated",
   15: "not enough tokens", 16: "SOL accounting mismatch", 17: "account too small",
-  18: "launch settings out of bounds", 19: "wrong config",
+  18: "launch settings out of bounds", 19: "wrong config", 20: "wrong system or token program",
+  21: "wrong program address", 22: "token account or mint of another launch",
+  23: "a call to another program failed",
 };
 
 // ------------------------------------------------------------- encoding
@@ -82,17 +88,19 @@ export function decodeCurve(data) {
     raisedSol: u64(data, 216),
     startVirtualSol: u64(data, 224),
     startVirtualTokens: u64(data, 232),
+    mint: new PublicKey(data.slice(240, 272)),
   };
 }
 
-export function decodePosition(data) {
-  if (data.length < POSITION_SIZE || u64(data, 0) !== POSITION_MAGIC) return null;
-  return {
-    balance: u64(data, 8),
-    curve: new PublicKey(data.slice(16, 48)),
-    owner: new PublicKey(data.slice(48, 80)),
-  };
-}
+// ------------------------------------------------------------- addresses
+
+/** The launch's SPL mint: the program address for ("mint", curve). */
+export const mintOf = (curve) => PublicKey.findProgramAddressSync([Buffer.from("mint"), curve.toBuffer()], PROGRAM_ID)[0];
+/** The mint's authority: the program address for ("authority", curve). */
+export const authorityOf = (curve) => PublicKey.findProgramAddressSync([Buffer.from("authority"), curve.toBuffer()], PROGRAM_ID)[0];
+/** `owner`'s associated token account for `mint`. */
+export const tokenAccountOf = (owner, mint) =>
+  PublicKey.findProgramAddressSync([owner.toBuffer(), TOKEN_PROGRAM_ID.toBuffer(), mint.toBuffer()], ATA_PROGRAM_ID)[0];
 
 // --------------------------------------------------------------- maths
 
@@ -111,7 +119,11 @@ export function sniperBps(c, slot) {
 /** The whole fee rate at `slot`, in bps. */
 export const feeBps = (c, slot) => c.creatorBps + c.platformBps + sniperBps(c, slot);
 
-/** What `solIn` lamports buy at `slot`: { tokensOut, net, fee, refund }, or null. */
+/**
+ * What at most `solIn` lamports buy at `slot`: { tokensOut, net, fee, paid,
+ * refund }, or null. `paid` is what leaves the wallet; `refund` is the part
+ * of `solIn` not spent because the sale sells out.
+ */
 export function quoteBuy(c, solIn, slot) {
   if (c.graduated || c.realTokens === 0n || solIn <= 0n) return null;
   const rate = feeBps(c, slot);
@@ -126,7 +138,7 @@ export function quoteBuy(c, solIn, slot) {
     if (net + fee > solIn) return null;
     refund = solIn - net - fee;
   }
-  return tokensOut === 0n ? null : { tokensOut, net, fee, refund };
+  return tokensOut === 0n ? null : { tokensOut, net, fee, paid: net + fee, refund };
 }
 
 /** What selling `tokens` pays at `slot`: { solOut, gross, fee }, or null. */
@@ -170,19 +182,16 @@ export async function fetchCurve(conn, key) {
   return c && { key, lamports: info.lamports, ...c };
 }
 
-export async function findPosition(conn, curve, owner) {
-  const accounts = await conn.getProgramAccounts(PROGRAM_ID, {
-    filters: [
-      { dataSize: POSITION_SIZE },
-      { memcmp: { offset: 16, bytes: curve.toBase58() } },
-      { memcmp: { offset: 48, bytes: owner.toBase58() } },
-    ],
-  });
-  for (const { pubkey, account } of accounts) {
-    const p = decodePosition(account.data);
-    if (p) return { key: pubkey, ...p };
-  }
-  return null;
+/** `owner`'s balance of the launch's token, read from their SPL token account. */
+export async function tokenBalance(conn, curve, owner) {
+  const info = await conn.getAccountInfo(tokenAccountOf(owner, mintOf(curve)));
+  return info && info.owner.equals(TOKEN_PROGRAM_ID) && info.data.length >= 72 ? u64(info.data, 64) : 0n;
+}
+
+/** The launch's mint supply: every token bought and not sold back. */
+export async function tokenSupply(conn, curve) {
+  const info = await conn.getAccountInfo(mintOf(curve));
+  return info ? u64(info.data, 36) : 0n;
 }
 
 // -------------------------------------------------------- transactions
@@ -222,49 +231,65 @@ export function updateConfigTx(admin, platformBps, maxCreatorBps, recipient, con
   return { tx: new Transaction().add(ix([w(config), r(admin, true)], configData(1, platformBps, maxCreatorBps, recipient))), signers: [] };
 }
 
-/** Launches a token: { tx, signers, curve }. */
+/** Launches a token, creating its SPL mint: { tx, signers, curve, mint }. */
 export async function launchTx(conn, creator, name, params = {}) {
   const p = { ...DEFAULTS, ...params };
   const bytes = new TextEncoder().encode(name);
   if (bytes.length === 0 || bytes.length > 32) throw new Error("a name is 1 to 32 bytes");
   const { kp, create } = await newProgramAccount(conn, creator, CURVE_SIZE);
-  const data = new Uint8Array(88);
+  const mintLamports = await conn.getMinimumBalanceForRentExemption(MINT_SIZE);
+  const data = new Uint8Array(96);
   data.set(words(2));
   data.set(bytes, 8);
-  data.set(words(p.virtualSol, p.virtualTokens, p.forSale, p.creatorBps, p.sniperBps).slice(0), 40);
-  new DataView(data.buffer).setBigUint64(80, BigInt(p.sniperSlots), true);
-  const tx = new Transaction().add(create, ix([w(kp.publicKey, true), r(CONFIG), r(creator, true)], data));
-  return { tx, signers: [kp], curve: kp.publicKey };
+  data.set(words(p.virtualSol, p.virtualTokens, p.forSale, p.creatorBps, p.sniperBps, p.sniperSlots, mintLamports), 40);
+  const curve = kp.publicKey;
+  const mint = mintOf(curve);
+  const tx = new Transaction().add(create, ix([
+    w(curve, true), r(CONFIG), w(creator, true), w(mint), r(authorityOf(curve)),
+    r(SystemProgram.programId), r(TOKEN_PROGRAM_ID),
+  ], data));
+  return { tx, signers: [kp], curve, mint };
 }
 
-/** Buys with `solIn` lamports, opening a position first if needed. */
-export async function buyTx(conn, user, curve, solIn, minTokensOut, position) {
-  const tx = new Transaction();
-  const signers = [];
-  let positionKey = position;
-  if (!positionKey) {
-    const { kp, create } = await newProgramAccount(conn, user, POSITION_SIZE);
-    tx.add(create, ix([w(kp.publicKey, true), r(curve), r(user, true)], words(3)));
-    signers.push(kp);
-    positionKey = kp.publicKey;
-  }
-  tx.add(
-    SystemProgram.transfer({ fromPubkey: user, toPubkey: curve, lamports: solIn }),
-    ix([w(curve), w(positionKey), w(user, true)], words(4, minTokensOut)),
+/** Creates `owner`'s associated token account for `mint` if it doesn't exist yet. */
+export function createTokenAccountIx(payer, owner, mint) {
+  return new TransactionInstruction({
+    programId: ATA_PROGRAM_ID,
+    keys: [w(payer, true), w(tokenAccountOf(owner, mint)), r(owner), r(mint), r(SystemProgram.programId), r(TOKEN_PROGRAM_ID)],
+    data: Buffer.from([1]), // CreateIdempotent
+  });
+}
+
+/**
+ * Buys with at most `solIn` lamports: the program takes the SOL with a
+ * system transfer and mints the tokens to the buyer's token account, which
+ * this creates first if needed.
+ */
+export function buyTx(user, curve, solIn, minTokensOut) {
+  const mint = mintOf(curve);
+  const tx = new Transaction().add(
+    createTokenAccountIx(user, user, mint),
+    ix([
+      w(curve), w(user, true), w(tokenAccountOf(user, mint)), w(mint), r(authorityOf(curve)),
+      r(SystemProgram.programId), r(TOKEN_PROGRAM_ID),
+    ], words(3, solIn, minTokensOut)),
   );
-  return { tx, signers, position: positionKey };
+  return { tx, signers: [] };
 }
 
-export function sellTx(user, curve, position, tokens, minSolOut) {
-  return { tx: new Transaction().add(ix([w(curve), w(position), w(user, true)], words(5, tokens, minSolOut))), signers: [] };
+/** Sells `tokens` back to the curve; the program burns them from the seller's token account. */
+export function sellTx(user, curve, tokens, minSolOut) {
+  const mint = mintOf(curve);
+  const keys = [w(curve), w(user, true), w(tokenAccountOf(user, mint)), w(mint), r(TOKEN_PROGRAM_ID)];
+  return { tx: new Transaction().add(ix(keys, words(4, tokens, minSolOut))), signers: [] };
 }
 
 export function claimCreatorFeesTx(creator, curve) {
-  return { tx: new Transaction().add(ix([w(curve), w(creator, true)], words(6))), signers: [] };
+  return { tx: new Transaction().add(ix([w(curve), w(creator, true)], words(5))), signers: [] };
 }
 
 export function claimPlatformFeesTx(recipient, curve, config = CONFIG) {
-  return { tx: new Transaction().add(ix([w(curve), r(config), w(recipient, true)], words(7))), signers: [] };
+  return { tx: new Transaction().add(ix([w(curve), r(config), w(recipient, true)], words(6))), signers: [] };
 }
 
 /** The program's error message in a failed transaction's error, if any. */

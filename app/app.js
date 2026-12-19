@@ -13,7 +13,7 @@ let wallet = null; // the wallet's provider, once connected
 let config = null;
 let slot = 0n; // the cluster's slot, refreshed with the page
 let open = null; // the curve shown in the dialog
-let position = null; // the wallet's position on it
+let held = 0n; // the wallet's balance of its token, from its SPL token account
 let side = "buy";
 
 $("program-link").href = explorer("address", lp.PROGRAM_ID.toBase58());
@@ -243,8 +243,8 @@ async function showDetail(key) {
   $("d-sol").textContent = sol(c.realSol);
   $("d-fee").textContent = pct(lp.feeBps(c, slot));
   drawChart(c);
-  position = wallet ? await lp.findPosition(conn, c.key, wallet.publicKey) : null;
-  $("holding").textContent = wallet ? `You hold ${tokens(position?.balance ?? 0n)} tokens.` : "Connect a wallet to trade.";
+  held = wallet ? await lp.tokenBalance(conn, c.key, wallet.publicKey) : 0n;
+  $("holding").textContent = wallet ? `You hold ${tokens(held)} tokens (SPL mint ${c.mint.toBase58()}).` : "Connect a wallet to trade.";
   $("d-cfees").textContent = sol(c.creatorFees);
   $("d-cterms").textContent = `(${pct(c.creatorBps)} of every trade)`;
   $("d-pfees").textContent = sol(c.platformFees);
@@ -278,9 +278,9 @@ function currentQuote() {
   if (side === "buy") {
     if (open.graduated) return { amount, error: "This launch graduated: buys are closed." };
     const q = lp.quoteBuy(open, amount, slot);
-    return q && { amount, out: q.tokensOut, min: lp.withSlippage(q.tokensOut), refund: q.refund, fee: q.fee };
+    return q && { amount, out: q.tokensOut, min: lp.withSlippage(q.tokensOut), unspent: q.refund, fee: q.fee };
   }
-  if (amount > (position?.balance ?? 0n)) return { amount, error: "You don't hold that many tokens." };
+  if (amount > held) return { amount, error: "You don't hold that many tokens." };
   const q = lp.quoteSell(open, amount, slot);
   return q && { amount, out: q.solOut, min: lp.withSlippage(q.solOut), fee: q.fee };
 }
@@ -293,7 +293,7 @@ function updateQuote() {
   } else if (q.error) {
     el.textContent = q.error;
   } else if (side === "buy") {
-    el.textContent = `≈ ${tokens(q.out)} tokens (at least ${tokens(q.min)}); fee ${sol(q.fee)}${q.refund > 0n ? `; ${sol(q.refund)} refunded as the sale sells out` : ""}`;
+    el.textContent = `≈ ${tokens(q.out)} tokens (at least ${tokens(q.min)}); fee ${sol(q.fee)}${q.unspent > 0n ? `; the sale sells out, so ${sol(q.unspent)} of it stays in your wallet` : ""}`;
   } else {
     el.textContent = `≈ ${sol(q.out)} (at least ${sol(q.min)}); fee ${sol(q.fee)}`;
   }
@@ -305,10 +305,9 @@ async function trade() {
   if (!q || q.error || !wallet) return;
   $("trade").disabled = true;
   if (side === "buy") {
-    const built = await lp.buyTx(conn, wallet.publicKey, open.key, q.amount, q.min, position?.key);
-    await send(built, `Buy ${open.name}`);
+    await send(lp.buyTx(wallet.publicKey, open.key, q.amount, q.min), `Buy ${open.name}`);
   } else {
-    await send(lp.sellTx(wallet.publicKey, open.key, position.key, q.amount, q.min), `Sell ${open.name}`);
+    await send(lp.sellTx(wallet.publicKey, open.key, q.amount, q.min), `Sell ${open.name}`);
   }
   $("amount").value = "";
   await showDetail(open.key);

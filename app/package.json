@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "devnet": "node test/devnet.mjs",
+    "devnet:v1": "node test/devnet_v1.mjs",
     "serve": "python3 -m http.server 8080"
   },
   "devDependencies": {
