@@ -1,0 +1,78 @@
+name: e2e on a local validator
+
+# The whole v3 run (app/test/local_v3.sh, npm run e2e:local) through the
+# page in headless Chrome, against solana-test-validator: no devnet SOL
+# and no secrets. It takes a while (a release build, then the run), so it
+# runs on pushes to main and by hand, not on pull requests.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-local-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Agave's release tarball, pinned by its sha256 (sBPF v3 programs need 4.x).
+  AGAVE_VERSION: v4.5.0
+  AGAVE_SHA256: cac2dbc6ac279d0742baa5750d6ce09fded5fbac18409afce862ff97b56ceb5f
+
+jobs:
+  e2e-local:
+    name: Every part of the page, on a local validator
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the script builds the programs at a commit on main
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Agave ${{ env.AGAVE_VERSION }} (checked against its sha256)
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/agave.tar.bz2" \
+            "https://github.com/anza-xyz/agave/releases/download/$AGAVE_VERSION/solana-release-x86_64-unknown-linux-gnu.tar.bz2"
+          echo "$AGAVE_SHA256  $RUNNER_TEMP/agave.tar.bz2" | sha256sum -c -
+          tar -xjf "$RUNNER_TEMP/agave.tar.bz2" -C "$RUNNER_TEMP"
+          rm "$RUNNER_TEMP/agave.tar.bz2"
+          echo "$RUNNER_TEMP/solana-release/bin" >> "$GITHUB_PATH"
+      - run: solana-test-validator --version
+      - name: Cache the fixtures (programs and accounts read from devnet and mainnet)
+        uses: actions/cache@v4
+        with:
+          path: tests/fixtures
+          key: fixtures-${{ hashFiles('tests/fetch-fixtures.sh') }}
+      - name: Fetch the fixtures if the cache had none
+        run: '[ -f tests/fixtures/raydium_cpmm.so ] || tests/fetch-fixtures.sh'
+      - name: Cache cargo's registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ hashFiles('tests/Cargo.lock') }}
+      - name: Install the page's test dependencies
+        working-directory: app
+        run: npm ci
+      - name: npm run e2e:local
+        working-directory: app
+        shell: bash # -o pipefail: the run's status, not tee's
+        env:
+          CHROME: /usr/bin/google-chrome
+          SHOTS: ${{ runner.temp }}/shots
+        run: |
+          mkdir -p "$SHOTS"
+          npm run -s e2e:local 2>&1 | tee "$SHOTS/e2e-local.log"
+      - name: Keep the log and screenshots of a failed run
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-local
+          path: ${{ runner.temp }}/shots
+          retention-days: 7

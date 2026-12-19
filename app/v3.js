@@ -23,9 +23,18 @@ addEventListener("unhandledrejection", (e) => {
     toast("The RPC is busy (rate-limited): the numbers here may be a moment old. Reopen the launch to refresh.", null, true);
   }
 });
-const RPC = params.get("rpc") ?? "https://api.devnet.solana.com";
+const DEVNET_RPC = "https://api.devnet.solana.com";
+const RPC = params.get("rpc") ?? DEVNET_RPC;
+/** The test scripts' state file (their quote token and config): ?state=<name>.json in this folder, for a local validator. */
+const STATE = /^[\w-]+\.json$/.test(params.get("state") ?? "") ? params.get("state") : "devnet_v3.json";
 /** A referrer from a link (?ref=<wallet>): they get the config's referral share of fees. */
 const REF = (() => { try { return params.get("ref") ? new PublicKey(params.get("ref")) : null; } catch { return null; } })();
+/** The query parameters a launch's link keeps: the referrer, and a non-default RPC and state file. */
+const kept = () => [
+  REF ? `ref=${REF.toBase58()}` : "",
+  params.get("rpc") ? `rpc=${encodeURIComponent(RPC)}` : "",
+  params.get("state") ? `state=${encodeURIComponent(STATE)}` : "",
+].filter(Boolean);
 
 async function retryingFetch(url, init) {
   for (let i = 0; ; i++) {
@@ -37,7 +46,7 @@ async function retryingFetch(url, init) {
 }
 const conn = new Connection(RPC, { commitment: "confirmed", fetch: retryingFetch, disableRetryOnRateLimit: true });
 const $ = (id) => document.getElementById(id);
-const explorer = (kind, id) => `https://explorer.solana.com/${kind}/${id}?cluster=devnet`;
+const explorer = (kind, id) => `https://explorer.solana.com/${kind}/${id}?${RPC === DEVNET_RPC ? "cluster=devnet" : `cluster=custom&customUrl=${encodeURIComponent(RPC)}`}`;
 
 let wallet = null;
 let configs = []; // decoded configs, with .quote = { decimals, symbol }
@@ -49,6 +58,8 @@ let side = "buy";
 let mode = "in";
 
 $("program-link").href = explorer("address", v3.PROGRAM_ID.toBase58());
+// Another RPC (a local validator, ?rpc=): say so, not devnet.
+if (RPC !== DEVNET_RPC) $("cluster-pill").textContent = `v3 · ${/^https?:\/\/(127\.0\.0\.1|localhost)[:/]/.test(RPC) ? "local" : new URL(RPC).host}`;
 
 // ----------------------------------------------------------------- format
 
@@ -162,6 +173,9 @@ async function send(tx, what, signers = []) {
     const { blockhash, lastValidBlockHeight } = await patient(() => conn.getLatestBlockhash());
     tx.feePayer = wallet.publicKey;
     tx.recentBlockhash = blockhash;
+    // The compute limit from a simulation, and the priority fee chosen in the
+    // header (capped at v3.PRIORITY_CAP_LAMPORTS), before anything signs.
+    const fee = await patient(() => v3.setPriority(conn, tx, $("priority").value));
     if (signers.length) tx.partialSign(...signers);
     const signed = await wallet.signTransaction(tx);
     sig = await patient(() => conn.sendRawTransaction(signed.serialize()));
@@ -170,7 +184,8 @@ async function send(tx, what, signers = []) {
     const status = await patient(() => conn.getSignatureStatus(sig));
     if (status.value?.err) throw new Error(JSON.stringify(status.value.err));
     if (status.value?.slot) landed = Math.max(landed, status.value.slot);
-    toast(`${what}: done.${kept ? " Your wrapped-SOL account was already open, so it stays open (unwrap it in your wallet when you like)." : ""}`, explorer("tx", sig));
+    const feeNote = fee.lamports > 0n ? ` Priority fee ${(Number(fee.lamports) / 1e9).toFixed(6)} SOL.` : "";
+    toast(`${what}: done.${feeNote}${kept ? " Your wrapped-SOL account was already open, so it stays open (unwrap it in your wallet when you like)." : ""}`, explorer("tx", sig));
     // The transaction landed: a refresh the RPC refuses (a rate limit) mustn't report it as failed.
     await showBalance().catch(() => {});
     return sig;
@@ -193,12 +208,15 @@ async function quoteInfo(mint) {
 }
 
 async function loadConfigs() {
-  configs = await v3.fetchConfigs(conn);
-  const known = await fetch("devnet_v3.json").then((r) => (r.ok ? r.json() : {})).catch(() => ({}));
-  for (const c of configs) {
+  // Filled in full before it replaces the list: the forms read configs (and
+  // their option indexes) while this awaits.
+  const fresh = await v3.fetchConfigs(conn);
+  const known = await fetch(STATE).then((r) => (r.ok ? r.json() : {})).catch(() => ({}));
+  for (const c of fresh) {
     c.quote = await quoteInfo(c.quoteMint);
     if (known.quoteMint && c.quoteMint.toBase58() === known.quoteMint) c.quote.symbol = "tUSDC";
   }
+  configs = fresh;
   const sel = $("config");
   sel.textContent = "";
   for (const [i, c] of configs.entries()) {
@@ -536,7 +554,9 @@ async function showDetailNow(address) {
   $("d-mcap").textContent = p === null ? "…" : priceText(c, p * (Number(c.totalSupply) / 10 ** Number(c.tokenDecimals)));
   $("d-raised").textContent = quoteText(c, curve.state === 2 ? c.threshold : curve.reserve);
   $("d-sold").textContent = `${((Number(curve.sold) / Number(c.saleAmount)) * 100).toFixed(1)}%`;
-  $("d-fee").textContent = curve.state === 0 ? pct(v3.rate(c, curve, slot)) : c.graduateCpmm ? "Raydium CPMM" : `pool ${pct(c.poolFeeBps)}`;
+  $("d-fee").textContent = curve.state === 0 ? pct(v3.rate(c, curve, slot))
+    : !c.graduateCpmm ? `pool ${pct(c.poolFeeBps)}`
+    : curve.state === 1 || v3.inCpmm(c, curve) ? "Raydium CPMM" : `pool ${pct(v3.FALLBACK_POOL_FEE_BPS)}`; // after the fallback: pool v3
   open.trades = null;
   showChart(open);
   loadHolders(open);
@@ -566,7 +586,7 @@ async function showDetailNow(address) {
   updateQuote();
   showStaking(open).catch((e) => toast(`Holder rewards: ${explain(e)}`, null, true));
   if (!$("detail").open) $("detail").showModal();
-  history.replaceState(null, "", `?curve=${address.toBase58()}${REF ? `&ref=${REF.toBase58()}` : ""}${params.get("rpc") ? `&rpc=${encodeURIComponent(RPC)}` : ""}`);
+  history.replaceState(null, "", `?${[`curve=${address.toBase58()}`, ...kept()].join("&")}`);
 }
 
 // The token page's chart: the curve, or the trades read from the program's log.
@@ -732,11 +752,21 @@ async function refreshWalletNow() {
   o.quoteBal = c.quoteMint.equals(v3.NATIVE_MINT) && me ? BigInt(await conn.getBalance(me)) : quoteBal;
   o.baseBal = baseBal;
   if (open !== o) return;
-  $("holding").textContent = me ? `You hold ${tokenText(c, baseBal)} ${open.symbol} and ${quoteText(c, open.quoteBal)}.` : "Connect a wallet to trade.";
+  if (me) $("holding").textContent = `You hold ${tokenText(c, baseBal)} ${open.symbol} and ${quoteText(c, open.quoteBal)}.`;
+  // The header's button is behind this dialog (a launch's link opens it first): connect from here too.
+  else $("holding").replaceChildren(Object.assign(document.createElement("button"), { id: "detail-connect", className: "linkish", textContent: "Connect a wallet", onclick: () => $("connect").onclick() }), " to trade.");
   $("graduate").hidden = !(me && curve.state === 1);
   $("graduate").textContent = c.graduateCpmm ? "Graduate into Raydium CPMM" : "Graduate into its pool";
   $("graduate-cost").hidden = !(me && curve.state === 1 && c.graduateCpmm);
   if (me && curve.state === 1 && c.graduateCpmm) showCpmmCost(o).catch(() => {});
+  // Sold out a day ago and not graduated into CPMM: anyone may graduate it
+  // into pool v3 instead (SPEC-v3, Graduation to Raydium CPMM).
+  $("graduate-fallback").hidden = true;
+  if (me && curve.state === 1 && c.graduateCpmm) {
+    patient(() => conn.getSlot("confirmed")).then((slot) => {
+      if (open === o) $("graduate-fallback").hidden = !v3.cpmmFallbackOpen(curve, slot);
+    }).catch(() => {});
+  }
   showCpmm(o);
   $("mode-out").hidden = curve.state === 2; // the pool swaps exact in
 
@@ -826,8 +856,17 @@ $("close").onclick = () => $("detail").close();
 $("detail").addEventListener("close", () => {
   open = null;
   if (!$("view-dashboard").hidden) loadDashboard();
-  history.replaceState(null, "", location.pathname + (REF || params.get("rpc") ? `?${[REF ? `ref=${REF.toBase58()}` : "", params.get("rpc") ? `rpc=${encodeURIComponent(RPC)}` : ""].filter(Boolean).join("&")}` : ""));
+  history.replaceState(null, "", location.pathname + (kept().length ? `?${kept().join("&")}` : ""));
 });
+
+// The priority level, remembered between visits.
+try {
+  const saved = localStorage.getItem("priority");
+  if (["off", "normal", "fast"].includes(saved)) $("priority").value = saved;
+} catch {}
+$("priority").onchange = () => {
+  try { localStorage.setItem("priority", $("priority").value); } catch {}
+};
 
 $("verify").onclick = async () => {
   const commit = v3.sourceCommit(open.curve);
@@ -966,14 +1005,14 @@ async function showCpmmCost(o) {
   if (open !== o || !a) return;
   const fee = v3.cpmmCreatePoolFee(a.data);
   o.cpmmFee = fee;
-  $("graduate-cost").textContent = `Graduating creates the pool on Raydium's CPMM. Whoever graduates pays its create-pool fee, ${sol(fee)} SOL, and about 0.016 SOL of rent for its accounts, and gets nothing back for it: the platform or the creator is expected to. (The transaction lends ${sol(fee + v3.CPMM_RENT_ALLOWANCE)} SOL and gives back what CPMM doesn't use.) If nobody graduates it within about a day, anyone can graduate it into this launchpad's own pool instead, with its liquidity locked.`;
+  $("graduate-cost").textContent = `Graduating creates the pool on Raydium's CPMM. Whoever graduates pays its create-pool fee, ${sol(fee)} SOL, and about 0.042 SOL of rent for its accounts (the pool, its observations, LP mint and vaults, and the locked LP's account), and gets nothing back for it: the platform or the creator is expected to. (The transaction lends ${sol(fee + v3.CPMM_RENT_ALLOWANCE)} SOL and gives back what CPMM doesn't use.) If nobody graduates it within about a day, anyone can graduate it into this launchpad's own pool instead, with its liquidity locked.`;
 }
 const sol = (lamports) => (Number(lamports) / 1e9).toLocaleString("en-US", { maximumFractionDigits: 4 });
 
 /** A CPMM launch's pool, once graduated: a link to it, and the creator fee anyone may collect into the curve. */
 function showCpmm(o) {
   const c = o.config, curve = o.curve;
-  const shown = c.graduateCpmm && curve.state === 2;
+  const shown = v3.inCpmm(c, curve); // not after the fallback into pool v3
   $("cpmm-box").hidden = !shown;
   if (!shown) return;
   $("cpmm-link").href = v3.raydiumPoolUrl(curve.pool);
@@ -989,6 +1028,15 @@ $("cpmm-collect").onclick = async () => {
   // when it owes nothing); otherwise collect from CPMM.
   const held = (await Promise.all([o.keys.mint, o.config.quoteMint].map((m) => patient(() => v3.fetchBalance(conn, o.keys.authority, m))))).some((n) => n > 0n);
   if (await send(v3.claimCpmmFeesTx(o.keys, o.config, wallet.publicKey, held), `Collect pool fees for ${o.name}`)) await reshow(o);
+};
+
+$("graduate-fallback").onclick = async () => {
+  const o = open;
+  if (!o) return;
+  if (await send(v3.graduateTx(o.keys, o.config, wallet.publicKey), `Graduate ${o.name} into this launchpad's pool`)) {
+    await loadLaunches();
+    await reshow(o);
+  }
 };
 
 $("graduate").onclick = async () => {
@@ -1620,8 +1668,9 @@ function applyTemplate() {
   F("mig-creator").value = bpsText(t.migrationCreatorBps);
   F("lp-creator").value = bpsText(t.lpCreatorBps);
   F("pool-fee").value = bpsText(t.poolFeeBps);
-  F("graduate").value = t.cpmm ? (t.cpmm.burnLp ? "cpmm-burn" : "cpmm") : "own";
-  F("pool-fee").disabled = !!t.cpmm;
+  // A config read from the chain says graduateCpmm and burnLp (DEFAULT_TERMS: neither).
+  F("graduate").value = t.graduateCpmm ? (t.burnLp ? "cpmm-burn" : "cpmm") : "own";
+  F("pool-fee").disabled = !!t.graduateCpmm;
   F("vest").value = whole(t.vestAmount, td);
   F("cliff").value = String(t.vestCliff);
   F("duration").value = String(t.vestDuration);

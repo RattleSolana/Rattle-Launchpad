@@ -19,7 +19,8 @@ import {
 import * as v3 from "../launchpad_v3.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const statePath = join(here, "..", "devnet_v3.json");
+// STATE=<file>.json (in app/) keeps another cluster's state apart (test/local_v3.sh).
+const statePath = join(here, "..", process.env.STATE ?? "devnet_v3.json");
 const payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(process.env.KEYPAIR, "utf8"))));
 const me = payer.publicKey;
 
@@ -31,7 +32,7 @@ async function retryingFetch(url, init) {
   }
 }
 const conn = new Connection(process.env.RPC ?? "https://api.devnet.solana.com", { commitment: "confirmed", fetch: retryingFetch });
-const link = (sig) => `https://explorer.solana.com/tx/${sig}?cluster=devnet`;
+const link = (sig) => (process.env.RPC ? sig : `https://explorer.solana.com/tx/${sig}?cluster=devnet`);
 const links = [];
 
 async function send(what, tx, ...extra) {

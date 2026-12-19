@@ -23,6 +23,16 @@ import puppeteer from "puppeteer-core";
 
 export const WIDTHS = [[1400, 1000, "desktop"], [375, 812, "mobile"]];
 
+// RPC=<url> and STATE=<file>.json (in app/) point the checks, and the page
+// they open, at another cluster: test/local_v3.sh sets them for a local
+// validator. Without them: devnet and devnet_v3.json.
+export const RPC = process.env.RPC ?? "https://api.devnet.solana.com";
+export const STATE = process.env.STATE ?? "devnet_v3.json";
+/** The query the page needs for them ("" on devnet), to append after a "&". */
+export const pageQuery = () => [process.env.RPC ? `rpc=${encodeURIComponent(RPC)}` : "", process.env.STATE ? `state=${encodeURIComponent(STATE)}` : ""].filter(Boolean).join("&");
+const amp = () => (pageQuery() ? `&${pageQuery()}` : "");
+export const readState = () => JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", STATE), "utf8"));
+
 /** Loads `url` at each width; throws on any overflow. Returns the screenshot paths. */
 export async function checkLayout(browser, url, shots = process.env.SHOTS ?? tmpdir()) {
   const paths = [];
@@ -31,7 +41,8 @@ export async function checkLayout(browser, url, shots = process.env.SHOTS ?? tmp
     try {
       await page.setViewport({ width, height });
       await page.goto(url, { waitUntil: "networkidle2", timeout: 120_000 });
-      await page.waitForFunction(() => document.querySelectorAll(".token").length >= 8, { timeout: 120_000 });
+      // Three worst-case cards a config, and at least one real launch (a local validator has one config).
+      await page.waitForFunction(() => document.querySelectorAll(".token").length >= 4 && document.getElementById("launch-count").textContent !== "", { timeout: 120_000 });
       await new Promise((r) => setTimeout(r, 1_500)); // images
       const problems = await page.evaluate(() => {
         const out = [];
@@ -70,8 +81,8 @@ export async function checkLayout(browser, url, shots = process.env.SHOTS ?? tmp
  */
 export async function checkPlatformLayout(browser, base, shots = process.env.SHOTS ?? tmpdir()) {
   const { Connection, PublicKey } = await import("@solana/web3.js");
-  const state = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "devnet_v3.json"), "utf8"));
-  const conn = new Connection("https://api.devnet.solana.com", "confirmed");
+  const state = readState();
+  const conn = new Connection(RPC, "confirmed");
   const info = await conn.getAccountInfo(new PublicKey(state.config));
   const partner = new PublicKey(info.data.slice(8, 40)).toBase58();
   const paths = [];
@@ -79,7 +90,7 @@ export async function checkPlatformLayout(browser, base, shots = process.env.SHO
     const page = await browser.newPage();
     try {
       await page.setViewport({ width, height });
-      await page.goto(`${base}/v3.html?view=platform&layout-test&partner=${partner}`, { waitUntil: "networkidle2", timeout: 120_000 });
+      await page.goto(`${base}/v3.html?view=platform&layout-test&partner=${partner}${amp()}`, { waitUntil: "networkidle2", timeout: 120_000 });
       await page.waitForFunction(() => document.querySelectorAll(".plat-config .plat-launch").length >= 2, { timeout: 120_000 });
       await page.waitForFunction(() => document.querySelectorAll("#cfg-curve path").length >= 1, { timeout: 60_000 });
       // Open the folded parts, so they are checked too.
@@ -118,13 +129,13 @@ export async function checkPlatformLayout(browser, base, shots = process.env.SHO
  * runs past it or the window.
  */
 export async function checkTokenPageLayout(browser, base, shots = process.env.SHOTS ?? tmpdir()) {
-  const state = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "devnet_v3.json"), "utf8"));
+  const state = readState();
   const paths = [];
   for (const [width, height, name] of WIDTHS) {
     const page = await browser.newPage();
     try {
       await page.setViewport({ width, height });
-      await page.goto(`${base}/v3.html?layout-test&curve=${state.lastCurve}`, { waitUntil: "networkidle2", timeout: 120_000 });
+      await page.goto(`${base}/v3.html?layout-test&curve=${state.lastCurve}${amp()}`, { waitUntil: "networkidle2", timeout: 120_000 });
       await page.waitForFunction(() => document.getElementById("detail").open && !document.getElementById("stake-box").hidden
         && /tokens/.test(document.getElementById("s-mine").textContent), { timeout: 120_000 });
       const problems = await page.evaluate(() => {
@@ -161,7 +172,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const browser = await puppeteer.launch({ executablePath: chrome, headless: true, args: ["--no-sandbox"], timeout: 120_000, userDataDir: process.env.CHROME_PROFILE });
   let failed = false;
   try {
-    await checkLayout(browser, `http://localhost:${port}/v3.html?layout-test`);
+    await checkLayout(browser, `http://localhost:${port}/v3.html?layout-test${amp()}`);
     await checkPlatformLayout(browser, `http://localhost:${port}`);
     await checkTokenPageLayout(browser, `http://localhost:${port}`);
     console.log("ok: no overflow, desktop and mobile: cards, platform console, token page");

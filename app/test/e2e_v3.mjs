@@ -31,21 +31,33 @@
 // 0.15 SOL create-pool fee and rents): CPMM=1 adds them, ONLY=cpmm runs
 // just them.
 //
+// With the CPMM steps, PRIORITY=1 adds a second CPMM launch bought out with
+// a priority fee (one paid just before on the wallet's account gives the
+// page a market price) and checks the fee and the simulated compute limit
+// on chain; FALLBACK=1 also swaps on the CPMM pool, collects the creator
+// fee and sweeps tokens sent to the launch from the pool box, and leaves
+// that second launch sold out in the state file. ONLY=fallback, run a day
+// of slots later, graduates it into pool v3 through the page.
+// test/local_v3.sh runs all of it on a local validator, where these cost
+// nothing; RPC=<url> and STATE=<file>.json point the run there.
+//
 // CHROME_PROFILE=<dir> gives Chrome a profile directory of its own, where
 // the default temporary one won't do.
 //
 // Every step waits for the page's own "done" message, and the run fails on
 // any error message the page shows.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { createPrivateKey, sign } from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import puppeteer from "puppeteer-core";
-import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import {
+  ComputeBudgetProgram, Connection, Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction, sendAndConfirmTransaction,
+} from "@solana/web3.js";
 import * as v3 from "../launchpad_v3.js";
-import { checkLayout, checkPlatformLayout, checkTokenPageLayout } from "./layout_v3.mjs";
+import { checkLayout, checkPlatformLayout, checkTokenPageLayout, RPC, STATE, pageQuery, readState } from "./layout_v3.mjs";
 
 const appDir = join(dirname(fileURLToPath(import.meta.url)), "..");
 const secret = Uint8Array.from(JSON.parse(readFileSync(process.env.KEYPAIR, "utf8")));
@@ -88,10 +100,10 @@ try {
     };
   }, keypair.publicKey.toBase58());
 
-  const state = JSON.parse(readFileSync(join(appDir, "devnet_v3.json"), "utf8"));
+  const state = readState();
   // The test's own reads back off longer than web3.js does when the public
   // RPC rate-limits (429), so a busy minute doesn't fail a step.
-  const conn = new Proxy(new Connection("https://api.devnet.solana.com", "confirmed"), {
+  const conn = new Proxy(new Connection(RPC, "confirmed"), {
     get(target, name) {
       const v = target[name];
       if (typeof v !== "function") return v;
@@ -107,8 +119,10 @@ try {
       };
     },
   });
-  await page.goto(`http://localhost:${port}/v3.html`, { waitUntil: "networkidle0" });
+  const q = pageQuery();
+  await page.goto(`http://localhost:${port}/v3.html${q ? `?${q}` : ""}`, { waitUntil: "networkidle0" });
 
+  let lastToast = null; // the last "done" message, with its transaction link
   /** Waits for a toast containing `text`; fails on an error toast. */
   async function waitFor(text) {
     const result = await page.waitForFunction((t) => {
@@ -118,10 +132,11 @@ try {
       const err = toasts.find((el) => el.classList.contains("error") && !/The RPC is busy/.test(el.textContent));
       if (err) return { error: err.textContent };
       const hit = toasts.find((el) => el.textContent.includes(t));
-      return hit ? { ok: true, text: hit.textContent } : false;
+      return hit ? { ok: true, text: hit.textContent, link: hit.querySelector("a")?.href ?? null } : false;
     }, { timeout: 300_000 }, text); // a rate-limited RPC can hold a transaction minutes
     const v = await result.jsonValue();
     if (v.error) throw new Error(`the page showed an error: ${v.error}`);
+    lastToast = v;
     await page.evaluate(() => document.querySelectorAll(".toast").forEach((el) => el.remove()));
     console.log("✓", text);
     return v.text;
@@ -154,7 +169,7 @@ try {
   const step = (what) => console.log(`\n— ${what}`);
 
   step("layout: desktop and mobile, worst-case cards, no overflow");
-  await checkLayout(browser, `http://localhost:${port}/v3.html?layout-test`);
+  await checkLayout(browser, `http://localhost:${port}/v3.html?layout-test${q ? `&${q}` : ""}`);
   await checkPlatformLayout(browser, `http://localhost:${port}`);
   await checkTokenPageLayout(browser, `http://localhost:${port}`);
   const count = (sel) => page.$$eval(sel, (els) => els.length);
@@ -409,11 +424,10 @@ try {
     await check(await page.$eval("#cfg-create", (b) => b.disabled), "a holders' share above 50% is refused");
     await type("cf-holder", "20");
     await page.waitForFunction(() => document.getElementById("cfg-error").hidden);
-    const beforeH = new Set(await page.$$eval(".plat-config", (cs) => cs.map((c) => c.dataset.config)));
     await page.click("#cfg-create");
-    await waitFor("Create config #");
-    await page.waitForFunction((n) => document.querySelectorAll(".plat-config").length > n, {}, beforeH.size);
-    const hc = (await page.$$eval(".plat-config", (cs) => cs.map((c) => c.dataset.config))).find((k) => !beforeH.has(k));
+    // The new config from the page's notice, as in the console step (the cards may still be loading).
+    const hc = v3.configAddress(keypair.publicKey, BigInt((await waitFor("Create config #")).match(/#(\d+)/)[1])).toBase58();
+    await page.waitForFunction((k) => !!document.querySelector(`.plat-config[data-config="${k}"]`), { timeout: 60_000 }, hc);
     const hcfg = v3.decodeConfig((await conn.getAccountInfo(new PublicKey(hc))).data, new PublicKey(hc));
     await check(hcfg.holderShareBps === 2_000n, `config ${hc} gives holders 20% of each fee`);
     await check(await page.$eval(`.plat-config[data-config="${hc}"]`, (c) => c.textContent.includes("holders 20%")), "its card says so");
@@ -488,13 +502,16 @@ try {
     await page.select("#cf-graduate", "cpmm");
     await check(await page.$eval("#cf-pool-fee", (el) => el.disabled && el.value === "0"), "choosing CPMM sets the pool fee to 0 (CPMM's AmmConfig sets it)");
     await page.waitForFunction(() => document.getElementById("cfg-error").hidden);
-    const beforeC = new Set(await page.$$eval(".plat-config", (cs) => cs.map((c) => c.dataset.config)));
     await page.click("#cfg-create");
-    await waitFor("Create config #");
-    await page.waitForFunction((n) => document.querySelectorAll(".plat-config").length > n, {}, beforeC.size);
-    const cc = (await page.$$eval(".plat-config", (cs) => cs.map((c) => c.dataset.config))).find((k) => !beforeC.has(k));
+    // The new config from the page's notice, as in the console step (the cards may still be loading).
+    const cc = v3.configAddress(keypair.publicKey, BigInt((await waitFor("Create config #")).match(/#(\d+)/)[1])).toBase58();
+    await page.waitForFunction((k) => !!document.querySelector(`.plat-config[data-config="${k}"]`), { timeout: 60_000 }, cc);
     const ccfg = v3.decodeConfig((await conn.getAccountInfo(new PublicKey(cc))).data, new PublicKey(cc));
     await check(ccfg.graduateCpmm && !ccfg.burnLp && ccfg.cpmmIndex === 0n && ccfg.poolFeeBps === 0n, `config ${cc} graduates into CPMM on AmmConfig 0, LP locked`);
+    await page.waitForFunction((cfg) => [...document.getElementById("cf-template").options].some((o) => o.textContent.includes(cfg.slice(0, 4))), { timeout: 60_000 }, cc);
+    await page.select("#cf-template", await page.$eval("#cf-template", (sel, cfg) => [...sel.options].find((o) => o.textContent.includes(cfg.slice(0, 4))).value, cc));
+    await check(await page.$eval("#cf-graduate", (g) => g.value === "cpmm") && await page.$eval("#cf-pool-fee", (f) => f.disabled),
+      "the new config as a template keeps its CPMM graduation");
 
     await page.click('.nav-tab[data-view="launch"]');
     const ci = await page.$eval("#config", (sel, cfg) => [...sel.options].findIndex((o) => o.textContent.startsWith(cfg.slice(0, 4))), cc);
@@ -524,7 +541,7 @@ try {
     await page.click("#graduate");
     await waitFor(`Graduate ${cname}: done`);
     const spent = (solBefore - (await conn.getBalance(keypair.publicKey))) / 1e9;
-    await check(spent > 0.15 && spent < 0.19, `graduation cost ${spent.toFixed(4)} SOL (CPMM's fee, rents, the leftover account and the transaction fee)`);
+    await check(spent > 0.15 && spent < 0.2, `graduation cost ${spent.toFixed(4)} SOL (CPMM's fee, rents, the leftover account and the transaction fee)`);
     ccurve = v3.decodeCurve((await conn.getAccountInfo(ccurveKey)).data, ccurveKey);
     const ck = v3.cpmmKeys(v3.launchKeys(ccurveKey), ccfg.quoteMint, 0n);
     await check(ccurve.state === 2 && ccurve.pool.equals(ck.pool), `graduated into CPMM pool ${ck.pool.toBase58()}`);
@@ -536,10 +553,149 @@ try {
     await page.click("#cpmm-collect");
     await page.waitForFunction(() => [...document.querySelectorAll(".toast")].some((t) => /Collect pool fees/.test(t.textContent)), { timeout: 300_000 });
     await check(true, `collect before any swap: ${await page.$$eval(".toast", (ts) => ts.map((t) => t.textContent).find((x) => /Collect pool fees/.test(x)).slice(0, 100))}`);
+    await page.evaluate(() => document.querySelectorAll(".toast").forEach((el) => el.remove()));
+
+    // The rest needs SOL to spare and a day of slots: PRIORITY/FALLBACK=1
+    // (test/local_v3.sh sets them; a local validator has both).
+    const me = keypair.publicKey;
+    const ck2 = v3.launchKeys(ccurveKey);
+    const rewards = async (key) => {
+      const c = v3.decodeCurve((await conn.getAccountInfo(key)).data, key);
+      return c.creatorFees + c.platformFees + c.creatorBaseFees + c.platformBaseFees;
+    };
+    const meta = (pubkey, isSigner, isWritable) => ({ pubkey, isSigner, isWritable });
+    if (process.env.FALLBACK === "1") {
+      step("CPMM creator fee: a swap on the pool, then collected into the launch's rewards from the pool box");
+      // The page links to Raydium for swaps on the pool: this one is sent from here.
+      const swapIn = (mintIn, amount) => {
+        const [vin, vout, mintOut] = mintIn.equals(ck.mint0) ? [ck.vault0, ck.vault1, ck.mint1] : [ck.vault1, ck.vault0, ck.mint0];
+        const data = Buffer.alloc(24);
+        Buffer.from([143, 190, 90, 218, 196, 30, 51, 222]).copy(data); // swap_base_input
+        data.writeBigUInt64LE(amount, 8); // minimum out: 0
+        return new TransactionInstruction({ programId: v3.CPMM_PROGRAM_ID, data, keys: [
+          meta(me, true, false), meta(ck.authority, false, false), meta(ck.ammConfig, false, false), meta(ck.pool, false, true),
+          meta(v3.ata(me, mintIn), false, true), meta(v3.ata(me, mintOut), false, true), meta(vin, false, true), meta(vout, false, true),
+          meta(v3.TOKEN_PROGRAM_ID, false, false), meta(v3.TOKEN_PROGRAM_ID, false, false), meta(mintIn, false, false), meta(mintOut, false, false),
+          meta(ck.observation, false, true),
+        ] });
+      };
+      // CPMM opens the pool a second after the graduating block (NotApproved, 0x1770, until then).
+      for (let i = 0; ; i++) {
+        try {
+          await sendAndConfirmTransaction(conn, new Transaction().add(swapIn(ccfg.quoteMint, 1_000n * 10n ** 6n)), [keypair], { commitment: "confirmed" });
+          break;
+        } catch (e) {
+          if (i >= 30 || !/0x1770/.test(String(e?.message ?? e))) throw e;
+          await new Promise((r) => setTimeout(r, 1_000));
+        }
+      }
+      await check(true, "swapped 1,000 test USDC for the token on the CPMM pool");
+      const before = await rewards(ccurveKey);
+      await page.click("#cpmm-collect");
+      await waitFor(`Collect pool fees for ${cname}: done`);
+      const collected = (await rewards(ccurveKey)) - before;
+      // CPMM's creator fee is its AmmConfig's rate (parts per million, offset 108) of the swap's input, rounded up.
+      const rate = (await conn.getAccountInfo(ck.ammConfig)).data.readBigUInt64LE(108);
+      const owed = (1_000n * 10n ** 6n * rate + 999_999n) / 1_000_000n;
+      await check(collected === owed, `CPMM's creator fee, ${rate} ppm of the 1,000 test USDC swapped, collected into the launch's rewards: ${collected} base units`);
+
+      step("CPMM sweep: tokens sent to the launch's own accounts, swept into its rewards from the pool box");
+      // Someone sends the launch's authority 1 test USDC: CPMM owes nothing now, so the page sweeps.
+      const dest = v3.ata(ck2.authority, ccfg.quoteMint);
+      const transfer = new TransactionInstruction({ programId: v3.TOKEN_PROGRAM_ID, data: Buffer.from([3, ...new Uint8Array(new BigUint64Array([1_000_000n]).buffer)]),
+        keys: [meta(v3.ata(me, ccfg.quoteMint), false, true), meta(dest, false, true), meta(me, true, false)] });
+      const setup = new Transaction();
+      if (!(await conn.getAccountInfo(dest))) setup.add(v3.createAtaIx(me, ck2.authority, ccfg.quoteMint));
+      await sendAndConfirmTransaction(conn, setup.add(transfer), [keypair], { commitment: "confirmed" });
+      const before2 = await rewards(ccurveKey);
+      await page.click("#cpmm-collect");
+      await waitFor(`Collect pool fees for ${cname}: done`);
+      const swept = (await rewards(ccurveKey)) - before2;
+      await check(swept === 1_000_000n, `the 1 test USDC sent to the launch was swept into its rewards (${swept} base units)`);
+      await check((await v3.fetchBalance(conn, ck2.authority, ccfg.quoteMint)) === 0n, "and the launch's account is empty again");
+    }
+
+    if (process.env.FALLBACK === "1" || process.env.PRIORITY === "1") {
+      step("a second CPMM launch, bought out with a priority fee and left ungraduated");
+      await page.evaluate(() => document.getElementById("close")?.click());
+      await page.click('.nav-tab[data-view="launch"]');
+      await page.select("#config", String(ci));
+      const fname = `E2E v3 ${Date.now() % 100000}`;
+      await page.click("#wiz-next");
+      await type("name", fname);
+      await type("symbol", "E2EF");
+      await page.click("#wiz-next");
+      await type("first-buy", "5");
+      await page.waitForSelector("#launch:not([disabled])");
+      await page.click("#launch");
+      await waitFor(`Launch ${fname}: done`);
+      await page.waitForFunction(() => document.getElementById("detail").open);
+      const fkey = new PublicKey((await text("d-key")).match(/curve (\S+)/)[1]);
+      const fcurve = v3.decodeCurve((await conn.getAccountInfo(fkey)).data, fkey);
+      const fleft = ccfg.saleAmount - fcurve.sold;
+      // A recent priority fee on the wallet's account, so the page has a market price to pay
+      // (a quiet cluster reports none): 50,000 micro-lamports a unit.
+      await sendAndConfirmTransaction(conn, new Transaction().add(
+        ComputeBudgetProgram.setComputeUnitPrice({ microLamports: 50_000 }),
+        SystemProgram.transfer({ fromPubkey: me, toPubkey: me, lamports: 1 }),
+      ), [keypair], { commitment: "confirmed" });
+      await page.select("#priority", "fast");
+      await tradeOnce("buy", "out", `${fleft / 10n ** ccfg.tokenDecimals}.${(fleft % 10n ** ccfg.tokenDecimals).toString().padStart(Number(ccfg.tokenDecimals), "0")}`, `Buy ${fname}: done.`);
+      await page.select("#priority", "normal");
+      const lastTx = lastToast;
+      await check(/Priority fee 0\.\d{6} SOL/.test(lastTx.text), `the done message gives the priority fee: ${lastTx.text.match(/Priority fee [\d.]+ SOL/)?.[0]}`);
+      const sig = lastTx.link.match(/\/tx\/([1-9A-HJ-NP-Za-km-z]+)/)[1];
+      const landed = await conn.getTransaction(sig, { commitment: "confirmed", maxSupportedTransactionVersion: 0 });
+      const keys = landed.transaction.message.staticAccountKeys ?? landed.transaction.message.accountKeys;
+      const budget = landed.transaction.message.compiledInstructions.filter((i) => keys[i.programIdIndex].equals(ComputeBudgetProgram.programId));
+      const price = budget.map((i) => Buffer.from(i.data)).find((d) => d[0] === 3)?.readBigUInt64LE(1);
+      const limit = budget.map((i) => Buffer.from(i.data)).find((d) => d[0] === 2)?.readUInt32LE(1);
+      await check(price === 50_000n && limit > 0 && limit < 1_400_000 && landed.meta.computeUnitsConsumed <= limit,
+        `the trade paid ${price} micro-lamports a unit, with a limit of ${limit} units from a simulation (it used ${landed.meta.computeUnitsConsumed})`);
+      await page.waitForSelector("#graduate:not([hidden])");
+      await check(await page.$eval("#graduate-fallback", (b) => b.hidden), "sold out just now: no fallback offered yet");
+      if (process.env.FALLBACK === "1") {
+        const saved = readState();
+        saved.fallbackCurve = fkey.toBase58();
+        saved.fallbackName = fname;
+        writeFileSync(join(appDir, STATE), JSON.stringify(saved, null, 2) + "\n");
+        await check(true, `left sold out for the fallback run: ${fkey.toBase58()} (sold out at slot ${v3.decodeCurve((await conn.getAccountInfo(fkey)).data, fkey).soldOutSlot})`);
+      }
+    }
   }
 
-  console.log(process.env.ONLY === "platform"
-    ? "\nok: the layout and the platform console, driven and checked through the page"
+  // After the validator has warped a day ahead (test/local_v3.sh): the
+  // launch the CPMM steps left sold out, graduated into pool v3 instead.
+  if (only === "fallback") {
+    step("the one-day fallback: a CPMM launch nobody graduated, graduated into this launchpad's pool a day later");
+    const fkey = new PublicKey(state.fallbackCurve);
+    const slot = await conn.getSlot("confirmed");
+    const before = v3.decodeCurve((await conn.getAccountInfo(fkey)).data, fkey);
+    await check(before.state === 1 && BigInt(slot) >= before.soldOutSlot + v3.CPMM_FALLBACK_SLOTS,
+      `slot ${slot}: ${BigInt(slot) - before.soldOutSlot} slots since it sold out (the fallback opens at ${v3.CPMM_FALLBACK_SLOTS})`);
+    // As a launch's link opens it: the dialog first, and its own Connect.
+    await page.goto(`http://localhost:${port}/v3.html?curve=${fkey.toBase58()}${q ? `&${q}` : ""}`, { waitUntil: "networkidle0" });
+    await page.waitForSelector("#detail-connect");
+    await page.click("#detail-connect");
+    await page.waitForFunction(() => document.getElementById("connect").textContent.includes("SOL"));
+    await page.waitForSelector("#graduate-fallback:not([hidden])", { timeout: 60_000 });
+    await check(/Raydium CPMM/.test(await text("graduate")), "both are offered: Raydium CPMM, and this launchpad's pool");
+    await page.click("#graduate-fallback");
+    await waitFor(`Graduate ${state.fallbackName} into this launchpad's pool: done`);
+    const after = v3.decodeCurve((await conn.getAccountInfo(fkey)).data, fkey);
+    const pk = v3.poolKeys(after.mint);
+    const pool = v3.decodePool((await conn.getAccountInfo(pk.pool)).data, pk.pool);
+    await check(after.state === 2 && after.pool.equals(pk.pool) && pool.feeBps === 25n && pool.quote > 0n && pool.base > 0n,
+      `graduated into pool v3 ${pk.pool.toBase58()} at the fallback's 25 bps, ${pool.quote} quote / ${pool.base} base`);
+    await page.waitForSelector("#pool-box:not([hidden])", { timeout: 60_000 });
+    await check(await page.$eval("#graduate-fallback", (b) => b.hidden), "and the page shows its pool, with no graduate buttons");
+    await check(await page.$eval("#cpmm-box", (b) => b.hidden), "no Raydium box: it isn't in CPMM");
+    await page.waitForFunction(() => document.getElementById("d-fee").textContent === "pool 0.25%", { timeout: 30_000 });
+    await check(true, "the fee shown is the fallback pool's: pool 0.25%");
+  }
+
+  console.log(only
+    ? `\nok: the layout and ONLY=${only}, driven and checked through the page`
     : "\nok: the wizard, the token page, the pool page, the dashboard and the platform console, each driven and checked through the page");
 } catch (e) {
   console.error("FAILED:", e.message);

@@ -15,14 +15,19 @@
 </head>
 <body>
 <header class="bar">
-  <div class="brand"><span class="mark">◆</span> Rattle Launchpad <span class="pill">v3 · devnet</span></div>
+  <div class="brand"><span class="mark">◆</span> Rattle Launchpad <span class="pill" id="cluster-pill">v3 · devnet</span></div>
   <nav class="nav" aria-label="Sections">
     <button class="nav-tab active" data-view="explore">Explore</button>
     <button class="nav-tab" data-view="launch">Launch</button>
     <button class="nav-tab" data-view="dashboard">Dashboard</button>
     <button class="nav-tab" data-view="platform">Platform</button>
   </nav>
-  <div><a href="index.html" class="btn ghost">v2</a> <button id="connect" class="btn">Connect wallet</button></div>
+  <div class="bar-end">
+    <label class="prio" title="A priority fee helps a transaction land when blocks are busy. Normal pays the median fee recently paid to write the same accounts, Fast the 75th percentile; never more than 0.001 SOL a transaction. Each transaction's compute limit is set from a simulation of it.">Priority
+      <select id="priority"><option value="off">Off</option><option value="normal" selected>Normal</option><option value="fast">Fast</option></select>
+    </label>
+    <a href="index.html" class="btn ghost">v2</a> <button id="connect" class="btn">Connect wallet</button>
+  </div>
 </header>
 
 <main>
@@ -288,6 +293,7 @@
       <button id="trade" class="btn primary" disabled>Buy</button>
       <p class="muted" id="holding"></p>
       <button id="graduate" class="btn" hidden>Graduate into its pool</button>
+      <button id="graduate-fallback" class="btn ghost" hidden>Graduate into this launchpad's pool instead</button>
       <p class="muted" id="graduate-cost" hidden></p>
     </div>
 

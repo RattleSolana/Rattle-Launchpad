@@ -36,16 +36,33 @@ These aren't done, and each one blocks a mainnet deploy:
    can't stand in. Mainnet's AmmConfig 0 has a creator fee of 500 per
    million (devnet's has 2,500). SPL Token, Token Metadata, Associated
    Token and the system program have the same ids on both clusters.
-3. **A first-deploy tool.** [`app/scripts/upgrade.mjs`](../app/scripts/upgrade.mjs)
-   only upgrades a program that already exists, and it is devnet only. The
-   Solana CLI's deploy couldn't parse these ELFs when it was tried.
-   `rattle deploy` builds a Rattle project, which this repository isn't.
-   A first deploy needs the loader's `DeployWithMaxDataLen` from a script
-   with a mainnet guard (an explicit flag, and the program address typed
-   back), run on devnet first.
-4. **Priority fees in the app.** The page doesn't set a compute-unit price
-   yet. On mainnet a transaction without one can wait or drop when blocks
-   are busy.
+3. *Done:* **a first-deploy tool.** [`app/scripts/deploy.mjs`](../app/scripts/deploy.mjs)
+   writes a buffer, creates the program account and deploys it with a
+   maximum length (`DeployWithMaxDataLen`) in one transaction, reads the
+   bytes back, and can hand the upgrade authority to a multisig's vault
+   (`--authority`), reading that back too. It prices every step from the
+   cluster's rent first (`DRY_RUN=1` stops there). On mainnet it refuses
+   without `--i-know-this-is-mainnet` and `CONFIRM=<program address>`.
+   [`app/test/deploy_local.sh`](../app/test/deploy_local.sh) tests it,
+   with `upgrade.mjs`, against a local `solana-test-validator` only. That
+   validator must be Agave 4.x: these programs are sBPF v3, which 3.1's
+   validator can't load ("sbpf_version ... not enabled"), even with
+   devnet's features cloned. Devnet and mainnet both have SIMD-0500
+   active (no new deploys of sBPF v0 to v2; mainnet since epoch 1111, read
+   on 2026-12-19), so v3 is what they deploy; devnet runs these programs.
+   The tool has not been run against devnet or mainnet.
+4. *Done:* **compute limits and priority fees in the page.** Before a
+   wallet signs, each transaction is simulated for the compute it uses
+   (the limit is that plus 15% and 10,000, at most 1,400,000; a failed
+   simulation keeps the limit the transaction had), and priced from
+   `getRecentPrioritizationFees` for the accounts it writes. The header's
+   Priority control picks Off, Normal (the median recent non-zero fee) or
+   Fast (the 75th percentile), and the page remembers it. The fee is
+   capped at 0.001 SOL a transaction, and the confirmation shows what it
+   cost. [`app/test/priority_v3.mjs`](../app/test/priority_v3.mjs) tests
+   the rules offline (in CI) and, given a local validator, a real
+   simulation and fee query. Before mainnet, decide whether the cap and
+   the levels suit the RPC provider's own fee estimates.
 5. **The platform's own keys** (see 3 below): created, held as described,
    and tried on devnet.
 
@@ -257,6 +274,24 @@ Be clear about this, to users and internally:
   lock is a trade between users' safety from the authority and the speed
   of a fix. A multisig can be set up with a shorter emergency path, which
   users must then trust as well; say so if it exists.
+- **An emergency pause is a choice the user could make; it isn't built.**
+  A trading halt held by a multisig (trades and graduations refused while
+  it is set; claims and withdrawals still open, or not) would let a bug
+  be contained in minutes instead of waiting out the time lock. The
+  trade-off:
+  - *Safety:* a live exploit can be stopped before the upgrade that fixes
+    it lands, and the time lock on upgrades can stay long.
+  - *Trust:* whoever holds the pause can freeze every launch at will, for
+    example in the middle of a sale, or selectively. Users must trust the
+    holders not to; "nothing can be paused" stops being true, and the
+    claims below change with it. A pause that also blocks claims or
+    withdrawals is a stronger power still.
+  - *Design questions if chosen:* who holds it (a separate, smaller
+    multisig than the upgrade authority, or the same); whether it can
+    only halt and never move funds; whether claims and withdrawals stay
+    open while halted; whether it expires on its own after a fixed time;
+    and stating all of it where users see it. It would be a program
+    change, with its own spec, model, tests and review.
 - **If the programs are immutable**, nothing can be fixed in place. The
   response is to warn users, take the configs off the page, and deploy new
   programs.

@@ -13,7 +13,8 @@
     "devnet:v3:base": "node test/devnet_v3_base.mjs",
     "layout:v3": "node test/layout_v3.mjs",
     "seed:v3": "node test/seed_demo_v3.mjs",
-    "devnet:v3:lp": "node test/devnet_v3_lp.mjs"
+    "devnet:v3:lp": "node test/devnet_v3_lp.mjs",
+    "e2e:local": "bash test/local_v3.sh"
   },
   "devDependencies": {
     "@solana/web3.js": "1.99.0",
