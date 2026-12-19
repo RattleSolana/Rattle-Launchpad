@@ -203,6 +203,18 @@ contracts in the source have not yet been checked by Rattle's prover. Both
 programs' upgrade authority is a single devnet key; it must become a
 multisig (or the programs immutable) before any mainnet use.
 
+### End-to-end test in a browser
+
+[`app/test/e2e.mjs`](app/test/e2e.mjs) drives the page in headless Chrome
+against devnet as a person would: connect a wallet, launch a token, buy, sell
+and claim the creator's fees, waiting for the page's own confirmations and
+failing on any error it shows. The wallet is a stand-in with the same
+interface as browser wallets, signing with a local keypair:
+
+```console
+cd app && npm install && KEYPAIR=devnet.json npm run e2e
+```
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).

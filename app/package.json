@@ -5,9 +5,11 @@
   "scripts": {
     "devnet": "node test/devnet.mjs",
     "devnet:v1": "node test/devnet_v1.mjs",
-    "serve": "python3 -m http.server 8080"
+    "serve": "python3 -m http.server 8080",
+    "e2e": "node test/e2e.mjs"
   },
   "devDependencies": {
-    "@solana/web3.js": "1.99.0"
+    "@solana/web3.js": "1.99.0",
+    "puppeteer-core": "^24.43.1"
   }
 }
