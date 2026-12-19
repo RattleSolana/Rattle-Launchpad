@@ -7,6 +7,7 @@
 import { Connection, PublicKey } from "@solana/web3.js";
 import * as v3 from "./launchpad_v3.js";
 import { sourcesAt, verify } from "./verify_v3.js";
+import * as charts from "./charts.js";
 
 const params = new URLSearchParams(location.search);
 const RPC = params.get("rpc") ?? "https://api.devnet.solana.com";
@@ -91,7 +92,8 @@ $("connect").onclick = async () => {
     await p.connect();
     wallet = p;
     await showBalance();
-    $("launch").disabled = !configs.length;
+    if (!$("view-launch").hidden) goStep(step);
+    if (!$("view-dashboard").hidden) loadDashboard();
     if (open) await showDetail(open.curve.address);
   } catch (e) {
     toast(`Wallet: ${e.message ?? e}`, null, true);
@@ -152,52 +154,137 @@ function showConfig() {
   const lines = [
     `Quote: ${c.quote.symbol} · supply ${tokenText(c, c.totalSupply)} (${c.tokenDecimals} decimals), ${tokenText(c, c.saleAmount)} for sale in ${c.segments.length} segment${c.segments.length > 1 ? "s" : ""}`,
     `Fee: ${c.feeMode === 0n ? pct(c.feeStartBps) : `${pct(c.feeStartBps)} falling ${v3.FEE_MODES[Number(c.feeMode)]}ly to ${pct(c.feeEndBps)} over ${c.feePeriod}${c.feeMode === 2n ? "-slot steps" : " slots"}`}${c.dynMaxBps > 0n ? `, plus up to ${pct(c.dynMaxBps)} when volatile` : ""}`,
-    `Of each fee: creator ${pct(c.creatorShareBps)}, referrer ${pct(c.referralShareBps)} of the rest, platform the remainder`,
+    `Of each fee: creator ${pct(c.creatorShareBps)}, ${c.referralShareBps > 0n ? `referrer ${pct(c.referralShareBps)} of the rest` : "no referrals"}, platform the remainder`,
     `Graduates at ${quoteText(c, c.threshold)}; migration fee ${pct(c.migrationFeeBps)}; locked liquidity ${pct(c.lpCreatorBps)} creator / ${pct(10_000n - c.lpCreatorBps)} platform; pool fee ${pct(c.poolFeeBps)}`,
     c.vestAmount > 0n ? `Creator vesting: ${tokenText(c, c.vestAmount)} tokens over ${c.vestDuration} slots after a ${c.vestCliff}-slot cliff, from graduation` : "No creator vesting",
     `Metadata: ${v3.POLICIES[Number(c.metadataPolicy)]}`,
   ];
   $("terms").replaceChildren(...lines.map((t) => Object.assign(document.createElement("div"), { textContent: t })));
   $("first-buy-label").textContent = `First buy (${c.quote.symbol})`;
-  drawCurve($("preview"), c, null);
+  $("meta-note").textContent = c.metadataPolicy === 0n
+    ? "This config makes metadata immutable: the name, symbol and URI are final."
+    : `After launch, the ${c.metadataPolicy === 1n ? "creator" : "platform"} can update the metadata.`;
+  $("preview-unit").textContent = `${c.quote.symbol} per token`;
+  const start = priceAt(c, 0n), end = priceAt(c, c.saleAmount);
+  const g = v3.graduation(c);
+  fact([
+    ["Starting price", priceText(c, start)],
+    ["Final price", priceText(c, end)],
+    ["Price rises", `${charts.compact(end / start)}×`],
+    ["Raises", quoteText(c, c.threshold)],
+    ["Into the pool", `${quoteText(c, g.poolQuote)} + ${tokenText(c, g.poolTokens)} tokens`],
+    ["Market cap at graduation", priceText(c, end * (Number(c.totalSupply) / 10 ** Number(c.tokenDecimals)))],
+  ]);
+  updatePreview();
 }
+
+function fact(rows) {
+  $("facts").replaceChildren(...rows.map(([k, v]) => {
+    const d = document.createElement("div");
+    d.append(Object.assign(document.createElement("span"), { textContent: k }), Object.assign(document.createElement("strong"), { textContent: v }));
+    return d;
+  }));
+}
+
+/** What the first buy would get at launch: the fee is the launch slot's. */
+function firstBuyQuote(c) {
+  const amount = parseAmount($("first-buy").value || "0", c.quote.decimals);
+  if (amount === null) return { error: "That isn't a number." };
+  if (amount === 0n) return null;
+  const fresh = { state: 0, sold: 0n, reserve: 0n, launchSlot: slot, vol: 0n, volSlot: slot };
+  const q = v3.quoteTrade(c, fresh, v3.KIND.buyExactIn, amount, 0n, slot, false);
+  return q.error ? { error: v3.ERRORS[q.error] } : q;
+}
+
+/** Redraws the wizard's chart, with the first buy filled in. */
+function updatePreview() {
+  const c = configs[Number($("config").value)];
+  if (!c) return;
+  const q = firstBuyQuote(c);
+  const buy = q && !q.error ? q : null;
+  drawCurve($("preview"), c, buy ? buy.tokens : null);
+  $("legend-buy").hidden = !buy;
+  const rows = [];
+  rows.push(["Config", short(c.address.toBase58())]);
+  rows.push(["Token", `${$("name").value.trim() || "—"} (${$("symbol").value.trim() || "—"})`]);
+  if (q?.error) rows.push(["First buy", `✗ ${q.error}`]);
+  else if (buy) {
+    rows.push(["First buy", `${tokenText(c, buy.tokens)} tokens for ${quoteText(c, buy.pays)}`]);
+    rows.push(["Of the sale", `${((Number(buy.tokens) / Number(c.saleAmount)) * 100).toFixed(2)}%, fee ${quoteText(c, buy.fee)} (${pct(buy.rate)})`]);
+  } else rows.push(["First buy", "none"]);
+  rows.push(["You also pay", "the rent for the launch's accounts, and the network fee, in SOL"]);
+  $("review").replaceChildren(...rows.map(([k, v]) => {
+    const d = Object.assign(document.createElement("div"), { className: "row" });
+    d.append(Object.assign(document.createElement("span"), { textContent: k }), Object.assign(document.createElement("b"), { textContent: v }));
+    return d;
+  }));
+}
+
 $("config").onchange = showConfig;
+$("first-buy").oninput = updatePreview;
+$("name").oninput = updatePreview;
+$("symbol").oninput = updatePreview;
+
+// ------------------------------------------------------------------ wizard
+
+let step = 1;
+function goStep(n) {
+  if (n >= 2 && !configs.length) return toast("There's no platform config to launch on yet.", null, true);
+  if (n >= 3 && (!$("name").value.trim() || !$("symbol").value.trim())) {
+    goStep(2);
+    return toast("A name and a symbol, please.", null, true);
+  }
+  step = n;
+  document.querySelectorAll(".pane").forEach((p) => (p.hidden = Number(p.dataset.pane) !== n));
+  document.querySelectorAll(".step").forEach((s) => {
+    s.classList.toggle("active", Number(s.dataset.step) === n);
+    s.classList.toggle("done", Number(s.dataset.step) < n);
+  });
+  $("wiz-back").hidden = n === 1;
+  $("wiz-next").hidden = n === 3;
+  $("launch").hidden = n !== 3;
+  $("launch").disabled = !wallet || !configs.length;
+  $("launch").textContent = wallet ? "Launch" : "Connect a wallet to launch";
+  updatePreview();
+}
+$("wiz-next").onclick = () => goStep(step + 1);
+$("wiz-back").onclick = () => goStep(step - 1);
+document.querySelectorAll(".step").forEach((s) => (s.onclick = () => goStep(Number(s.dataset.step))));
+
+// ------------------------------------------------------------------- views
+
+function showView(name) {
+  document.querySelectorAll(".view").forEach((v) => (v.hidden = v.id !== `view-${name}`));
+  document.querySelectorAll(".nav-tab").forEach((t) => t.classList.toggle("active", t.dataset.view === name));
+  if (name === "dashboard") loadDashboard();
+  if (name === "launch") goStep(step);
+}
+document.querySelectorAll(".nav-tab").forEach((t) => (t.onclick = () => showView(t.dataset.view)));
+
+/** The marginal price at `s` tokens sold, in whole quote per whole token. */
+function priceAt(c, s) {
+  const at = s < c.saleAmount ? s : c.saleAmount - 1n;
+  return v3.priceFloat(c, at) * 10 ** Number(c.tokenDecimals - c.quote.decimals);
+}
+const priceText = (c, p) => `${charts.compact(p)} ${c.quote.symbol}`;
 
 /** Price along the curve, with the sold part filled when `sold` is given. */
 function drawCurve(svg, c, sold) {
-  const W = 600, H = Number(svg.viewBox.baseVal.height), n = 120;
-  const pts = [];
-  for (let i = 0; i <= n; i++) {
-    const s = (c.saleAmount * BigInt(i)) / BigInt(n);
-    pts.push([s, Number(v3.price(c, s))]);
+  const n = 160;
+  const points = [];
+  for (let i = 0; i <= n; i++) points.push([i / n, priceAt(c, (c.saleAmount * BigInt(i)) / BigInt(n))]);
+  // The exact sold point, so even a small fill shows where it ends.
+  if (sold !== null && sold > 0n && sold < c.saleAmount) {
+    points.push([Number(sold) / Number(c.saleAmount), priceAt(c, sold)]);
+    points.sort((x, y) => x[0] - y[0]);
   }
-  const max = Math.max(...pts.map((p) => p[1])) || 1;
-  const xy = ([s, p]) => [(Number(s) / Number(c.saleAmount)) * (W - 20) + 10, H - 10 - (p / max) * (H - 30)];
-  const line = pts.map((p, i) => `${i ? "L" : "M"}${xy(p).map((v) => v.toFixed(1)).join(",")}`).join(" ");
-  const ns = "http://www.w3.org/2000/svg";
-  svg.textContent = "";
-  if (sold !== null) {
-    const upTo = pts.filter((p) => p[0] <= sold);
-    if (upTo.length > 1) {
-      const fill = document.createElementNS(ns, "path");
-      const end = xy(upTo[upTo.length - 1]);
-      fill.setAttribute("d", `${upTo.map((p, i) => `${i ? "L" : "M"}${xy(p).join(",")}`).join(" ")} L${end[0]},${H - 10} L10,${H - 10} Z`);
-      fill.setAttribute("fill", "rgba(126,224,168,.18)");
-      svg.append(fill);
-    }
-  }
-  for (const g of c.segments.slice(0, -1)) {
-    const x = (Number(g.end) / Number(c.saleAmount)) * (W - 20) + 10;
-    const mark = document.createElementNS(ns, "line");
-    Object.entries({ x1: x, x2: x, y1: 10, y2: H - 10, stroke: "#262b33", "stroke-dasharray": "3 4" }).forEach(([k, v]) => mark.setAttribute(k, v));
-    svg.append(mark);
-  }
-  const path = document.createElementNS(ns, "path");
-  path.setAttribute("d", line);
-  path.setAttribute("fill", "none");
-  path.setAttribute("stroke", "#7ee0a8");
-  path.setAttribute("stroke-width", "2");
-  svg.append(path);
+  charts.drawCurve(svg, {
+    points,
+    marks: c.segments.slice(0, -1).map((g) => Number(g.end) / Number(c.saleAmount)),
+    sold: sold === null ? null : Number(sold) / Number(c.saleAmount),
+    unit: `${c.quote.symbol} per token`,
+    end: `graduates at ${quoteText(c, c.threshold)}`,
+  });
 }
 
 // ---------------------------------------------------------------- launches
@@ -215,30 +302,52 @@ async function loadLaunches() {
     $("grid").textContent = `Couldn't load launches: ${e.message}`;
     return;
   }
+  renderGrid();
+}
+
+let filter = "all";
+document.querySelectorAll(".chip[data-filter]").forEach((ch) => (ch.onclick = () => {
+  filter = ch.dataset.filter;
+  document.querySelectorAll(".chip[data-filter]").forEach((x) => x.classList.toggle("active", x === ch));
+  renderGrid();
+}));
+
+function card(l) {
+  const c = l.config;
+  const b = document.createElement("button");
+  b.className = "token";
+  const top = Object.assign(document.createElement("div"), { className: "token-top" });
+  const h = document.createElement("h3");
+  h.textContent = `${l.name} `;
+  h.append(Object.assign(document.createElement("span"), { className: "muted", textContent: l.symbol }));
+  top.append(h, Object.assign(document.createElement("span"), { className: `badge state-${l.curve.state}`, textContent: v3.STATES[l.curve.state] }));
+  const row = (k, v) => {
+    const d = Object.assign(document.createElement("div"), { className: "row" });
+    d.append(Object.assign(document.createElement("span"), { textContent: k }), Object.assign(document.createElement("b"), { textContent: v }));
+    return d;
+  };
+  const done = l.curve.state > 0;
+  const raised = done ? c.threshold : l.curve.reserve;
+  const progress = Object.assign(document.createElement("div"), { className: "progress" });
+  const bar = document.createElement("i");
+  bar.style.width = `${Math.min(100, (Number(raised) / Number(c.threshold)) * 100)}%`;
+  progress.append(bar);
+  const p = priceAt(c, l.curve.sold);
+  b.append(top,
+    row("Price", priceText(c, p)),
+    row("Raised", `${quoteText(c, raised)} of ${units(c.threshold, c.quote.decimals, 0)}`),
+    progress);
+  b.onclick = () => showDetail(l.curve.address);
+  return b;
+}
+
+function renderGrid() {
   const grid = $("grid");
   grid.textContent = "";
-  if (!launches.length) grid.append(Object.assign(document.createElement("p"), { className: "muted", textContent: "No launches yet." }));
-  for (const l of launches) {
-    const c = l.config;
-    const b = document.createElement("button");
-    b.className = "token";
-    const h = document.createElement("h3");
-    h.textContent = `${l.name} `;
-    const sym = Object.assign(document.createElement("span"), { className: "muted", textContent: l.symbol });
-    h.append(sym);
-    const row = (k, v) => {
-      const d = Object.assign(document.createElement("div"), { className: "row" });
-      d.append(Object.assign(document.createElement("span"), { textContent: k }), Object.assign(document.createElement("b"), { textContent: v }));
-      return d;
-    };
-    const progress = Object.assign(document.createElement("div"), { className: "progress" });
-    const bar = document.createElement("i");
-    bar.style.width = `${(Number(l.curve.sold) / Number(c.saleAmount)) * 100}%`;
-    progress.append(bar);
-    b.append(h, row("Raised", quoteText(c, l.curve.reserve)), row("State", v3.STATES[l.curve.state]), progress);
-    b.onclick = () => showDetail(l.curve.address);
-    grid.append(b);
-  }
+  const shown = launches.filter((l) => filter === "all" || String(l.curve.state) === filter || (filter === "0" && l.curve.state === 1));
+  $("launch-count").textContent = launches.length ? `· ${launches.length}` : "";
+  if (!shown.length) grid.append(Object.assign(document.createElement("p"), { className: "muted", textContent: launches.length ? "None here." : "No launches yet." }));
+  for (const l of shown) grid.append(card(l));
 }
 
 $("refresh").onclick = loadLaunches;
@@ -255,6 +364,9 @@ $("launch").onclick = async () => {
   const sig = await send(built.tx, `Launch ${name}`, [built.curve]);
   $("launch").disabled = false;
   if (sig) {
+    $("name").value = ""; $("symbol").value = ""; $("uri").value = ""; $("first-buy").value = "0";
+    step = 1;
+    showView("explore");
     await loadLaunches();
     await showDetail(built.curve.publicKey);
   }
@@ -276,27 +388,130 @@ async function showDetail(address) {
   $("d-badge").textContent = "";
   $("d-badge").append(Object.assign(document.createElement("span"), { className: `badge${curve.state === 2 ? " grad" : ""}`, textContent: v3.STATES[curve.state] }));
   $("d-key").textContent = `curve ${address.toBase58()} · mint ${keys.mint.toBase58()}`;
-  const p = Number(v3.price(c, curve.sold < c.saleAmount ? curve.sold : c.saleAmount - 1n)) / 65536;
-  $("d-price").textContent = `${(p * 10 ** Number(c.tokenDecimals - c.quote.decimals)).toPrecision(4)} ${c.quote.symbol}`;
+  const p = curve.state === 2 ? null : priceAt(c, curve.sold);
+  $("d-price").textContent = p === null ? "…" : priceText(c, p);
+  $("d-mcap").textContent = p === null ? "…" : priceText(c, p * (Number(c.totalSupply) / 10 ** Number(c.tokenDecimals)));
   $("d-raised").textContent = quoteText(c, curve.state === 2 ? c.threshold : curve.reserve);
   $("d-sold").textContent = `${((Number(curve.sold) / Number(c.saleAmount)) * 100).toFixed(1)}%`;
   $("d-fee").textContent = curve.state === 0 ? pct(v3.rate(c, curve, slot)) : `pool ${pct(c.poolFeeBps)}`;
-  drawCurve($("chart"), c, curve.sold);
+  open.trades = null;
+  showChart(open);
+  loadHolders(open);
 
   const commit = v3.sourceCommit(curve);
   $("d-proof").textContent = commit ? `Built from commit ${commit.slice(0, 10)}.` : "No source commit recorded.";
   $("verify").hidden = !commit;
   $("verify-result").textContent = "";
+  showVerified(commit);
 
   pool = null;
   if (curve.state === 2) {
     const pk = v3.poolKeys(keys.mint);
     pool = v3.decodePool((await conn.getAccountInfo(pk.pool))?.data, pk.pool);
   }
+  if (pool) {
+    // The pool's price, once graduated: quote per whole token.
+    const pp = (Number(pool.quote) / Number(pool.base)) * 10 ** Number(c.tokenDecimals - c.quote.decimals);
+    $("d-price").textContent = priceText(c, pp);
+    $("d-mcap").textContent = priceText(c, pp * (Number(c.totalSupply) / 10 ** Number(c.tokenDecimals)));
+  }
   await refreshWallet();
   updateQuote();
   if (!$("detail").open) $("detail").showModal();
+  history.replaceState(null, "", `?curve=${address.toBase58()}${REF ? `&ref=${REF.toBase58()}` : ""}${params.get("rpc") ? `&rpc=${encodeURIComponent(RPC)}` : ""}`);
 }
+
+// The token page's chart: the curve, or the trades read from the program's log.
+let chartKind = "curve";
+for (const t of document.querySelectorAll(".tab[data-chart]")) {
+  t.onclick = () => {
+    chartKind = t.dataset.chart;
+    document.querySelectorAll(".tab[data-chart]").forEach((x) => x.classList.toggle("active", x === t));
+    if (open) showChart(open);
+  };
+}
+
+async function showChart(o) {
+  const c = o.config;
+  if (chartKind === "curve") {
+    $("chart-note").textContent = o.curve.state === 2 ? "sold out and graduated" : `${((Number(o.curve.sold) / Number(c.saleAmount)) * 100).toFixed(1)}% sold`;
+    drawCurve($("chart"), c, o.curve.state === 0 ? o.curve.sold : c.saleAmount);
+    return;
+  }
+  $("chart-note").textContent = "Reading trades…";
+  if (!o.trades) {
+    try {
+      o.trades = await v3.fetchTrades(conn, o.curve.address, 60);
+    } catch (e) {
+      if (open === o) $("chart-note").textContent = `Couldn't read trades: ${e.message}`;
+      return;
+    }
+  }
+  if (open !== o || chartKind !== "trades") return;
+  const scale = 10 ** Number(c.tokenDecimals - c.quote.decimals);
+  const points = o.trades.map((t) => ({
+    time: t.time,
+    price: (Number(t.quote) / Number(t.tokens)) * scale,
+    volume: Number(t.quote) / 10 ** Number(c.quote.decimals),
+    buy: t.buy,
+  }));
+  charts.drawTrades($("chart"), points, { unit: `${c.quote.symbol} per token` });
+  const vol = o.trades.reduce((a, t) => a + t.quote, 0n);
+  $("chart-note").textContent = `${o.trades.length} curve trade${o.trades.length === 1 ? "" : "s"} · volume ${quoteText(c, vol)}`;
+}
+
+/**
+ * Holders. Where the RPC allows it (one try, no retries: public devnet
+ * rate-limits this call hard), wallets with a balance among the 20 largest
+ * accounts, the vaults left out. Otherwise a lower bound: wallets that
+ * traded on the curve and still hold some, shown as "≥ n".
+ */
+async function loadHolders(o) {
+  $("d-holders").textContent = "…";
+  $("d-holders").title = "";
+  const skip = new Set([o.keys.baseVault.toBase58(), v3.poolKeys(o.keys.mint).baseVault.toBase58()]);
+  try {
+    const res = await fetch(RPC, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getTokenLargestAccounts", params: [o.keys.mint.toBase58(), { commitment: "confirmed" }] }),
+    });
+    const value = (await res.json())?.result?.value;
+    if (!Array.isArray(value)) throw new Error("not allowed");
+    const held = value.filter((a) => a.amount !== "0" && !skip.has(a.address));
+    if (open === o) $("d-holders").textContent = value.length >= 20 ? `${held.length}+` : String(held.length);
+    return;
+  } catch { /* fall back below */ }
+  try {
+    if (!o.trades) o.trades = await v3.fetchTrades(conn, o.curve.address, 60);
+    const traders = [...new Set(o.trades.map((t) => t.trader.toBase58()))].map((k) => new PublicKey(k));
+    const accounts = traders.length ? await conn.getMultipleAccountsInfo(traders.map((t) => v3.ata(t, o.keys.mint))) : [];
+    const n = accounts.filter((a) => v3.tokenAmount(a?.data) > 0n).length;
+    if (open !== o) return;
+    $("d-holders").textContent = `≥ ${n}`;
+    $("d-holders").title = "Wallets that bought on the curve and still hold. Tokens moved by transfer or bought in the pool aren't counted.";
+  } catch {
+    if (open === o) $("d-holders").textContent = "–";
+  }
+}
+
+// A commit that verified once shows its badge on every launch built from it,
+// for the rest of this browser session (Verify again after an upgrade).
+function showVerified(commit) {
+  const badge = document.querySelector("#d-badge .verified");
+  badge?.remove();
+  const kept = commit && sessionStorage.getItem(`verified:${commit}`);
+  if (!kept) return;
+  $("d-badge").append(Object.assign(document.createElement("span"), { className: "badge verified", textContent: "✓ source verified", title: kept }));
+}
+
+$("share").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(location.href);
+    toast("Link copied.");
+  } catch {
+    toast(location.href);
+  }
+};
 
 async function refreshWallet() {
   // The dialog can close (or show another launch) while this loads: write
@@ -331,29 +546,55 @@ async function refreshWallet() {
   $("lpfee-line").hidden = !pool;
   if (pool) {
     const pk = v3.poolKeys(keys.mint);
-    $("p-state").textContent = `${quoteText(c, pool.quote)} and ${tokenText(c, pool.base)} ${open.symbol}; ${pool.shares} shares; fee ${pct(pool.feeBps)}.`;
+    const scale = 10 ** Number(c.tokenDecimals - c.quote.decimals);
+    $("p-price").textContent = priceText(c, (Number(pool.quote) / Number(pool.base)) * scale);
+    $("p-liq").textContent = `${quoteText(c, pool.quote)} + ${charts.compact(Number(pool.base) / 10 ** Number(c.tokenDecimals))} ${open.symbol}`;
+    $("p-fee").textContent = pct(pool.feeBps);
+    $("p-state").textContent = `${pool.shares.toLocaleString()} shares in all. Fees accrue to every position, locked or not, by its shares.`;
     const positions = await conn.getMultipleAccountsInfo([pk.creatorPosition, pk.platformPosition, me ? v3.positionAddress(pk.pool, me) : pk.pool]);
     if (open !== o) return;
-    const [cp, pp, mine] = positions.map((a, i) => v3.decodePosition(a?.data, [pk.creatorPosition, pk.platformPosition, null][i]));
+    const [cp, pp, mine] = positions.map((a, i) => v3.decodePosition(a?.data, [pk.creatorPosition, pk.platformPosition, me ? v3.positionAddress(pk.pool, me) : null][i]));
     const fees = [];
     o.lpClaims = [];
-    for (const pos of [cp, pp, mine]) {
-      if (pos && me && pos.owner.equals(me)) {
-        const amount = v3.claimable(pool, pos);
+    const rows = [];
+    for (const [label, pos] of [["Creator's locked position", cp], ["Platform's locked position", pp], ["Your position", mine]]) {
+      if (!pos) continue;
+      const amount = v3.claimable(pool, pos);
+      const share = pool.shares > 0n ? Number((pos.shares * 1_000_000n) / pool.shares) / 10_000 : 0;
+      const yours = me && pos.owner.equals(me);
+      const worthQ = pool.shares > 0n ? (pool.quote * pos.shares) / pool.shares : 0n;
+      const worthB = pool.shares > 0n ? (pool.base * pos.shares) / pool.shares : 0n;
+      rows.push({ label: `${label}${yours && label !== "Your position" ? " (yours)" : ""}`, locked: pos.locked, share, worth: `${quoteText(c, worthQ)} + ${charts.compact(Number(worthB) / 10 ** Number(c.tokenDecimals))} ${o.symbol}`, fees: quoteText(c, amount), yours });
+      if (yours) {
         fees.push(`${quoteText(c, amount)}${pos.locked ? " (locked)" : ""}`);
-        if (amount > 0n) o.lpClaims.push(pos.address ?? v3.positionAddress(pk.pool, me));
+        if (amount > 0n) o.lpClaims.push(pos.address);
       }
     }
-    $("d-lpfees").textContent = fees.length ? fees.join(" + ") : `${quoteText(c, v3.claimable(pool, cp))} creator, ${quoteText(c, v3.claimable(pool, pp))} platform`;
+    $("p-positions").replaceChildren(...rows.map((r) => {
+      const d = Object.assign(document.createElement("div"), { className: `position${r.yours ? " mine" : ""}` });
+      const head = Object.assign(document.createElement("div"), { className: "pos-head" });
+      head.append(Object.assign(document.createElement("strong"), { textContent: r.label }),
+        Object.assign(document.createElement("span"), { className: `badge${r.locked ? " lock" : ""}`, textContent: r.locked ? "locked" : "unlocked" }));
+      const body = Object.assign(document.createElement("div"), { className: "pos-body muted" });
+      body.textContent = `${r.share.toFixed(2)}% of the pool · worth ${r.worth} · claimable fees ${r.fees}`;
+      d.append(head, body);
+      return d;
+    }));
+    $("d-lpfees").textContent = fees.length ? fees.join(" + ") : `${quoteText(c, cp ? v3.claimable(pool, cp) : 0n)} creator, ${quoteText(c, pp ? v3.claimable(pool, pp) : 0n)} platform`;
     $("claim-lp").hidden = !o.lpClaims.length;
     o.myShares = mine && !mine.locked ? mine.shares : 0n;
-    $("lp-mine").textContent = o.myShares > 0n ? `Your liquidity: ${o.myShares} shares` : "";
+    $("lp-mine").textContent = o.myShares > 0n ? `Your liquidity: ${o.myShares.toLocaleString()} shares` : "";
     $("lp-remove").hidden = !(o.myShares > 0n);
     $("lp-add").disabled = !me;
   }
 }
 
-$("close").onclick = () => { $("detail").close(); open = null; };
+$("close").onclick = () => $("detail").close();
+$("detail").addEventListener("close", () => {
+  open = null;
+  if (!$("view-dashboard").hidden) loadDashboard();
+  history.replaceState(null, "", location.pathname + (REF || params.get("rpc") ? `?${[REF ? `ref=${REF.toBase58()}` : "", params.get("rpc") ? `rpc=${encodeURIComponent(RPC)}` : ""].filter(Boolean).join("&")}` : ""));
+});
 
 $("verify").onclick = async () => {
   const commit = v3.sourceCommit(open.curve);
@@ -365,6 +606,10 @@ $("verify").onclick = async () => {
     $("verify-result").textContent = a.same && b.same
       ? `✓ The deployed launchpad and pool are exactly what commit ${commit.slice(0, 10)} compiles to (${a.size} and ${b.size} bytes).`
       : `✗ Launchpad: ${a.why}; pool: ${b.why}. The programs were upgraded since, or not built from that commit.`;
+    if (a.same && b.same) {
+      sessionStorage.setItem(`verified:${commit}`, $("verify-result").textContent);
+      showVerified(commit);
+    }
   } catch (e) {
     $("verify-result").textContent = `Couldn't verify: ${e.message}`;
   }
@@ -512,10 +757,196 @@ $("lp-remove").onclick = async () => {
   }
 };
 
+// --------------------------------------------------------------- dashboard
+
+/** Slots as a rough duration (devnet makes about 2.5 slots a second). */
+const slotsText = (n) => {
+  const sec = Number(n) * 0.4;
+  if (sec < 90) return `${Math.round(sec)} s`;
+  if (sec < 5400) return `${Math.round(sec / 60)} min`;
+  if (sec < 172800) return `${(sec / 3600).toFixed(1)} h`;
+  return `${(sec / 86400).toFixed(1)} days`;
+};
+
+/** Sums amounts per quote token: "1.2 tUSDC + 0.5 SOL". */
+function sumText(items) {
+  const by = new Map();
+  for (const [c, n] of items) {
+    if (n === 0n) continue;
+    const k = c.quoteMint.toBase58();
+    by.set(k, { c, n: (by.get(k)?.n ?? 0n) + n });
+  }
+  return by.size ? [...by.values()].map(({ c, n }) => quoteText(c, n)).join(" + ") : "0";
+}
+
+let dashLoading = null;
+async function loadDashboard() {
+  if (!wallet) {
+    $("dash-tiles").textContent = "";
+    $("dash-list").replaceChildren(Object.assign(document.createElement("p"), { className: "muted", textContent: "Connect a wallet to see the launches you created and the rewards they earn." }));
+    return;
+  }
+  if (dashLoading) return dashLoading;
+  dashLoading = (async () => {
+    $("dash-list").replaceChildren(Object.assign(document.createElement("p"), { className: "muted", textContent: "Loading…" }));
+    await loadLaunches();
+    const me = wallet.publicKey;
+    const mine = launches.filter((l) => l.curve.creator.equals(me));
+    const platform = launches.filter((l) => l.config.feeRecipient.equals(me) && l.curve.platformFees > 0n);
+    // Graduated launches: their pools and the creator's locked positions.
+    const grads = mine.filter((l) => l.curve.state === 2);
+    const pks = grads.map((l) => v3.poolKeys(v3.launchKeys(l.curve.address).mint));
+    const infos = pks.length ? await conn.getMultipleAccountsInfo(pks.flatMap((k) => [k.pool, k.creatorPosition])) : [];
+    grads.forEach((l, i) => {
+      l.pool = v3.decodePool(infos[2 * i]?.data, pks[i].pool);
+      l.position = v3.decodePosition(infos[2 * i + 1]?.data, pks[i].creatorPosition);
+      l.lpFees = l.pool && l.position ? v3.claimable(l.pool, l.position) : 0n;
+    });
+    for (const l of mine) l.vestDue = v3.vested(l.config, l.curve, slot);
+
+    const tile = (k, v, sub) => {
+      const d = Object.assign(document.createElement("div"), { className: "tile" });
+      d.append(Object.assign(document.createElement("span"), { textContent: k }), Object.assign(document.createElement("strong"), { textContent: v }));
+      if (sub) d.append(Object.assign(document.createElement("small"), { className: "muted", textContent: sub }));
+      return d;
+    };
+    $("dash-tiles").replaceChildren(
+      tile("Launches", String(mine.length), `${mine.filter((l) => l.curve.state === 0).length} trading · ${grads.length} graduated`),
+      tile("Unclaimed rewards", sumText(mine.map((l) => [l.config, l.curve.creatorFees])), "your share of every trading fee"),
+      tile("Locked liquidity fees", sumText(grads.map((l) => [l.config, l.lpFees ?? 0n])), "from your locked pool positions"),
+      tile("Vesting to claim", (() => {
+        const due = mine.filter((l) => l.vestDue > 0n);
+        if (!due.length) return "nothing yet";
+        return due.length === 1 ? `${charts.compact(Number(due[0].vestDue) / 10 ** Number(due[0].config.tokenDecimals))} ${due[0].symbol}` : `${due.length} launches`;
+      })(), "tokens unlocked and not yet claimed"),
+    );
+
+    const list = $("dash-list");
+    list.textContent = "";
+    if (!mine.length && !platform.length) {
+      const p = Object.assign(document.createElement("p"), { className: "muted", textContent: "You haven't launched a token yet. " });
+      const go = Object.assign(document.createElement("button"), { className: "btn", textContent: "Launch one" });
+      go.onclick = () => showView("launch");
+      p.append(go);
+      list.append(p);
+    }
+    for (const l of mine) list.append(dashRow(l));
+    if (platform.length) {
+      list.append(Object.assign(document.createElement("h3"), { className: "dash-sub", textContent: "Platform fees you can claim" }));
+      for (const l of platform) list.append(platformRow(l));
+    }
+  })();
+  try { await dashLoading; } catch (e) { $("dash-list").textContent = `Couldn't load: ${e.message}`; } finally { dashLoading = null; }
+}
+$("dash-refresh").onclick = loadDashboard;
+
+function claimButton(text, run) {
+  const b = Object.assign(document.createElement("button"), { className: "btn", textContent: text });
+  b.onclick = async (e) => {
+    e.stopPropagation();
+    b.disabled = true;
+    const ok = await run();
+    b.disabled = false;
+    if (ok) await loadDashboard();
+  };
+  return b;
+}
+
+function dashRow(l) {
+  const c = l.config;
+  const keys = { ...v3.launchKeys(l.curve.address), config: c.address };
+  const row = Object.assign(document.createElement("div"), { className: "dash-row card" });
+  row.dataset.curve = l.curve.address.toBase58();
+  const head = Object.assign(document.createElement("div"), { className: "dash-head" });
+  const h = document.createElement("h3");
+  h.textContent = `${l.name} `;
+  h.append(Object.assign(document.createElement("span"), { className: "muted", textContent: l.symbol }),
+    Object.assign(document.createElement("span"), { className: `badge state-${l.curve.state}`, textContent: v3.STATES[l.curve.state] }));
+  const openBtn = Object.assign(document.createElement("button"), { className: "btn ghost", textContent: "Open →" });
+  openBtn.onclick = () => showDetail(l.curve.address);
+  head.append(h, openBtn);
+
+  const raised = l.curve.state > 0 ? c.threshold : l.curve.reserve;
+  const progress = Object.assign(document.createElement("div"), { className: "progress" });
+  const bar = document.createElement("i");
+  bar.style.width = `${Math.min(100, (Number(raised) / Number(c.threshold)) * 100)}%`;
+  progress.append(bar);
+  const sub = Object.assign(document.createElement("p"), { className: "muted small", textContent: `Raised ${quoteText(c, raised)} of ${quoteText(c, c.threshold)} · ${pct(c.creatorShareBps)} of every fee is yours` });
+
+  const cells = Object.assign(document.createElement("div"), { className: "dash-cells" });
+  const cell = (k, v, button) => {
+    const d = Object.assign(document.createElement("div"), { className: "dash-cell" });
+    d.append(Object.assign(document.createElement("span"), { textContent: k }), Object.assign(document.createElement("strong"), { textContent: v }));
+    if (button) d.append(button);
+    return d;
+  };
+  cells.append(cell("Rewards claimable", quoteText(c, l.curve.creatorFees),
+    l.curve.creatorFees > 0n ? claimButton("Claim rewards", () => send(v3.claimTx(keys, c.quoteMint, wallet.publicKey, false), "Claim creator rewards")) : null));
+  if (l.curve.state === 2) {
+    cells.append(cell("Locked liquidity fees", quoteText(c, l.lpFees ?? 0n),
+      l.lpFees > 0n ? claimButton("Claim fees", () => send(v3.poolClaimTx(keys.mint, c.quoteMint, l.position.address, wallet.publicKey), "Claim liquidity fees")) : null));
+  }
+  if (c.vestAmount > 0n) {
+    cells.append(cell("Vesting claimable", `${tokenText(c, l.vestDue)} ${l.symbol}`,
+      l.vestDue > 0n ? claimButton("Claim vesting", () => send(v3.vestTx(keys, wallet.publicKey), "Claim vested tokens")) : null));
+  }
+  row.append(head, sub, progress, cells);
+  if (c.vestAmount > 0n) row.append(vestSchedule(l));
+  return row;
+}
+
+/** The vesting timeline: cliff, linear unlock, claimed and unlocked so far. */
+function vestSchedule(l) {
+  const c = l.config, curve = l.curve;
+  const d = Object.assign(document.createElement("div"), { className: "vest" });
+  const total = c.vestCliff + c.vestDuration || 1n;
+  const track = Object.assign(document.createElement("div"), { className: "vest-track" });
+  const cliff = Object.assign(document.createElement("i"), { className: "vest-cliff" });
+  cliff.style.width = `${(Number(c.vestCliff) / Number(total)) * 100}%`;
+  track.append(cliff);
+  let text;
+  if (curve.state !== 2) {
+    text = `${tokenText(c, c.vestAmount)} ${l.symbol} vest after graduation: nothing for ${c.vestCliff} slots (≈${slotsText(c.vestCliff)}), then evenly over ${c.vestDuration} slots (≈${slotsText(c.vestDuration)}).`;
+  } else {
+    const e = slot > curve.graduationSlot ? slot - curve.graduationSlot : 0n;
+    const now = Object.assign(document.createElement("i"), { className: "vest-now" });
+    now.style.left = `${Math.min(100, (Number(e) / Number(total)) * 100)}%`;
+    const unlocked = curve.vestClaimed + l.vestDue;
+    const claimed = Object.assign(document.createElement("i"), { className: "vest-claimed" });
+    const frac = (n) => (c.vestAmount > 0n ? Number((n * 10_000n) / c.vestAmount) / 100 : 0);
+    // Claimed and unlocked, drawn over the unlock part of the track.
+    const span = (Number(c.vestDuration) / Number(total)) * 100;
+    const left = 100 - span;
+    claimed.style.left = `${left}%`;
+    claimed.style.width = `${(frac(curve.vestClaimed) / 100) * span}%`;
+    const open_ = Object.assign(document.createElement("i"), { className: "vest-open" });
+    open_.style.left = `${left + (frac(curve.vestClaimed) / 100) * span}%`;
+    open_.style.width = `${(frac(l.vestDue) / 100) * span}%`;
+    track.append(claimed, open_, now);
+    const cliffEnd = curve.graduationSlot + c.vestCliff, fullEnd = cliffEnd + c.vestDuration;
+    text = e < c.vestCliff
+      ? `Cliff: unlocking starts at slot ${cliffEnd} (in ≈${slotsText(cliffEnd - slot)}). ${tokenText(c, c.vestAmount)} ${l.symbol} in all.`
+      : `${tokenText(c, curve.vestClaimed)} claimed · ${tokenText(c, l.vestDue)} claimable · ${tokenText(c, c.vestAmount - unlocked)} still locked${slot < fullEnd ? `, fully unlocked at slot ${fullEnd} (in ≈${slotsText(fullEnd - slot)})` : ""}.`;
+  }
+  d.append(Object.assign(document.createElement("span"), { className: "muted small", textContent: "Vesting" }), track,
+    Object.assign(document.createElement("p"), { className: "muted small", textContent: text }));
+  return d;
+}
+
+function platformRow(l) {
+  const c = l.config;
+  const keys = { ...v3.launchKeys(l.curve.address), config: c.address };
+  const row = Object.assign(document.createElement("div"), { className: "line dash-line" });
+  row.append(Object.assign(document.createElement("span"), { textContent: `${l.name} (${l.symbol}): ${quoteText(c, l.curve.platformFees)}` }),
+    claimButton("Claim", () => send(v3.claimTx(keys, c.quoteMint, wallet.publicKey, true), "Claim platform fees")));
+  return row;
+}
+
 // ------------------------------------------------------------------- start
 
 await loadConfigs();
 await loadLaunches();
+if (["launch", "dashboard"].includes(params.get("view"))) showView(params.get("view"));
 const link = params.get("curve");
 if (link) await showDetail(new PublicKey(link));
 setInterval(async () => {

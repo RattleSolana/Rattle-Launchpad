@@ -206,6 +206,17 @@ export function maxSold(c, quote) {
   return o >= g.end - start ? g.end : start + o;
 }
 
+/**
+ * The marginal price at `s` as a float, in quote units per token unit: for
+ * display only (the fixed-point `price` rounds tiny prices to zero).
+ */
+export function priceFloat(c, s) {
+  const i = segmentOf(c, s);
+  const g = c.segments[i];
+  const left = Number(g.vt - (s - segStart(c, i)));
+  return (Number(g.vq) / left) * (Number(g.vt) / left);
+}
+
 /** The marginal price at `s`, in quote units per token unit, scaled by 2^16. */
 export function price(c, s) {
   const i = segmentOf(c, s);
@@ -554,4 +565,37 @@ export function decodeMetadata(data) {
     return s;
   };
   return { updateAuthority: key(data, 1), name: str(), symbol: str(), uri: str() };
+}
+
+/**
+ * The curve trades in a transaction, read from the program's own log: each
+ * trade instruction (kinds 2–5) logs `tokens, quote, fee, rate, referral`,
+ * where `quote` is what the curve's reserve moved, before fees. Returns
+ * [{ signature, time, kind, buy, tokens, quote, fee, trader }] in instruction order.
+ */
+export function tradesIn(signature, tx) {
+  if (!tx?.meta || tx.meta.err) return [];
+  const msg = tx.transaction.message;
+  const keys = msg.staticAccountKeys ?? msg.accountKeys;
+  const ixs = msg.compiledInstructions
+    .filter((i) => keys[i.programIdIndex].equals(PROGRAM_ID) && i.data[0] >= 2 && i.data[0] <= 5);
+  const logs = (tx.meta.logMessages ?? [])
+    .map((l) => l.match(/^Program log: 0x([0-9a-f]+), 0x([0-9a-f]+), 0x([0-9a-f]+), 0x([0-9a-f]+), 0x([0-9a-f]+)$/))
+    .filter(Boolean);
+  return ixs.slice(0, logs.length).map((ins, i) => {
+    const [tokens, quote, fee] = logs[i].slice(1, 4).map((h) => BigInt(`0x${h}`));
+    const kind = ins.data[0];
+    return { signature, time: tx.blockTime ?? 0, kind, buy: kind <= 3, tokens, quote, fee, trader: keys[ins.accountKeyIndexes[2]] };
+  });
+}
+
+/** A launch's recent curve trades (newest `limit` transactions), oldest first. */
+export async function fetchTrades(conn, curve, limit = 50) {
+  const sigs = (await conn.getSignaturesForAddress(curve, { limit })).filter((s) => !s.err).map((s) => s.signature);
+  const out = [];
+  for (let i = 0; i < sigs.length; i += 10) {
+    const txs = await conn.getTransactions(sigs.slice(i, i + 10), { maxSupportedTransactionVersion: 0, commitment: "confirmed" });
+    txs.forEach((tx, j) => out.push(...tradesIn(sigs[i + j], tx)));
+  }
+  return out.sort((a, b) => a.time - b.time);
 }

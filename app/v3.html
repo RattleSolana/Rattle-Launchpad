@@ -11,52 +11,116 @@
 } }
 </script>
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="v3.css">
 </head>
 <body>
 <header class="bar">
   <div class="brand"><span class="mark">◆</span> Rattle Launchpad <span class="pill">v3 · devnet</span></div>
+  <nav class="nav" aria-label="Sections">
+    <button class="nav-tab active" data-view="explore">Explore</button>
+    <button class="nav-tab" data-view="launch">Launch</button>
+    <button class="nav-tab" data-view="dashboard">Dashboard</button>
+  </nav>
   <div><a href="index.html" class="btn ghost">v2</a> <button id="connect" class="btn">Connect wallet</button></div>
 </header>
 
 <main>
-  <section class="intro">
-    <h1>Launch on a platform's terms. Earn on every trade.</h1>
-    <p>Platforms publish configs: the quote token (SOL or any SPL token), a curve of up to 16 segments, a falling
-      anti-sniper fee, a volatility fee, creator and referral shares, vesting and how graduation's locked liquidity is
-      split. Creators pick one and launch; the whole supply is minted at once and the mint authority removed.
-      Programs written in Rattle, compiled by <a href="https://github.com/RattleSolana/Rattle-Svm">rattle-svm</a>;
-      every launch records the commit its program was built from, and this page can rebuild it and compare.
-      Not audited: devnet only. <a id="program-link" target="_blank" rel="noopener">View the program</a>.</p>
-  </section>
-
-  <section class="layout">
-    <aside class="card launch">
-      <h2>New token</h2>
-      <label for="config">Platform config</label>
-      <select id="config"></select>
-      <div id="terms" class="terms muted"></div>
-      <svg id="preview" viewBox="0 0 600 160" role="img" aria-label="The config's price curve"></svg>
-      <label for="name">Name</label>
-      <input id="name" maxlength="32" placeholder="Up to 32 bytes" autocomplete="off">
-      <div class="options">
-        <div><label for="symbol">Symbol</label><input id="symbol" maxlength="10" placeholder="Up to 10 bytes" autocomplete="off"></div>
-        <div><label for="uri">Metadata URI</label><input id="uri" maxlength="200" placeholder="Optional, https://…" autocomplete="off"></div>
-        <div><label for="first-buy" id="first-buy-label">First buy</label><input id="first-buy" value="0" inputmode="decimal"></div>
-      </div>
-      <p class="hint">Your first buy goes in the same transaction as the launch, at the launch's fee, so nobody can buy before you.</p>
-      <button id="launch" class="btn primary" disabled>Launch</button>
-    </aside>
-
-    <section class="tokens">
-      <div class="tokens-head">
-        <h2>Launches</h2>
+  <!-- Explore ---------------------------------------------------------- -->
+  <section id="view-explore" class="view">
+    <section class="intro">
+      <h1>Launch on a platform's terms. Earn on every trade.</h1>
+      <p>Platforms publish configs: the quote token (SOL or any SPL token), a curve of up to 16 segments, a falling
+        anti-sniper fee, a volatility fee, creator and referral shares, vesting and how graduation's locked liquidity is
+        split. Creators pick one and launch; the whole supply is minted at once and the mint authority removed.
+        Programs written in Rattle, compiled by <a href="https://github.com/RattleSolana/Rattle-Svm">rattle-svm</a>;
+        every launch records the commit its program was built from, and this page can rebuild it and compare.
+        Not audited: devnet only. <a id="program-link" target="_blank" rel="noopener">View the program</a>.</p>
+    </section>
+    <div class="tokens-head">
+      <h2>Launches <span class="muted" id="launch-count"></span></h2>
+      <div class="filters">
+        <button class="chip active" data-filter="all">All</button>
+        <button class="chip" data-filter="0">Trading</button>
+        <button class="chip" data-filter="2">Graduated</button>
         <button id="refresh" class="btn ghost">Refresh</button>
       </div>
-      <div id="grid" class="grid"><p class="muted">Loading…</p></div>
-    </section>
+    </div>
+    <div id="grid" class="grid"><p class="muted">Loading…</p></div>
+  </section>
+
+  <!-- Launch wizard ---------------------------------------------------- -->
+  <section id="view-launch" class="view" hidden>
+    <div class="wizard">
+      <div class="card">
+        <ol class="stepper">
+          <li class="step active" data-step="1"><span>1</span> Platform</li>
+          <li class="step" data-step="2"><span>2</span> Token</li>
+          <li class="step" data-step="3"><span>3</span> First buy</li>
+        </ol>
+
+        <div class="pane" data-pane="1">
+          <h2>Pick a platform config</h2>
+          <p class="hint">The config sets the price curve, the fees and what happens at graduation. It can't change after you launch.</p>
+          <label for="config">Platform config</label>
+          <select id="config"></select>
+          <div id="terms" class="terms"></div>
+        </div>
+
+        <div class="pane" data-pane="2" hidden>
+          <h2>Name your token</h2>
+          <label for="name">Name</label>
+          <input id="name" maxlength="32" placeholder="Up to 32 bytes" autocomplete="off">
+          <div class="options">
+            <div><label for="symbol">Symbol</label><input id="symbol" maxlength="10" placeholder="Up to 10 bytes" autocomplete="off"></div>
+            <div><label for="uri">Metadata URI</label><input id="uri" maxlength="200" placeholder="Optional, https://…" autocomplete="off"></div>
+          </div>
+          <p class="hint" id="meta-note"></p>
+        </div>
+
+        <div class="pane" data-pane="3" hidden>
+          <h2>Buy first, if you like</h2>
+          <label for="first-buy" id="first-buy-label">First buy</label>
+          <input id="first-buy" value="0" inputmode="decimal">
+          <p class="hint">Your first buy goes in the same transaction as the launch, at the launch's fee, so nobody can buy before you.</p>
+          <div class="review" id="review"></div>
+        </div>
+
+        <div class="wiz-nav">
+          <button id="wiz-back" class="btn" hidden>Back</button>
+          <button id="wiz-next" class="btn primary">Next</button>
+          <button id="launch" class="btn primary" disabled hidden>Launch</button>
+        </div>
+      </div>
+
+      <div class="card preview-card">
+        <div class="preview-head">
+          <h2>Price as the supply sells</h2>
+          <span class="muted" id="preview-unit"></span>
+        </div>
+        <svg id="preview" viewBox="0 0 640 260" role="img" aria-label="The config's price curve"></svg>
+        <div class="legend">
+          <span><i class="sw line"></i> price</span>
+          <span><i class="sw seg"></i> segment boundary</span>
+          <span><i class="sw grad"></i> graduation</span>
+          <span id="legend-buy" hidden><i class="sw fill"></i> your first buy</span>
+        </div>
+        <div class="facts" id="facts"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Creator dashboard ------------------------------------------------ -->
+  <section id="view-dashboard" class="view" hidden>
+    <div class="tokens-head">
+      <h2>Your launches</h2>
+      <button id="dash-refresh" class="btn ghost">Refresh</button>
+    </div>
+    <div class="tiles" id="dash-tiles"></div>
+    <div id="dash-list" class="dash-list"><p class="muted">Connect a wallet to see the launches you created and the rewards they earn.</p></div>
   </section>
 </main>
 
+<!-- Token page --------------------------------------------------------- -->
 <dialog id="detail">
   <div class="detail">
     <div class="detail-head">
@@ -64,15 +128,27 @@
         <h2><span id="d-name"></span><span id="d-badge"></span></h2>
         <p class="muted mono" id="d-key"></p>
       </div>
-      <button class="btn ghost" id="close" aria-label="Close">✕</button>
+      <div class="head-actions">
+        <button class="btn ghost" id="share" title="Copy a link to this launch">Copy link</button>
+        <button class="btn ghost" id="close" aria-label="Close">✕</button>
+      </div>
     </div>
     <div class="stats">
       <div><span>Price</span><strong id="d-price"></strong></div>
+      <div><span>Market cap</span><strong id="d-mcap"></strong></div>
       <div><span>Raised</span><strong id="d-raised"></strong></div>
       <div><span>Sold</span><strong id="d-sold"></strong></div>
+      <div><span>Holders</span><strong id="d-holders">…</strong></div>
       <div><span>Fee now</span><strong id="d-fee"></strong></div>
     </div>
-    <svg id="chart" viewBox="0 0 600 180" role="img" aria-label="Price along the curve"></svg>
+    <div class="chart-head">
+      <div class="tabs small chart-tabs">
+        <button class="tab active" data-chart="curve">Curve</button>
+        <button class="tab" data-chart="trades">Trades</button>
+      </div>
+      <span class="muted" id="chart-note"></span>
+    </div>
+    <svg id="chart" viewBox="0 0 640 220" role="img" aria-label="Price along the curve, or the launch's trades"></svg>
     <p class="proof"><span id="d-proof"></span> <button id="verify" class="btn ghost">Verify this program</button> <span id="verify-result" class="muted"></span></p>
 
     <div class="trade">
@@ -96,8 +172,14 @@
 
     <div class="pool-box" id="pool-box" hidden>
       <h3>Pool</h3>
+      <div class="stats three">
+        <div><span>Pool price</span><strong id="p-price"></strong></div>
+        <div><span>Liquidity</span><strong id="p-liq"></strong></div>
+        <div><span>Swap fee</span><strong id="p-fee"></strong></div>
+      </div>
       <p class="muted" id="p-state"></p>
-      <div class="line"><span>Liquidity: add up to <input id="lp-quote" class="inline" inputmode="decimal" placeholder="quote"></span>
+      <div class="positions" id="p-positions"></div>
+      <div class="line"><span>Add liquidity: up to <input id="lp-quote" class="inline" inputmode="decimal" placeholder="quote"></span>
         <button id="lp-add" class="btn">Add</button></div>
       <div class="line"><span id="lp-mine"></span><button id="lp-remove" class="btn" hidden>Remove all</button></div>
     </div>

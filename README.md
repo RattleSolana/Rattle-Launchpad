@@ -47,6 +47,13 @@ below stays deployed and unchanged.
   from. The [v3 page](app/v3.html) rebuilds the programs from that commit in
   the browser, with rattle-svm compiled to WebAssembly, and compares the
   bytes with the deployed programs.
+* **The page.** [`app/v3.html`](app/v3.html): a launch wizard that draws the
+  config's price curve (segments, graduation, and where your first buy lands)
+  as you fill it in; a token page with price, market cap, holders, the curve
+  or the trades read from the program's own log, and the verified badge; the
+  pool, with its price, liquidity and every locked position's share and
+  claimable fees; and a creator dashboard of your launches, with rewards,
+  locked liquidity fees and the vesting timeline, each claimable in a click.
 
 On devnet:
 
@@ -65,7 +72,7 @@ On devnet:
 cd tests && ./fetch-fixtures.sh && cargo test --release   # v2 and v3: model and VM tests
 cd tests && cargo run --release --example build           # target/deploy/{launchpad,pool}-v3.so
 cd app && KEYPAIR=devnet.json npm run devnet:v3           # the end-to-end run on devnet
-cd app && KEYPAIR=devnet.json npm run e2e:v3              # the same through the page, in Chrome
+cd app && KEYPAIR=devnet.json npm run e2e:v3              # each flow of the page, in Chrome
 ```
 
 v3 is **not audited**: [`docs/AUDIT.md`](docs/AUDIT.md) has its invariants,

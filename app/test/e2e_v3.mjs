@@ -1,8 +1,14 @@
 // Drives the v3 page in a real browser against devnet, the way a person
-// would: connect, pick the test-USDC config, launch with a first buy, trade
-// exact in and exact out both ways, claim creator rewards, buy out the sale,
-// graduate, trade in the pool, claim the locked liquidity's fees and the
-// vested tokens, and verify the program against its recorded commit. The
+// would, one flow after another, each checked:
+//   wizard: pick the test-USDC config, see its curve, name the token, see
+//     the first buy drawn on the curve, launch;
+//   token page: trade exact in and exact out both ways, see the trades
+//     chart and the holder count, claim creator rewards, buy out the sale,
+//     graduate, verify the program and see the badge;
+//   pool page: price, liquidity and the locked positions, trade in the
+//     pool, claim the locked liquidity's fees;
+//   dashboard: the launch listed with its rewards, the vesting timeline,
+//     and the vested tokens claimed from there. The
 // wallet is a stand-in with Phantom's interface that signs in Node with a
 // local keypair (which needs test USDC: run test/devnet_v3.mjs first).
 //
@@ -101,27 +107,66 @@ try {
   await page.waitForFunction(() => document.getElementById("connect").textContent.includes("SOL"));
   console.log("✓ connected:", await text("connect"));
 
-  // The test-USDC config.
+  const step = (what) => console.log(`\n— ${what}`);
+  const count = (sel) => page.$$eval(sel, (els) => els.length);
+  async function check(cond, what) {
+    if (!cond) throw new Error(`check failed: ${what}`);
+    console.log("  ✓", what);
+  }
+
+  step("wizard");
+  await page.click('.nav-tab[data-view="launch"]');
+  await page.waitForSelector("#view-launch:not([hidden])");
   const index = await page.$eval("#config", (sel, cfg) => [...sel.options].findIndex((o) => o.textContent.startsWith(cfg.slice(0, 4))), state.config);
   if (index < 0) throw new Error("the test config isn't listed");
   await page.select("#config", String(index));
-  console.log("  terms:", (await text("terms")).slice(0, 160), "…");
-
+  console.log("  terms:", (await text("terms")).slice(0, 120), "…");
+  await check((await count("#preview path")) >= 1, "the preview draws the config's curve");
+  await check((await count("#preview line[stroke-dasharray]")) >= 1, "segment boundaries are marked");
+  await check((await count("#preview circle")) >= 1, "graduation is marked");
+  await check(/×/.test(await text("facts")), `facts: ${(await text("facts")).replace(/\s+/g, " ").slice(0, 100)}`);
+  // Skipping ahead without a name is refused.
+  await page.click("#wiz-next");
+  await page.click("#wiz-next");
+  await page.waitForFunction(() => [...document.querySelectorAll(".toast.error")].some((t) => t.textContent.includes("name and a symbol")));
+  await page.evaluate(() => document.querySelectorAll(".toast").forEach((el) => el.remove()));
+  await check(!(await page.$eval('.pane[data-pane="2"]', (el) => el.hidden)), "the wizard stays on the token step until it has a name");
   const name = `E2E v3 ${Date.now() % 100000}`;
   await type("name", name);
   await type("symbol", "E2E3");
+  await page.click("#wiz-next");
   await type("first-buy", "5");
+  await page.waitForFunction(() => !document.getElementById("legend-buy").hidden);
+  await check((await count("#preview path")) >= 2, "the first buy is drawn on the curve");
+  console.log("  review:", (await text("review")).replace(/\s+/g, " ").slice(0, 140));
+  await check(/[\d,.]+ tokens for [\d.]+ tUSDC/.test(await text("review")), "the review quotes the first buy");
   await page.waitForSelector("#launch:not([disabled])");
   await page.click("#launch");
   await waitFor(`Launch ${name}: done`);
   await page.waitForFunction(() => document.getElementById("detail").open);
+  await check(await page.$eval("#name", (el) => el.value === ""), "the wizard resets after launching");
+
+  step("token page");
   console.log("  " + (await text("d-proof")));
+  await check(/tUSDC/.test(await text("d-price")) && /tUSDC/.test(await text("d-mcap")), `price ${await text("d-price")}, market cap ${await text("d-mcap")}`);
+  await page.waitForFunction(() => /\d/.test(document.getElementById("d-holders").textContent), { timeout: 60_000 });
+  await check(Number((await text("d-holders")).replace(/[^\d]/g, "")) >= 1, `holders: ${await text("d-holders")}`);
+  await check(new URL(page.url()).searchParams.get("curve") !== null, "the address bar links to this launch");
 
   await tradeOnce("buy", "in", "25", `Buy ${name}: done`);
   await tradeOnce("buy", "out", "1000000", `Buy ${name}: done`);
   await tradeOnce("sell", "in", "500000", `Sell ${name}: done`);
   await tradeOnce("sell", "out", "1", `Sell ${name}: done`);
   console.log("  " + (await text("holding")));
+
+  await page.click('.tab[data-chart="trades"]');
+  // The trades come from the transactions' logs; the RPC may index the latest a moment late.
+  await page.waitForFunction(() => /curve trades? ·/.test(document.getElementById("chart-note").textContent), { timeout: 60_000 });
+  console.log("  chart:", await text("chart-note"));
+  const dots = await count("#chart circle");
+  await check(dots >= 4, `the trades chart shows ${dots} trades (of the first buy and four trades so far; the RPC may index the newest a moment late)`);
+  await check((await count("#chart rect")) === dots, "a volume bar per trade");
+  await page.click('.tab[data-chart="curve"]');
 
   await page.waitForSelector("#claim-creator:not([hidden])");
   await page.click("#claim-creator");
@@ -138,35 +183,56 @@ try {
   await page.waitForSelector("#graduate:not([hidden])");
   await page.click("#graduate");
   await waitFor(`Graduate ${name}: done`);
-  await page.waitForSelector("#pool-box:not([hidden])");
-  console.log("  " + (await text("p-state")));
-
-  await tradeOnce("buy", null, "10", `Buy ${name}: done`);
-  await tradeOnce("sell", null, "100000", `Sell ${name}: done`);
-  await page.waitForSelector("#claim-lp:not([hidden])");
-  console.log("  locked liquidity fees:", await text("d-lpfees"));
-  await page.click("#claim-lp");
-  await waitFor("Claim liquidity fees: done");
-
-  // Vesting unlocks after a 20-slot cliff.
-  for (let i = 0; i < 30; i++) {
-    await new Promise((r) => setTimeout(r, 3_000));
-    await page.click(`.tab[data-side="buy"]`); // nudges nothing; the page refreshes on reopen
-    await page.evaluate(() => document.getElementById("close").click());
-    await page.evaluate((k) => [...document.querySelectorAll(".token h3")].find((h) => h.textContent.startsWith(k))?.parentElement.click(), name);
-    await page.waitForFunction(() => document.getElementById("detail").open);
-    if (await page.$("#claim-vest:not([hidden])")) break;
-  }
-  console.log("  vesting:", await text("d-vest"));
-  await page.click("#claim-vest");
-  await waitFor("Claim vested tokens: done");
 
   await page.click("#verify");
   await page.waitForFunction(() => /✓|✗|Couldn't/.test(document.getElementById("verify-result").textContent), { timeout: 180_000 });
   const verdict = await text("verify-result");
   console.log("  " + verdict);
   if (!verdict.startsWith("✓")) throw new Error("verification failed");
-  console.log("ok: launched, traded four ways, claimed, graduated, traded in the pool, claimed LP fees and vesting, and verified, through the page");
+  await check(!!(await page.$("#d-badge .verified")), "the verified badge shows");
+
+  step("pool page");
+  await page.waitForSelector("#pool-box:not([hidden])");
+  console.log(`  price ${await text("p-price")} · liquidity ${await text("p-liq")} · fee ${await text("p-fee")}`);
+  await check(/tUSDC/.test(await text("p-price")) && /tUSDC/.test(await text("p-liq")), "the pool shows its price and liquidity");
+  const positions = await page.$$eval(".position", (els) => els.map((e) => e.textContent));
+  positions.forEach((p) => console.log("  ", p.replace(/\s+/g, " ")));
+  await check(positions.some((p) => p.startsWith("Creator's locked position (yours)") && p.includes("locked")), "the creator's locked position is shown as yours");
+
+  await tradeOnce("buy", null, "10", `Buy ${name}: done`);
+  await tradeOnce("sell", null, "100000", `Sell ${name}: done`);
+  await page.waitForSelector("#claim-lp:not([hidden])");
+  console.log("  locked liquidity fees:", await text("d-lpfees"));
+  await check(/claimable fees [1-9]|claimable fees 0\.\d*[1-9]/.test((await page.$$eval(".position.mine", (els) => els.map((e) => e.textContent))).join(" ")), "your locked position has fees to claim");
+  await page.click("#claim-lp");
+  await waitFor("Claim liquidity fees: done");
+
+  step("dashboard");
+  await page.evaluate(() => document.getElementById("close").click());
+  await page.click('.nav-tab[data-view="dashboard"]');
+  const row = `.dash-row[data-curve="${curveKey.toBase58()}"]`;
+  await page.waitForSelector(row);
+  console.log("  tiles:", (await text("dash-tiles")).replace(/\s+/g, " ").slice(0, 200));
+  await check(/Launches\d+/.test((await text("dash-tiles")).replace(/\s+/g, "")), "the tiles count your launches");
+  await check(await page.$eval(row, (el) => el.textContent.includes("graduated") && el.textContent.includes("Vesting")), "the launch is listed, graduated, with its vesting");
+  await check((await count(`${row} .vest-track i`)) >= 3, "the vesting timeline is drawn");
+  // Vesting unlocks after a 20-slot cliff: refresh until the claim appears.
+  let vestButton = null;
+  for (let i = 0; i < 30 && !vestButton; i++) {
+    await new Promise((r) => setTimeout(r, 3_000));
+    await page.click("#dash-refresh");
+    await page.waitForSelector(row);
+    vestButton = await page.$$eval(`${row} .dash-cell .btn`, (bs) => bs.findIndex((b) => b.textContent === "Claim vesting"));
+    if (vestButton < 0) vestButton = null;
+  }
+  if (vestButton === null) throw new Error("vesting never became claimable");
+  console.log("  vesting:", await page.$eval(`${row} .vest p`, (el) => el.textContent));
+  await page.$$eval(`${row} .dash-cell .btn`, (bs) => bs.find((b) => b.textContent === "Claim vesting").click());
+  await waitFor("Claim vested tokens: done");
+  // The dashboard reloads after the claim; wait for the new numbers.
+  await page.waitForFunction((r) => /[1-9][\d,.]* claimed/.test(document.querySelector(`${r} .vest p`)?.textContent ?? ""), { timeout: 60_000 }, row);
+  await check(true, "the timeline shows the claimed tokens");
+  console.log("\nok: the wizard, the token page, the pool page and the dashboard, each driven and checked through the page");
 } catch (e) {
   console.error("FAILED:", e.message);
   failed = true;
