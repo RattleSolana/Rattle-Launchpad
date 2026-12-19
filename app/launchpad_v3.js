@@ -13,6 +13,9 @@ export const POOL_PROGRAM_ID = new PublicKey("9e4pUNHTJHri4kkawoZugvLTTTpkuwT8x5
 export const METADATA_PROGRAM_ID = new PublicKey("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s");
 export const TOKEN_PROGRAM_ID = new PublicKey("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 export const ATA_PROGRAM_ID = new PublicKey("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+export const TOKEN_2022_PROGRAM_ID = new PublicKey("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
+/** fee_mode bit 8: the config launches Token-2022 mints, with their metadata in the mint (SPEC-v3, Token-2022 launch tokens). */
+export const TOKEN_2022 = 256n;
 export const NATIVE_MINT = new PublicKey("So11111111111111111111111111111111111111112");
 /** Raydium CPMM on devnet, and its create-pool fee receiver (SPEC-v3, Graduation to Raydium CPMM). */
 export const CPMM_PROGRAM_ID = new PublicKey("DRaycpLY18LhpbydsBWbVJtxpNv9oXPgjRSfpF2bWpYb");
@@ -122,12 +125,19 @@ const enc = (s) => Buffer.from(s);
 
 export const configAddress = (partner, id) => pda([enc("config"), partner.toBytes(), bytes(id)], PROGRAM_ID);
 
-export function launchKeys(curve) {
+/**
+ * A launch's addresses. `token2022` (its config's TOKEN_2022) picks the
+ * base token's program, which the base accounts are derived under and
+ * the instructions name.
+ */
+export function launchKeys(curve, token2022 = false) {
   const c = curve.toBytes();
   const mint = pda([enc("mint"), c], PROGRAM_ID);
   return {
     curve,
     mint,
+    token2022,
+    baseProgram: token2022 ? TOKEN_2022_PROGRAM_ID : TOKEN_PROGRAM_ID,
     authority: pda([enc("authority"), c], PROGRAM_ID),
     baseVault: pda([enc("base"), c], PROGRAM_ID),
     quoteVault: pda([enc("quote"), c], PROGRAM_ID),
@@ -152,7 +162,12 @@ export function poolKeys(mint) {
 }
 
 export const positionAddress = (pool, owner) => pda([enc("position"), pool.toBytes(), owner.toBytes()], POOL_PROGRAM_ID);
-export const ata = (owner, mint) => pda([owner.toBytes(), TOKEN_PROGRAM_ID.toBytes(), mint.toBytes()], ATA_PROGRAM_ID);
+/** `owner`'s associated account for `mint` under `program` (SPL Token unless said: a Token-2022 launch's base mint is Token-2022's). */
+export const ata = (owner, mint, program = TOKEN_PROGRAM_ID) => pda([owner.toBytes(), program.toBytes(), mint.toBytes()], ATA_PROGRAM_ID);
+/** The base token's program for a config (or launch keys): Token-2022 for TOKEN_2022 ones. */
+export const baseProgramOf = (c) => (c?.token2022 ? TOKEN_2022_PROGRAM_ID : TOKEN_PROGRAM_ID);
+/** A Token-2022 launch's instructions that move both tokens name its base program last (SPEC-v3). */
+const t22Tail = (program) => (program.equals(TOKEN_2022_PROGRAM_ID) ? [r(TOKEN_2022_PROGRAM_ID)] : []);
 
 // ------------------------------------------------------------- decoding
 
@@ -183,6 +198,8 @@ export function decodeConfig(data, address) {
   c.graduateCpmm = (c.feeMode & 64n) !== 0n;
   c.burnLp = (c.feeMode & 128n) !== 0n;
   c.cpmmIndex = (c.feeMode >> 32n) & 0xffffn;
+  // Bit 8: Token-2022 launch tokens.
+  c.token2022 = (c.feeMode & TOKEN_2022) !== 0n;
   c.feeMode &= 15n;
   const n = Number(u64(data, 336));
   for (let i = 0; i < n; i++) {
@@ -533,6 +550,7 @@ export function createConfigIx(partner, id, quoteMint, feeRecipient, leftoverRec
   const nums = PARAM_NAMES.map((n) => (n === "feeMode"
     ? p.feeMode | (p.baseFees ? BASE_FEES : 0n) | (p.referrerAllowlist ? REFERRER_ALLOWLIST : 0n) | ((p.holderShareBps ?? 0n) << HOLDER_SHARE_SHIFT)
       | (p.cpmm ? GRADUATE_CPMM | (p.cpmm.burnLp ? BURN_LP : 0n) | (p.cpmm.index << CPMM_INDEX_SHIFT) : 0n)
+      | (p.token2022 ? TOKEN_2022 : 0n)
     : p[n]));
   const segs = p.segments.flatMap(([e, vq, vt]) => [e, vq, vt]);
   return ix(PROGRAM_ID, [w(configAddress(partner, id)), ws(partner), r(quoteMint), r(SystemProgram.programId)],
@@ -552,26 +570,28 @@ function field(text, n) {
  */
 export async function launchTx(conn, creator, config, meta, firstBuy) {
   const curve = Keypair.generate();
-  const k = launchKeys(curve.publicKey);
+  const k = launchKeys(curve.publicKey, config.token2022);
   const len = (s) => new TextEncoder().encode(s).length;
   const tx = new Transaction();
   tx.add(SystemProgram.createAccount({
     fromPubkey: creator, newAccountPubkey: curve.publicKey, programId: PROGRAM_ID, space: CURVE_SIZE,
     lamports: await conn.getMinimumBalanceForRentExemption(CURVE_SIZE),
   }));
-  const keys = [
-    ws(curve.publicKey), r(config.address), ws(creator), w(k.mint), r(k.authority), w(k.baseVault), w(k.quoteVault),
-    r(config.quoteMint), w(k.metadata), r(SystemProgram.programId), r(TOKEN_PROGRAM_ID), r(METADATA_PROGRAM_ID),
-  ];
+  const keys = config.token2022
+    // Token-2022: the metadata goes in the mint, and the base program takes the metadata account's slot.
+    ? [ws(curve.publicKey), r(config.address), ws(creator), w(k.mint), r(k.authority), w(k.baseVault), w(k.quoteVault),
+      r(config.quoteMint), r(TOKEN_2022_PROGRAM_ID), r(SystemProgram.programId), r(TOKEN_PROGRAM_ID)]
+    : [ws(curve.publicKey), r(config.address), ws(creator), w(k.mint), r(k.authority), w(k.baseVault), w(k.quoteVault),
+      r(config.quoteMint), w(k.metadata), r(SystemProgram.programId), r(TOKEN_PROGRAM_ID), r(METADATA_PROGRAM_ID)];
   // Policy 2 names the partner, unless the partner is the creator (already listed).
   if (config.metadataPolicy === 2n && !config.partner.equals(creator)) keys.push(r(config.partner));
   tx.add(ix(PROGRAM_ID, keys, bytes(1, len(meta.name), len(meta.symbol), len(meta.uri),
     field(meta.name, 32), field(meta.symbol, 16), field(meta.uri, 200))));
   if (firstBuy && firstBuy.maxIn > 0n) {
-    tx.add(createAtaIx(creator, creator, k.mint));
+    tx.add(createAtaIx(creator, creator, k.mint, k.baseProgram));
     addAll(tx, wrapIfNative(creator, config.quoteMint, firstBuy.maxIn));
     tx.add(tradeIx({ ...k, config: config.address }, creator, KIND.buyExactIn, firstBuy.maxIn, firstBuy.minOut,
-      ata(creator, config.quoteMint), ata(creator, k.mint), null));
+      ata(creator, config.quoteMint), ata(creator, k.mint, k.baseProgram), null));
     if (config.quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(ata(creator, NATIVE_MINT), creator));
   }
   return { tx, curve, keys: k };
@@ -613,15 +633,15 @@ export const holderActivation = (pos, slot) => !pos || pos.inactive === 0n ? nul
 /** holder_stake (14): from the owner's account for the mint into the holder vault. */
 export function holderStakeTx(l, owner, amount) {
   return new Transaction().add(ix(PROGRAM_ID, [
-    w(l.curve), r(l.config), ws(owner), w(holderPosition(l.curve, owner)), w(ata(owner, l.mint)), w(holderVault(l.curve)),
-    r(l.authority), r(l.mint), r(TOKEN_PROGRAM_ID), r(SystemProgram.programId),
+    w(l.curve), r(l.config), ws(owner), w(holderPosition(l.curve, owner)), w(ata(owner, l.mint, l.baseProgram)), w(holderVault(l.curve)),
+    r(l.authority), r(l.mint), r(l.baseProgram), r(SystemProgram.programId),
   ], bytes(14, amount)));
 }
 
 /** holder_unstake (15): back to the owner's account for the mint, once the lock has passed. */
 export function holderUnstakeTx(l, owner, amount) {
-  return new Transaction().add(createAtaIx(owner, owner, l.mint), ix(PROGRAM_ID, [
-    w(l.curve), rs(owner), w(holderPosition(l.curve, owner)), w(ata(owner, l.mint)), w(holderVault(l.curve)), r(l.authority), r(TOKEN_PROGRAM_ID),
+  return new Transaction().add(createAtaIx(owner, owner, l.mint, l.baseProgram), ix(PROGRAM_ID, [
+    w(l.curve), rs(owner), w(holderPosition(l.curve, owner)), w(ata(owner, l.mint, l.baseProgram)), w(holderVault(l.curve)), r(l.authority), r(l.baseProgram),
   ], bytes(15, amount)));
 }
 
@@ -671,6 +691,7 @@ export function tradeIx(l, trader, kind, a, b, traderQuote, traderBase, referrer
     r(l.authority), r(TOKEN_PROGRAM_ID)];
   if (referrer) keys.push(w(referrer));
   if (referrer && entry) keys.push(r(entry));
+  keys.push(...t22Tail(l.baseProgram ?? TOKEN_PROGRAM_ID));
   return ix(PROGRAM_ID, keys, bytes(kind, a, b));
 }
 
@@ -681,9 +702,9 @@ export function tradeIx(l, trader, kind, a, b, traderQuote, traderBase, referrer
 export function tradeTx(l, quoteMint, trader, kind, a, b, referrer, entry) {
   const tx = new Transaction();
   const buy = kind === KIND.buyExactIn || kind === KIND.buyExactOut;
-  tx.add(createAtaIx(trader, trader, quoteMint), createAtaIx(trader, trader, l.mint));
+  tx.add(createAtaIx(trader, trader, quoteMint), createAtaIx(trader, trader, l.mint, l.baseProgram));
   if (buy) addAll(tx, wrapIfNative(trader, quoteMint, kind === KIND.buyExactIn ? a : b));
-  tx.add(tradeIx(l, trader, kind, a, b, ata(trader, quoteMint), ata(trader, l.mint), referrer, entry));
+  tx.add(tradeIx(l, trader, kind, a, b, ata(trader, quoteMint), ata(trader, l.mint, l.baseProgram), referrer, entry));
   if (quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(ata(trader, quoteMint), trader));
   return tx;
 }
@@ -693,7 +714,7 @@ export const claimCreatorIx = (l, who, to) => ix(PROGRAM_ID,
 export const claimPlatformIx = (l, who, to) => ix(PROGRAM_ID,
   [w(l.curve), r(l.config), rs(who), w(to), w(l.quoteVault), r(l.authority), r(TOKEN_PROGRAM_ID)], bytes(7));
 export const claimVestingIx = (l, who, to) => ix(PROGRAM_ID,
-  [w(l.curve), r(l.config), rs(who), w(to), w(l.baseVault), r(l.authority), r(TOKEN_PROGRAM_ID)], bytes(9));
+  [w(l.curve), r(l.config), rs(who), w(to), w(l.baseVault), r(l.authority), r(l.baseProgram ?? TOKEN_PROGRAM_ID)], bytes(9));
 
 /** Claims quote fees into the claimer's associated account (unwrapped when SOL). */
 export function claimTx(l, quoteMint, who, platform) {
@@ -704,25 +725,26 @@ export function claimTx(l, quoteMint, who, platform) {
 }
 
 export const claimCreatorBaseIx = (l, who, to) => ix(PROGRAM_ID,
-  [w(l.curve), r(l.config), rs(who), w(to), w(l.baseVault), r(l.authority), r(TOKEN_PROGRAM_ID)], bytes(10));
+  [w(l.curve), r(l.config), rs(who), w(to), w(l.baseVault), r(l.authority), r(l.baseProgram ?? TOKEN_PROGRAM_ID)], bytes(10));
 export const claimPlatformBaseIx = (l, who, to) => ix(PROGRAM_ID,
-  [w(l.curve), r(l.config), rs(who), w(to), w(l.baseVault), r(l.authority), r(TOKEN_PROGRAM_ID)], bytes(11));
+  [w(l.curve), r(l.config), rs(who), w(to), w(l.baseVault), r(l.authority), r(l.baseProgram ?? TOKEN_PROGRAM_ID)], bytes(11));
 
 /** Claims base fees (base-fee configs) into the claimer's account for the mint. */
 export function claimBaseTx(l, who, platform) {
-  const to = ata(who, l.mint);
-  return new Transaction().add(createAtaIx(who, who, l.mint), (platform ? claimPlatformBaseIx : claimCreatorBaseIx)(l, who, to));
+  const to = ata(who, l.mint, l.baseProgram);
+  return new Transaction().add(createAtaIx(who, who, l.mint, l.baseProgram), (platform ? claimPlatformBaseIx : claimCreatorBaseIx)(l, who, to));
 }
 
 export function graduateTx(l, config, payer) {
   const p = poolKeys(l.mint);
-  const leftover = ata(config.leftoverReceiver, l.mint);
+  const leftover = ata(config.leftoverReceiver, l.mint, l.baseProgram);
   return new Transaction().add(
-    createAtaIx(payer, config.leftoverReceiver, l.mint),
+    createAtaIx(payer, config.leftoverReceiver, l.mint, l.baseProgram),
     ix(PROGRAM_ID, [
       w(l.curve), r(config.address), ws(payer), r(l.mint), r(l.authority), w(l.baseVault), w(l.quoteVault),
       r(config.quoteMint), w(leftover), r(TOKEN_PROGRAM_ID), r(SystemProgram.programId), r(POOL_PROGRAM_ID),
       w(p.pool), r(p.authority), w(p.baseVault), w(p.quoteVault), w(p.creatorPosition), w(p.platformPosition),
+      ...t22Tail(l.baseProgram),
     ], bytes(8)));
 }
 
@@ -755,15 +777,15 @@ export const cpmmCreatePoolFee = (data) => u64(data, 36);
 /** graduate_cpmm: the payer lends the create-pool fee and CPMM's rents, and gets the change back. */
 export function graduateCpmmTx(l, config, payer) {
   const k = cpmmKeys(l, config.quoteMint, config.cpmmIndex);
-  const leftover = ata(config.leftoverReceiver, l.mint);
+  const leftover = ata(config.leftoverReceiver, l.mint, l.baseProgram);
   return new Transaction().add(
     ComputeBudgetProgram.setComputeUnitLimit({ units: 400_000 }),
-    createAtaIx(payer, config.leftoverReceiver, l.mint),
+    createAtaIx(payer, config.leftoverReceiver, l.mint, l.baseProgram),
     ix(PROGRAM_ID, [
       w(l.curve), r(config.address), ws(payer), r(l.mint), w(l.authority), w(l.baseVault), w(l.quoteVault),
       r(config.quoteMint), w(leftover), r(TOKEN_PROGRAM_ID), r(SystemProgram.programId), r(CPMM_PROGRAM_ID),
       r(k.ammConfig), r(k.authority), w(k.pool), w(k.lpMint), w(k.lpAccount), w(k.vault0), w(k.vault1),
-      w(CPMM_FEE_RECEIVER), w(k.observation), r(ATA_PROGRAM_ID),
+      w(CPMM_FEE_RECEIVER), w(k.observation), r(ATA_PROGRAM_ID), ...t22Tail(l.baseProgram),
     ], bytes(17)));
 }
 
@@ -772,12 +794,13 @@ export function claimCpmmFeesTx(l, config, payer, sweepOnly = false) {
   const k = cpmmKeys(l, config.quoteMint, config.cpmmIndex);
   return new Transaction().add(
     ComputeBudgetProgram.setComputeUnitLimit({ units: 300_000 }),
-    createAtaIx(payer, l.authority, l.mint),
+    createAtaIx(payer, l.authority, l.mint, l.baseProgram),
     createAtaIx(payer, l.authority, config.quoteMint),
     ix(PROGRAM_ID, [
       w(l.curve), r(config.address), w(l.authority), w(l.baseVault), w(l.quoteVault), r(l.mint), r(config.quoteMint),
       r(TOKEN_PROGRAM_ID), r(SystemProgram.programId), r(CPMM_PROGRAM_ID), r(k.authority), w(k.pool), r(k.ammConfig),
-      w(k.vault0), w(k.vault1), w(ata(l.authority, l.mint)), w(ata(l.authority, config.quoteMint)), r(ATA_PROGRAM_ID), r(k.feeShare),
+      w(k.vault0), w(k.vault1), w(ata(l.authority, l.mint, l.baseProgram)), w(ata(l.authority, config.quoteMint)), r(ATA_PROGRAM_ID), r(k.feeShare),
+      ...t22Tail(l.baseProgram),
     ], sweepOnly ? bytes(18, 1) : bytes(18)));
 }
 
@@ -785,38 +808,43 @@ export function claimCpmmFeesTx(l, config, payer, sweepOnly = false) {
 export const raydiumPoolUrl = (pool) => `https://raydium.io/liquidity/increase/?mode=add&pool_id=${pool.toBase58()}&cluster=devnet`;
 
 export function vestTx(l, creator) {
-  return new Transaction().add(createAtaIx(creator, creator, l.mint), claimVestingIx(l, creator, ata(creator, l.mint)));
+  return new Transaction().add(createAtaIx(creator, creator, l.mint, l.baseProgram), claimVestingIx(l, creator, ata(creator, l.mint, l.baseProgram)));
 }
 
-/** A pool swap; `lpEnabled` (decodePool's) adds the LP state the swap then needs. */
-export function swapTx(mint, quoteMint, trader, side, amount, minOut, lpEnabled = false) {
+/**
+ * A pool swap; `lpEnabled` (decodePool's) adds the LP state the swap then
+ * needs. The pool v3 builders take the base mint's program last
+ * (Token-2022 for a Token-2022 launch's pool).
+ */
+export function swapTx(mint, quoteMint, trader, side, amount, minOut, lpEnabled = false, baseProgram = TOKEN_PROGRAM_ID) {
   const p = poolKeys(mint);
-  const tx = new Transaction().add(createAtaIx(trader, trader, quoteMint), createAtaIx(trader, trader, mint));
+  const tx = new Transaction().add(createAtaIx(trader, trader, quoteMint), createAtaIx(trader, trader, mint, baseProgram));
   if (side === 0) addAll(tx, wrapIfNative(trader, quoteMint, amount));
   const keys = [w(p.pool), r(p.authority), w(p.baseVault), w(p.quoteVault), rs(trader),
-    w(ata(trader, quoteMint)), w(ata(trader, mint)), r(TOKEN_PROGRAM_ID)];
+    w(ata(trader, quoteMint)), w(ata(trader, mint, baseProgram)), r(TOKEN_PROGRAM_ID)];
   if (lpEnabled) keys.push(w(p.lpState));
+  keys.push(...t22Tail(baseProgram));
   tx.add(ix(POOL_PROGRAM_ID, keys, bytes(1, side, amount, minOut)));
   if (quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(ata(trader, quoteMint), trader));
   return tx;
 }
 
-export function addLiquidityTx(mint, quoteMint, owner, maxQuote, maxBase, minShares) {
+export function addLiquidityTx(mint, quoteMint, owner, maxQuote, maxBase, minShares, baseProgram = TOKEN_PROGRAM_ID) {
   const p = poolKeys(mint);
   const tx = new Transaction().add(createAtaIx(owner, owner, quoteMint));
   addAll(tx, wrapIfNative(owner, quoteMint, maxQuote));
   tx.add(ix(POOL_PROGRAM_ID, [w(p.pool), w(positionAddress(p.pool, owner)), ws(owner), w(ata(owner, quoteMint)),
-    w(ata(owner, mint)), w(p.baseVault), w(p.quoteVault), r(SystemProgram.programId), r(TOKEN_PROGRAM_ID)],
+    w(ata(owner, mint, baseProgram)), w(p.baseVault), w(p.quoteVault), r(SystemProgram.programId), r(TOKEN_PROGRAM_ID), ...t22Tail(baseProgram)],
   bytes(2, maxQuote, maxBase, minShares)));
   if (quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(ata(owner, quoteMint), owner));
   return tx;
 }
 
-export function removeLiquidityTx(mint, quoteMint, owner, shares, minQuote, minBase) {
+export function removeLiquidityTx(mint, quoteMint, owner, shares, minQuote, minBase, baseProgram = TOKEN_PROGRAM_ID) {
   const p = poolKeys(mint);
-  const tx = new Transaction().add(createAtaIx(owner, owner, quoteMint), createAtaIx(owner, owner, mint));
+  const tx = new Transaction().add(createAtaIx(owner, owner, quoteMint), createAtaIx(owner, owner, mint, baseProgram));
   tx.add(ix(POOL_PROGRAM_ID, [w(p.pool), w(positionAddress(p.pool, owner)), rs(owner), w(ata(owner, quoteMint)),
-    w(ata(owner, mint)), w(p.baseVault), w(p.quoteVault), r(p.authority), r(TOKEN_PROGRAM_ID)],
+    w(ata(owner, mint, baseProgram)), w(p.baseVault), w(p.quoteVault), r(p.authority), r(TOKEN_PROGRAM_ID), ...t22Tail(baseProgram)],
   bytes(3, shares, minQuote, minBase)));
   if (quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(ata(owner, quoteMint), owner));
   return tx;
@@ -842,22 +870,22 @@ export function enableLpTx(mint, payer) {
 }
 
 /** Adds liquidity for LP tokens, into the owner's associated LP account. */
-export function addLiquidityLpTx(mint, quoteMint, owner, maxQuote, maxBase, minLp) {
+export function addLiquidityLpTx(mint, quoteMint, owner, maxQuote, maxBase, minLp, baseProgram = TOKEN_PROGRAM_ID) {
   const p = poolKeys(mint);
   const tx = new Transaction().add(createAtaIx(owner, owner, quoteMint), createAtaIx(owner, owner, p.lpMint));
   addAll(tx, wrapIfNative(owner, quoteMint, maxQuote));
-  tx.add(ix(POOL_PROGRAM_ID, [w(p.pool), w(p.lpState), w(p.lpMint), rs(owner), w(ata(owner, quoteMint)), w(ata(owner, mint)),
-    w(ata(owner, p.lpMint)), w(p.baseVault), w(p.quoteVault), r(p.authority), r(TOKEN_PROGRAM_ID)], bytes(6, maxQuote, maxBase, minLp)));
+  tx.add(ix(POOL_PROGRAM_ID, [w(p.pool), w(p.lpState), w(p.lpMint), rs(owner), w(ata(owner, quoteMint)), w(ata(owner, mint, baseProgram)),
+    w(ata(owner, p.lpMint)), w(p.baseVault), w(p.quoteVault), r(p.authority), r(TOKEN_PROGRAM_ID), ...t22Tail(baseProgram)], bytes(6, maxQuote, maxBase, minLp)));
   if (quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(ata(owner, quoteMint), owner));
   return tx;
 }
 
 /** Burns LP tokens for their share of the reserves. */
-export function removeLiquidityLpTx(mint, quoteMint, owner, lp, minQuote, minBase) {
+export function removeLiquidityLpTx(mint, quoteMint, owner, lp, minQuote, minBase, baseProgram = TOKEN_PROGRAM_ID) {
   const p = poolKeys(mint);
-  const tx = new Transaction().add(createAtaIx(owner, owner, quoteMint), createAtaIx(owner, owner, mint));
+  const tx = new Transaction().add(createAtaIx(owner, owner, quoteMint), createAtaIx(owner, owner, mint, baseProgram));
   tx.add(ix(POOL_PROGRAM_ID, [w(p.pool), w(p.lpState), w(p.lpMint), rs(owner), w(ata(owner, p.lpMint)), w(ata(owner, quoteMint)),
-    w(ata(owner, mint)), w(p.baseVault), w(p.quoteVault), r(p.authority), r(TOKEN_PROGRAM_ID)], bytes(7, lp, minQuote, minBase)));
+    w(ata(owner, mint, baseProgram)), w(p.baseVault), w(p.quoteVault), r(p.authority), r(TOKEN_PROGRAM_ID), ...t22Tail(baseProgram)], bytes(7, lp, minQuote, minBase)));
   if (quoteMint.equals(NATIVE_MINT)) tx.add(closeAccountIx(ata(owner, quoteMint), owner));
   return tx;
 }
@@ -879,8 +907,8 @@ export function unstakeTx(mint, owner, lp) {
 // --------------------------------------------------------- SPL helpers
 
 /** CreateIdempotent: `owner`'s associated token account for `mint`, if missing. */
-export function createAtaIx(payer, owner, mint) {
-  return ix(ATA_PROGRAM_ID, [ws(payer), w(ata(owner, mint)), r(owner), r(mint), r(SystemProgram.programId), r(TOKEN_PROGRAM_ID)],
+export function createAtaIx(payer, owner, mint, program = TOKEN_PROGRAM_ID) {
+  return ix(ATA_PROGRAM_ID, [ws(payer), w(ata(owner, mint, program)), r(owner), r(mint), r(SystemProgram.programId), r(program)],
     Buffer.from([1]));
 }
 
@@ -917,8 +945,8 @@ export async function fetchCurves(conn) {
   return list.map(({ pubkey, account }) => decodeCurve(account.data, pubkey)).filter(Boolean);
 }
 
-export async function fetchBalance(conn, owner, mint) {
-  const a = await conn.getAccountInfo(ata(owner, mint));
+export async function fetchBalance(conn, owner, mint, program = TOKEN_PROGRAM_ID) {
+  const a = await conn.getAccountInfo(ata(owner, mint, program));
   return tokenAmount(a?.data);
 }
 
@@ -935,6 +963,46 @@ export function decodeMetadata(data) {
   };
   return { updateAuthority: key(data, 1), name: str(), symbol: str(), uri: str() };
 }
+
+/**
+ * A Token-2022 mint's TokenMetadata extension (the launchpad's Token-2022
+ * launches keep their metadata in the mint): { updateAuthority (null when
+ * none), name, symbol, uri }, or null. The extensions follow the mint
+ * padded to 165 bytes and its account-type byte (1): type u16, length u16,
+ * value; TokenMetadata is type 19.
+ */
+export function decodeMintMetadata(data) {
+  if (!data || data.length < 170 || data[165] !== 1) return null;
+  const view = new DataView(data.buffer, data.byteOffset, data.length);
+  for (let at = 166; at + 4 <= data.length;) {
+    const type = view.getUint16(at, true), len = view.getUint16(at + 2, true);
+    if (type === 19 && at + 4 + len <= data.length) {
+      let p = at + 4 + 64; // the update authority, then the mint
+      const str = () => {
+        const n = view.getUint32(p, true);
+        const out = new TextDecoder().decode(data.slice(p + 4, p + 4 + n));
+        p += 4 + n;
+        return out;
+      };
+      const auth = key(data, at + 4);
+      return { updateAuthority: auth.equals(PublicKey.default) ? null : auth, name: str(), symbol: str(), uri: str() };
+    }
+    if (type === 0) break; // uninitialized: the end
+    at += 4 + len;
+  }
+  return null;
+}
+
+/** Where a launch's metadata is: the mint for a Token-2022 launch, else Metaplex's account. */
+export const metadataAccount = (l) => (l.token2022 ? l.mint : l.metadata);
+/** Its name, symbol and URI from that account's data. */
+export const decodeLaunchMetadata = (l, data) => (l.token2022 ? decodeMintMetadata(data) : decodeMetadata(data));
+
+/** A Token-2022 launch's mint size, with the metadata in it (SPEC-v3): its rent is part of the launch's. */
+export const token2022MintSize = (name, symbol, uri) => {
+  const len = (x) => new TextEncoder().encode(x).length;
+  return 318 + len(name) + len(symbol) + len(uri);
+};
 
 /**
  * The curve trades in a transaction, read from the program's own log: each

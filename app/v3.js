@@ -242,6 +242,7 @@ function configLines(c) {
       : `Graduates at ${quoteText(c, c.threshold)}; migration fee ${pct(c.migrationFeeBps)}; locked liquidity ${pct(c.lpCreatorBps)} creator / ${pct(10_000n - c.lpCreatorBps)} platform; pool fee ${pct(c.poolFeeBps)}`,
     c.vestAmount > 0n ? `Creator vesting: ${tokenText(c, c.vestAmount)} tokens over ${c.vestDuration} slots after a ${c.vestCliff}-slot cliff, from graduation` : "No creator vesting",
     `Metadata: ${v3.POLICIES[Number(c.metadataPolicy)]}`,
+    c.token2022 ? "Token: Token-2022, its name, symbol and URI in the mint (no other extensions)" : "Token: SPL Token, Metaplex metadata",
   ];
 }
 
@@ -384,9 +385,11 @@ async function loadLaunches() {
   try {
     const [curves, s] = await Promise.all([v3.fetchCurves(conn), conn.getSlot()]);
     slot = BigInt(s);
-    const metas = await conn.getMultipleAccountsInfo(curves.map((c) => v3.launchKeys(c.address).metadata));
+    // Metaplex's account, or the mint itself for a Token-2022 launch.
+    const keys = curves.map((c) => v3.launchKeys(c.address, configs.find((x) => x.address.equals(c.config))?.token2022));
+    const metas = await conn.getMultipleAccountsInfo(keys.map(v3.metadataAccount));
     launches = curves.map((curve, i) => {
-      const m = v3.decodeMetadata(metas[i]?.data);
+      const m = v3.decodeLaunchMetadata(keys[i], metas[i]?.data);
       return { curve, config: configs.find((c) => c.address.equals(curve.config)), name: m?.name ?? "?", symbol: m?.symbol ?? "", uri: m?.uri ?? "" };
     }).filter((l) => l.config).sort((a, b) => Number(b.curve.launchSlot - a.curve.launchSlot));
   } catch (e) {
@@ -539,7 +542,7 @@ async function showDetailNow(address) {
   if (!curve) return toast("That isn't a v3 launch.", null, true);
   const l = launches.find((x) => x.curve.address.equals(address));
   const config = configs.find((c) => c.address.equals(curve.config));
-  const keys = { ...v3.launchKeys(address), config: config.address };
+  const keys = { ...v3.launchKeys(address, config.token2022), config: config.address };
   // Showing the same launch again (after an action) keeps its verification result.
   const same = open?.curve.address.equals(address);
   open = { curve, config, keys, name: l?.name ?? "?", symbol: l?.symbol ?? "" };
@@ -662,7 +665,7 @@ async function loadHolders(o) {
   try {
     if (!o.trades) o.trades = await v3.fetchTrades(conn, o.curve.address, 60);
     const traders = [...new Set(o.trades.map((t) => t.trader.toBase58()))].map((k) => new PublicKey(k));
-    const accounts = traders.length ? await conn.getMultipleAccountsInfo(traders.map((t) => v3.ata(t, o.keys.mint))) : [];
+    const accounts = traders.length ? await conn.getMultipleAccountsInfo(traders.map((t) => v3.ata(t, o.keys.mint, o.keys.baseProgram))) : [];
     const n = accounts.filter((a) => v3.tokenAmount(a?.data) > 0n).length;
     if (open !== o) return;
     $("d-holders").textContent = `≥ ${n}`;
@@ -748,7 +751,7 @@ async function refreshWalletNow() {
   const o = open;
   const { curve, config: c, keys } = o;
   const me = wallet?.publicKey;
-  const [quoteBal, baseBal] = me ? await Promise.all([v3.fetchBalance(conn, me, c.quoteMint), v3.fetchBalance(conn, me, keys.mint)]) : [0n, 0n];
+  const [quoteBal, baseBal] = me ? await Promise.all([v3.fetchBalance(conn, me, c.quoteMint), v3.fetchBalance(conn, me, keys.mint, keys.baseProgram)]) : [0n, 0n];
   o.quoteBal = c.quoteMint.equals(v3.NATIVE_MINT) && me ? BigInt(await conn.getBalance(me)) : quoteBal;
   o.baseBal = baseBal;
   if (open !== o) return;
@@ -980,12 +983,15 @@ $("trade").onclick = async () => {
   const me = wallet.publicKey;
   let tx;
   if (p.pool) {
-    tx = v3.swapTx(keys.mint, c.quoteMint, me, p.side, p.amount, p.min, !!pool?.lpEnabled);
+    tx = v3.swapTx(keys.mint, c.quoteMint, me, p.side, p.amount, p.min, !!pool?.lpEnabled, keys.baseProgram);
   } else {
     let referrer = null;
     // The referral share is paid in the fee's token: the referrer needs an account for it.
     const refMint = p.feeInBase ? keys.mint : c.quoteMint;
-    if (p.ref && (await conn.getAccountInfo(v3.ata(REF, refMint)))) referrer = v3.ata(REF, refMint);
+    // A base-fee referral goes to their account under the base mint's program.
+    if (p.ref && (await conn.getAccountInfo(v3.ata(REF, refMint, p.feeInBase ? keys.baseProgram : v3.TOKEN_PROGRAM_ID)))) {
+      referrer = v3.ata(REF, refMint, p.feeInBase ? keys.baseProgram : v3.TOKEN_PROGRAM_ID);
+    }
     // On an allow-list config, a referrer the partner hasn't allowed would be refused: leave them out.
     let entry = null;
     if (referrer && c.referrerAllowlist) {
@@ -1026,7 +1032,8 @@ $("cpmm-collect").onclick = async () => {
   // A collect sweeps the launch's accounts too, so they hold tokens only if
   // someone sent them some: then sweep those in (CPMM refuses a collect
   // when it owes nothing); otherwise collect from CPMM.
-  const held = (await Promise.all([o.keys.mint, o.config.quoteMint].map((m) => patient(() => v3.fetchBalance(conn, o.keys.authority, m))))).some((n) => n > 0n);
+  const held = (await Promise.all([[o.keys.mint, o.keys.baseProgram], [o.config.quoteMint, v3.TOKEN_PROGRAM_ID]]
+    .map(([m, program]) => patient(() => v3.fetchBalance(conn, o.keys.authority, m, program))))).some((n) => n > 0n);
   if (await send(v3.claimCpmmFeesTx(o.keys, o.config, wallet.publicKey, held), `Collect pool fees for ${o.name}`)) await reshow(o);
 };
 
@@ -1096,16 +1103,16 @@ $("lp-add").onclick = async () => {
   // Base in proportion, rounded up, with 1% room; the program takes only what the shares need.
   const base = (q * pool.base * 101n) / (pool.quote * 100n) + 1n;
   const tx = o.lpState
-    ? v3.addLiquidityLpTx(o.keys.mint, c.quoteMint, wallet.publicKey, q, base, 1n)
-    : v3.addLiquidityTx(o.keys.mint, c.quoteMint, wallet.publicKey, q, base, 1n);
+    ? v3.addLiquidityLpTx(o.keys.mint, c.quoteMint, wallet.publicKey, q, base, 1n, o.keys.baseProgram)
+    : v3.addLiquidityTx(o.keys.mint, c.quoteMint, wallet.publicKey, q, base, 1n, o.keys.baseProgram);
   if (await send(tx, "Add liquidity")) await reshow(o);
 };
 $("lp-remove").onclick = async () => {
   const o = open;
   if (!o) return;
   const tx = o.lpState
-    ? v3.removeLiquidityLpTx(o.keys.mint, o.config.quoteMint, wallet.publicKey, o.myLp, 0n, 0n)
-    : v3.removeLiquidityTx(o.keys.mint, o.config.quoteMint, wallet.publicKey, o.myShares, 0n, 0n);
+    ? v3.removeLiquidityLpTx(o.keys.mint, o.config.quoteMint, wallet.publicKey, o.myLp, 0n, 0n, o.keys.baseProgram)
+    : v3.removeLiquidityTx(o.keys.mint, o.config.quoteMint, wallet.publicKey, o.myShares, 0n, 0n, o.keys.baseProgram);
   if (await send(tx, "Remove liquidity")) await reshow(o);
 };
 $("lp-enable").onclick = async () => {
@@ -1221,7 +1228,7 @@ function claimButton(text, run) {
 
 function dashRow(l) {
   const c = l.config;
-  const keys = { ...v3.launchKeys(l.curve.address), config: c.address };
+  const keys = { ...v3.launchKeys(l.curve.address, c.token2022), config: c.address };
   const row = Object.assign(document.createElement("div"), { className: "dash-row card" });
   row.dataset.curve = l.curve.address.toBase58();
   const head = Object.assign(document.createElement("div"), { className: "dash-head" });
@@ -1303,7 +1310,7 @@ function vestSchedule(l) {
 
 function platformRow(l) {
   const c = l.config;
-  const keys = { ...v3.launchKeys(l.curve.address), config: c.address };
+  const keys = { ...v3.launchKeys(l.curve.address, c.token2022), config: c.address };
   const row = Object.assign(document.createElement("div"), { className: "line dash-line" });
   const owed = l.curve.platformBaseFees > 0n ? `${quoteText(c, l.curve.platformFees)} + ${tokenText(c, l.curve.platformBaseFees)} ${l.symbol}` : quoteText(c, l.curve.platformFees);
   row.append(Object.assign(document.createElement("span"), { textContent: `${l.name} (${l.symbol}): ${owed}` }),
@@ -1399,7 +1406,7 @@ function stakeAmount(max) {
 $("s-stake").onclick = async () => {
   if (!stake) return;
   const o = stake.o;
-  const held = await v3.fetchBalance(conn, wallet.publicKey, o.keys.mint);
+  const held = await v3.fetchBalance(conn, wallet.publicKey, o.keys.mint, o.keys.baseProgram);
   const a = stakeAmount(held);
   if (a === null) return;
   if (await send(v3.holderStakeTx(o.keys, wallet.publicKey, a), "Stake")) await reshow(o);
@@ -1547,7 +1554,7 @@ function launchRow(c, l) {
     el("span", { className: "owed", textContent: `to claim ${owed}` }),
   );
   if (isMe(c.feeRecipient) && (l.curve.platformFees > 0n || l.curve.platformBaseFees > 0n)) {
-    const keys = { ...v3.launchKeys(l.curve.address), config: c.address };
+    const keys = { ...v3.launchKeys(l.curve.address, c.token2022), config: c.address };
     const b = el("button", { className: "btn claim", textContent: "Claim" });
     b.onclick = async () => {
       b.disabled = true;
@@ -1664,6 +1671,7 @@ function applyTemplate() {
   F("holder").value = bpsText(t.holderShareBps ?? 0n);
   F("allowlist").checked = !!t.referrerAllowlist;
   F("base-fees").checked = !!t.baseFees;
+  F("token2022").checked = !!t.token2022;
   F("mig-fee").value = bpsText(t.migrationFeeBps);
   F("mig-creator").value = bpsText(t.migrationCreatorBps);
   F("lp-creator").value = bpsText(t.lpCreatorBps);
@@ -1727,6 +1735,7 @@ function readNewConfig() {
       holderShareBps: bps("holder", "Holders' share"),
       cpmm: F("graduate").value === "own" ? null : { index: 0n, burnLp: F("graduate").value === "cpmm-burn" },
       baseFees: F("base-fees").checked, referrerAllowlist: F("allowlist").checked,
+      token2022: F("token2022").checked,
       segments,
     };
     const checked = v3.checkConfig(p);
