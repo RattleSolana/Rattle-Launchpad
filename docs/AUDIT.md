@@ -198,7 +198,7 @@ and Token Metadata programs, against the model (`V3_VM_CASES`, 400 run).
 |---|---|---|---|
 | V1 | A curve's reserve is always `Q(sold)`: what a trade costs or pays depends only on where it starts and ends, so splitting, reordering or round-tripping trades gains nothing | `trade_core` sets `reserve = q(c, new_sold)` | `trading_is_path_independent_and_cannot_be_farmed`, `split_trades_cost_the_same_as_one`, `a_round_trip_returns_exactly_the_cost_less_fees`, `round_trips_extract_nothing` |
 | V2 | The quote vault holds reserve + creator fees + platform fees, plus whatever anyone gave it, which no instruction changes | `surplus()` before and after every instruction that moves quote; ACCOUNTING (16) | `random_launches_match_the_model` (after every step) |
-| V3 | The base vault holds total supply − sold while trading, vesting + leftover just after graduation, and unvested tokens after | checks after each trade, graduation and vesting claim | `random_launches_match_the_model` |
+| V3 | The base vault holds total supply − sold while trading, vesting + leftover just after graduation, and unvested tokens after, plus whatever anyone gave it, which no instruction changes | `base_surplus()` before and after each trade, graduation and vesting claim; ACCOUNTING (16). Until the second review this was an exact equality, which a single donated token broke for good (S-1) | `random_launches_match_the_model`, `base_tokens_donated_to_the_curve_do_not_block_trading`, `base_tokens_donated_to_the_curve_do_not_block_graduation_or_vesting` |
 | V4 | Supply is fixed at launch: the whole supply is minted, then the mint authority is removed; there is no freeze authority | `launch` | `launch_mints_the_fixed_supply_and_records_the_source` |
 | V5 | Fees: creator + referral + platform = fee, every fee rounds up, every share rounds down, rates stay within the config's caps | `trade_core`, `rate` | `trading_is_path_independent_and_cannot_be_farmed`, `fee_schedules_stay_between_their_ends_and_only_fall` |
 | V6 | The pool opens at no less than the curve's closing price, within 3·10⁻⁶ of it | config validation (both roundings on at least 2²⁰ units) | `graduation_and_vesting`, `random_launches_match_the_model` |
@@ -219,7 +219,9 @@ slot, and finally the real instruction must succeed. Accounts the caller
 may choose (their own token accounts, the referrer) are checked to be of
 the right mint. Separately tested: re-initialising a config or a curve,
 launching on an account the creator doesn't control, pre-funded program
-addresses (config, mint, vaults, metadata, pool, pool vaults, positions),
+addresses (config, mint, vaults, metadata, pool, pool vaults, positions;
+for SPL quote mints only, until the second review showed that a wrapped-SOL
+vault treats pre-funded SOL as a balance: S-2),
 Token-2022 and fake quote mints, someone else claiming creator fees,
 platform fees, vesting or locked pool fees, the leftover going to anyone
 but the configured receiver, and unknown or short instruction data.
@@ -237,6 +239,21 @@ Found while building v3, each with the test that shows it:
 | V-5 | Info | Failed account creation came back as CALL_FAILED, hiding ALREADY_INITIALIZED | errors pass through | `config_creation_is_guarded` |
 | V-6 | High (liveness) | With wrapped SOL as the quote, no launch could ever graduate. A new wrapped-SOL account's balance is its lamports above the runtime's rent minimum. The programs fund accounts at a fixed 6,960 lamports a byte, above today's minimum, so the pool's new quote vault already held a balance, and `open` required it to hold exactly what the curve moved in. SOL sent to the vault's address beforehand did the same at any rent. Found while first exercising the wrapped-SOL path | `open` counts what the vaults hold before the liquidity arrives and requires them to grow by exactly what the curve moved; anything already there sits outside the books (V2, V7 still hold) | `wrapped_sol_donated_to_the_pool_vault_does_not_block_graduation` (fails before the fix with ACCOUNTING), `random_wrapped_sol_launches_match_the_model` |
 
+## Second review (independent)
+
+An independent review, by an auditor that hadn't seen the review above,
+read the programs from scratch and proved each finding with a test in
+Solana's VM. Each fix comes with a regression test that fails on the code
+before it.
+
+| # | Severity | Finding | Fix | Test |
+|---|---|---|---|---|
+| S-1 | Critical | One base token sent to a curve's base vault (a plain SPL transfer, by anyone) stopped every trade, graduation and vesting claim for good: each required the vault to hold exactly what the books said. After sell-out it stranded everything the launch raised. | The base vault is checked like the quote vault: what it holds above the books is recorded before each trade, graduation and vesting claim and may not change (`base_surplus`). Exact amounts still move; donations stay put. (290bf8f) | `base_tokens_donated_to_the_curve_do_not_block_trading`, `base_tokens_donated_to_the_curve_do_not_block_graduation_or_vesting` |
+| S-2 | Critical, wrapped-SOL configs | No wrapped-SOL launch could graduate, with no attacker: the pool's new quote vault already held a balance (rent paid above today's minimum shows up as balance in a native account) and `open` required it to hold exactly the curve's amount. SOL sent to the vault's address did the same at any rent. Also found independently while first exercising the wrapped-SOL path (V-6). | `open` requires its vaults to grow by exactly what the curve moves in. (f97e5f1) The fixed rent figure (6,960 lamports a byte) still over-funds new accounts slightly; it goes when the compiler can read the rent sysvar, and no check depends on it now. | `wrapped_sol_donated_to_the_pool_vault_does_not_block_graduation`, `random_wrapped_sol_launches_match_the_model` |
+| S-3 | Low/Medium | A trader can name their own quote account as the referrer and get the referral share back. | A design choice, kept: referrals are for the apps and bots that route trades, and a platform that doesn't want them sets `referral_share_bps = 0`, which pays a named referrer nothing. | `referrals_can_be_turned_off` |
+| S-4 | Low | With metadata policy 2 (the partner may update), a partner couldn't launch on its own config: it had to name itself twice and was refused as a duplicate account. | When the creator is the partner, policy 2 is policy 1 and the launch takes 12 accounts; the app leaves the partner out. (0c5c0ed) | `a_partner_can_launch_on_its_own_policy_2_config` |
+| S-5 | Info | The spec described `maxSold` with a step-down the program doesn't take; dust and stuck surplus weren't documented; the quote mint's authority is a trust assumption. | SPEC-v3 gives the closed form the program uses; the limitations below cover dust and donations; the quote mint's issuer was already listed. | spec and docs |
+
 ## Trust model and known limitations
 
 * **Partners set the terms.** A config is the partner's and fixed once
@@ -247,7 +264,12 @@ Found while building v3, each with the test that shows it:
   stop that launch. SOL launches use wrapped SOL, which has none.
 * **Self-referral.** The referrer is any quote account the trader names, so
   a trader can refer themself and keep the referral share: a discount of at
-  most `referral_share` of the non-creator fee, by the partner's choice.
+  most `referral_share` of the non-creator fee, by the partner's choice. A
+  platform that doesn't want referrals sets `referral_share_bps = 0`.
+* **Donations and dust stay put.** Tokens or SOL sent straight to a curve's
+  or a pool's vaults, and the slight rent over-funding of wrapped-SOL
+  vaults, sit outside the books for good: no instruction pays them out.
+  Rounding dust (always in the curve's or pool's favour) stays the same way.
 * **Anyone can graduate** a sold-out launch and pays the pool's rent;
   amounts are fixed by the config, so the caller can't change them.
 * **No fees in the base token**: fees are collected in the quote token only.

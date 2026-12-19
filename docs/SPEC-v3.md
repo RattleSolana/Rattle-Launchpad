@@ -165,9 +165,11 @@ The inverse, used by exact-in buys and exact-out sells:
 
     maxSold(q) = the largest s ≤ S with Q(s) ≤ q
 
-found by taking the last segment whose `q0[i] ≤ q`, then
-`o = min(len[i], ⌊(q − q0[i]) · vt[i] / (vq[i] + q − q0[i])⌋)` and
-stepping `o` down while `q0[i] + q_i(o) > q` (at most one step).
+found by taking the last segment whose `q0[i] ≤ q`, then, with
+`r = q − q0[i]`, `o = min(len[i], ⌊r · vt[i] / (vq[i] + r)⌋)`. No step
+down is needed: a segment's quote for `o` tokens is `⌈vq·o / (vt − o)⌉`,
+and `o ≤ r·vt/(vq + r)` gives `vq·o ≤ r·(vt − o)`, so its quote is at most
+`r`.
 
 ## Fees
 

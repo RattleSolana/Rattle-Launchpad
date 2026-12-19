@@ -1307,6 +1307,27 @@ fn base_tokens_donated_to_the_curve_do_not_block_graduation_or_vesting() {
     assert_eq!(env.amount(&l.base_vault), 10, "only the donations are left");
 }
 
+/// A platform that doesn't want referrals (which a trader can always name
+/// themself for) turns them off with `referral_share_bps = 0`: a named
+/// referrer is then paid nothing, and the platform keeps its whole share.
+/// (Second review, F3.)
+#[test]
+fn referrals_can_be_turned_off() {
+    let mut env = Env::new();
+    let mut p = simple_params();
+    p.referral_share_bps = 0;
+    let config = env.config(&p);
+    let creator = env.user();
+    let l = env.launch(&config, &creator, 0);
+    let t = env.trader(&l, 1 << 62);
+    let q = env.quote_mint;
+    let mine = env.token_account(&q, &t.kp.pubkey(), 0);
+    env.warp(100);
+    env.trade(&l, Kind::BuyExactIn, &t, 10_000_000_000, 0, Some(mine)).unwrap();
+    assert_eq!(env.amount(&mine), 0, "no referral share");
+    assert!(env.curve(&l).platform_fees > 0);
+}
+
 /// Metadata policy 2 (the partner may update): a partner can launch on its
 /// own config, and then holds the update authority as the creator.
 /// (Second review, F4: it had to name itself twice and was refused as a
