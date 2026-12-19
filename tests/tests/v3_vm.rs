@@ -8,6 +8,7 @@
 //! sets the number of random launches (default 12).
 
 use litesvm::LiteSVM;
+use rattle_launchpad_tests::compile_v3;
 use rattle_launchpad_tests::gen::*;
 use rattle_launchpad_tests::model::{self, Config, ConfigParams, FeeMode, Kind};
 use solana_account::Account;
@@ -66,32 +67,9 @@ fn metadata_program() -> Address {
     Address::from_str("metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s").unwrap()
 }
 
-fn byte_literal(b: &[u8]) -> String {
-    b.iter().map(|b| format!("\\x{b:02x}")).collect()
-}
-
-/// A v3 program, compiled with `hash` as its source hash.
-fn compile(root: &str, hash: &[u8; 32]) -> Vec<u8> {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../programs/v3");
-    let zero = byte_literal(&[0u8; 32]);
-    let mut read = |name: &str| {
-        let src = std::fs::read_to_string(format!("{dir}/{name}")).ok()?;
-        if name == "ids.rt" {
-            let marker = format!("pub fn source_hash() -> u64 {{\n    b\"{zero}\"");
-            assert_eq!(src.matches(&marker).count(), 1, "the source hash literal");
-            return Some(src.replace(&marker, &format!("pub fn source_hash() -> u64 {{\n    b\"{}\"", byte_literal(hash))));
-        }
-        Some(src)
-    };
-    let src = read(root).unwrap();
-    let out = rattle_svm_v3::compile_files(root, &src, &mut read, rattle_svm_v3::Options::default())
-        .unwrap_or_else(|e| panic!("{}", e.render()));
-    rattle_svm_v3::elf::write(&out)
-}
-
 fn programs() -> &'static (Vec<u8>, Vec<u8>) {
     static P: OnceLock<(Vec<u8>, Vec<u8>)> = OnceLock::new();
-    P.get_or_init(|| (compile("launchpad.rt", &SOURCE_HASH), compile("pool.rt", &SOURCE_HASH)))
+    P.get_or_init(|| (compile_v3("launchpad.rt", &SOURCE_HASH), compile_v3("pool.rt", &SOURCE_HASH)))
 }
 
 // -------------------------------------------------------------- addresses
@@ -701,7 +679,7 @@ fn launch_mints_the_fixed_supply_and_records_the_source() {
         let curve = env.blank_curve();
         let l = Launch::new(curve.pubkey(), config, creator.pubkey());
         let grief = env.user();
-        let ixs: Vec<_> = [l.mint, l.base_vault, l.quote_vault].iter().map(|k| transfer(&grief.pubkey(), k, 1_000_000)).collect();
+        let ixs: Vec<_> = [l.mint, l.base_vault, l.quote_vault, metadata_address(&l.mint)].iter().map(|k| transfer(&grief.pubkey(), k, 1_000_000)).collect();
         env.send(&ixs, &[&grief]).unwrap();
         let ix = env.launch_ix(&l, policy);
         env.send(&[ix.clone()], &[&creator, &curve]).unwrap();
@@ -1259,6 +1237,9 @@ fn the_pool_refuses_every_substitution() {
     let ix = env.swap_ix(&l, &t, 1, 1_000_000_000, 0);
     let alt = env.swap_ix(&l2, &t2, 1, 1_000_000_000, 0);
     matrix(&mut env, &ix, &alt, &[&t.kp], &[5, 6], "swap sell");
+    // Someone pre-funds the trader's position address: adding still works.
+    let pos = position_address(&l.pool().pool, &t.kp.pubkey());
+    env.send(&[transfer(&payer.pubkey(), &pos, 1_000_000)], &[&payer]).unwrap();
     let ix = env.add_ix(&l, &t, 1_000_000_000, 1 << 50, 0);
     let alt = env.add_ix(&l2, &t2, 1_000_000_000, 1 << 50, 0);
     matrix(&mut env, &ix, &alt, &[&t.kp], &[3, 4], "add_liquidity");
@@ -1352,4 +1333,31 @@ fn unknown_and_malformed_instructions_fail() {
     assert_eq!(code(&env.send(&[ix.clone()], &[&t.kp])), Some(7));
     ix.data = words(2, &[1_000]);
     assert_eq!(code(&env.send(&[ix], &[&t.kp])), Some(7));
+}
+
+/// The heaviest instructions fit Solana's limits with room to spare (the
+/// app asks for these budgets).
+#[test]
+fn compute_budgets() {
+    let mut env = Env::new();
+    let config = env.config(&simple_params());
+    let creator = env.user();
+    let curve = env.blank_curve();
+    let l = Launch::new(curve.pubkey(), config, creator.pubkey());
+    let units = |env: &mut Env, ixs: &[Instruction], signers: &[&Keypair]| {
+        env.svm.expire_blockhash();
+        let tx = Transaction::new(signers, Message::new(&[&[compute_limit(1_400_000)], ixs].concat(), Some(&signers[0].pubkey())), env.svm.latest_blockhash());
+        env.svm.send_transaction(tx).unwrap().compute_units_consumed
+    };
+    let launch = { let ix = env.launch_ix(&l, 0); units(&mut env, &[ix], &[&creator, &curve]) };
+    let t = env.trader(&l, 1 << 62);
+    let buy = { let ix = env.trade_ix(&l, Kind::BuyExactIn, &t, 1_000_000_000, 0, None); units(&mut env, &[ix], &[&t.kp]) };
+    let rest = Config::new(simple_params()).unwrap().sale_amount - env.curve(&l).sold;
+    { let ix = env.trade_ix(&l, Kind::BuyExactOut, &t, rest, u64::MAX, None); units(&mut env, &[ix], &[&t.kp]) };
+    let payer = env.user();
+    let left = env.token_account(&l.mint, &env.leftover.pubkey(), 0);
+    let graduate = { let ix = env.graduate_ix(&l, &payer.pubkey(), &left); units(&mut env, &[ix], &[&payer]) };
+    let swap = { let ix = env.swap_ix(&l, &t, 0, 1_000_000, 0); units(&mut env, &[ix], &[&t.kp]) };
+    eprintln!("compute units: launch {launch}, buy {buy}, graduate {graduate}, pool swap {swap}");
+    assert!(launch < 400_000 && buy < 200_000 && graduate < 1_000_000 && swap < 200_000);
 }

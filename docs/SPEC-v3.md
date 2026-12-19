@@ -281,23 +281,72 @@ it when `duration = 0`).
 
 ## Pool v3 (`programs/v3/pool.rt`)
 
-A constant-product pool with fees in the quote token, owned by its LP
-positions. One pool per base mint, at the program address `("pool", mint)`;
-only a launchpad v3 curve's authority can open one, for its own mint.
+A constant-product pool with fees in the quote token, owned by its
+liquidity positions. One pool per base mint, at the program address
+`("pool", mint)`; only a launchpad v3 curve's authority can open one, for
+its own mint, and that authority signs only inside `graduate`. Its vaults
+are `("base", pool)` and `("quote", pool)`, owned by `("authority", pool)`.
 
-Pool, 256 bytes: magic, launchpad curve [32], base mint [32], quote mint
-[32], base vault [32], quote vault [32], reserves (quote, base), total
-shares, fee_bps, acc (u128, quote fee per share, scaled by 2^64), fees
-owed, bumps.
+Pool, 256 bytes:
 
-Positions: program addresses `("position", pool, owner)` for ordinary
-liquidity and `("locked", pool, owner)` for the graduation positions:
-owner [32], shares, fee debt (u128), locked flag.
+| Offset | Field |
+|---:|---|
+| 0 | magic `"RPOOLV3\0"` |
+| 8 | curve [32] |
+| 40 | base mint [32] |
+| 72 | quote mint [32] |
+| 104 | creator [32] |
+| 136 | fee recipient [32] |
+| 168 | quote reserve |
+| 176 | base reserve |
+| 184 | total shares |
+| 192 | fee_bps |
+| 200 | acc, low word; 208 high word: quote fee per share, scaled by 2^64 |
+| 216 | fees owed (in the quote vault, not in the reserve) |
+| 224, 232, 240, 248 | bumps: authority, base vault, quote vault, pool |
 
-* swap_exact_in(side, amount_in, min_out): buying base pays
-  `fee = ⌈in · fee_bps / 10,000⌉` out of the quote in; selling base takes
-  the fee out of the quote out. Outputs round down.
-* add_liquidity(max_quote, max_base, min_shares) and
-  remove_liquidity(shares, min_quote, min_base) for ordinary positions.
-* claim_fees(): `acc · shares / 2^64 − debt`, rounded down.
-* Locked positions can claim fees and nothing else.
+Position, 128 bytes: magic `"RPOSV3\0\0"` (0), pool [32] (8), owner [32]
+(40), shares (72), snapshot of acc (80 low, 88 high), pending fees (96),
+locked (104), bump (112). Ordinary positions are at
+`("position", pool, owner)`; the two graduation creates are locked, at
+`("locked-creator", pool)` and `("locked-platform", pool)` (by role, so a
+creator who is also the fee recipient still gets two distinct accounts).
+Every instruction that takes a position checks its address from its seeds.
+
+The vaults hold the reserves plus the fees owed; anything more (a
+donation) stays there unaccounted. Every instruction checks that this
+surplus is the same after it as before it.
+
+Instructions (tag, then u64 numbers):
+
+| Tag | Instruction | Accounts |
+|---:|---|---|
+| 0 | open(quote, base) | pool w, authority, base vault w, quote vault w, creator's locked position w, platform's locked position w, base mint, quote mint, curve, config, curve authority s, curve base vault w, curve quote vault w, payer w s, system, token |
+| 1 | swap(side, amount_in, min_out) | pool w, authority, base vault w, quote vault w, trader s, trader quote w, trader base w, token |
+| 2 | add_liquidity(max_quote, max_base, min_shares) | pool w, position w, owner w s, owner quote w, owner base w, base vault w, quote vault w, system, token |
+| 3 | remove_liquidity(shares, min_quote, min_base) | pool w, position w, owner s, owner quote w, owner base w, base vault w, quote vault w, authority, token |
+| 4 | claim_fees() | pool w, position w, owner s, owner quote w, quote vault w, authority, token |
+
+* **open**: `L = ⌊√(quote · base)⌋` shares; the creator's locked position
+  gets `⌊L · lp_creator_bps / 10,000⌋`, the platform's the rest. The pool
+  takes `quote` and `base` from the curve's vaults.
+* **swap**, side 0 (buy base): `fee = ⌈in · fee_bps / 10,000⌉`,
+  `net = in − fee`, `out = ⌊base · net / (quote + net)⌋`. Side 1 (sell
+  base): `gross = ⌊quote · in / (base + in)⌋`, `fee = ⌈gross · fee_bps /
+  10,000⌉`, `out = gross − fee`. Either way the fee leaves the reserve:
+  `acc += ⌊fee · 2^64 / shares⌋`, fees owed `+= fee`. ZERO_AMOUNT if
+  nothing comes out, SLIPPAGE below `min_out`.
+* **add_liquidity**: `shares = min(⌊max_quote · S / quote⌋, ⌊max_base · S /
+  base⌋)`; takes `⌈shares · quote / S⌉` and `⌈shares · base / S⌉`. The
+  position is created on first use.
+* **remove_liquidity**: gives `⌊shares · quote / S⌋` and `⌊shares · base /
+  S⌋`; LOCKED for locked positions.
+* **claim_fees**: settles the position (`pending += (acc − snapshot) ·
+  shares / 2^64`, rounded down, computed without leaving 128 bits) and pays
+  `pending`; NOTHING_TO_CLAIM when that's zero.
+
+Before any change to a position's shares, its fees are settled. Because
+every share of a fee rounds down, the positions together are owed no more
+than the fees taken, so fees owed never goes negative. Locked liquidity
+(at least 2^20 shares) means the pool can never be emptied, so the share
+price can't be manipulated from an empty pool.

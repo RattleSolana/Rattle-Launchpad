@@ -4,7 +4,9 @@
 //!   cargo run --release --example build
 //!
 //! These are the bytes to deploy, and what a deployed program is checked
-//! against.
+//! against. v3 (`launchpad-v3.so`, `pool-v3.so`) is built with rattle-svm
+//! v0.1.0 and records the git commit it was built from, so the v3 sources
+//! must be committed first.
 
 fn main() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
@@ -16,5 +18,23 @@ fn main() {
         let path = format!("{out}/{name}.so");
         std::fs::write(&path, &so).unwrap();
         println!("{name}: {} bytes -> target/deploy/{name}.so", so.len());
+    }
+    let git = |args: &[&str]| {
+        let o = std::process::Command::new("git").args(args).current_dir(root).output().unwrap();
+        String::from_utf8(o.stdout).unwrap()
+    };
+    if !git(&["status", "--porcelain", "programs/v3"]).trim().is_empty() {
+        panic!("programs/v3 has uncommitted changes: commit them, so the build can record the commit");
+    }
+    let commit = git(&["rev-parse", "HEAD"]);
+    let commit = commit.trim();
+    let mut revision = [0u8; 32];
+    for i in 0..20 {
+        revision[i] = u8::from_str_radix(&commit[2 * i..2 * i + 2], 16).unwrap();
+    }
+    for (name, root_file) in [("launchpad-v3", "launchpad.rt"), ("pool-v3", "pool.rt")] {
+        let so = rattle_launchpad_tests::compile_v3(root_file, &revision);
+        std::fs::write(format!("{out}/{name}.so"), &so).unwrap();
+        println!("{name}: {} bytes, commit {commit} -> target/deploy/{name}.so", so.len());
     }
 }

@@ -176,3 +176,81 @@ Both programs were then upgraded in place on devnet.
   both fit the default 200,000 compute units in tests.
 * **Fixtures.** The tests load the Token Metadata program dumped from devnet
   (`tests/fetch-fixtures.sh`); it isn't kept in this repository.
+
+# Launchpad v3: invariants, trust model, review
+
+v3 is two new programs, [`programs/v3/launchpad.rt`](../programs/v3/launchpad.rt)
+and [`programs/v3/pool.rt`](../programs/v3/pool.rt), specified in
+[`docs/SPEC-v3.md`](SPEC-v3.md), built with rattle-svm v0.1.0. v2 above is
+unchanged and stays deployed. The same caveat holds: **nobody has audited
+v3**, it runs on devnet only, and its contracts are not machine-checked.
+The review below is the author's own, not an independent one.
+
+Tests: [`tests/tests/v3_model.rs`](../tests/tests/v3_model.rs) checks the
+reference model ([`tests/src/model.rs`](../tests/src/model.rs)) over random
+configs (`V3_CASES`, 100,000 run); [`tests/tests/v3_vm.rs`](../tests/tests/v3_vm.rs)
+runs both programs in litesvm with mainnet features and the real SPL Token
+and Token Metadata programs, against the model (`V3_VM_CASES`, 400 run).
+
+## Invariants
+
+| # | Invariant | Enforced by | Tests |
+|---|---|---|---|
+| V1 | A curve's reserve is always `Q(sold)`: what a trade costs or pays depends only on where it starts and ends, so splitting, reordering or round-tripping trades gains nothing | `trade_core` sets `reserve = q(c, new_sold)` | `trading_is_path_independent_and_cannot_be_farmed`, `split_trades_cost_the_same_as_one`, `a_round_trip_returns_exactly_the_cost_less_fees`, `round_trips_extract_nothing` |
+| V2 | The quote vault holds reserve + creator fees + platform fees, plus whatever anyone gave it, which no instruction changes | `surplus()` before and after every instruction that moves quote; ACCOUNTING (16) | `random_launches_match_the_model` (after every step) |
+| V3 | The base vault holds total supply − sold while trading, vesting + leftover just after graduation, and unvested tokens after | checks after each trade, graduation and vesting claim | `random_launches_match_the_model` |
+| V4 | Supply is fixed at launch: the whole supply is minted, then the mint authority is removed; there is no freeze authority | `launch` | `launch_mints_the_fixed_supply_and_records_the_source` |
+| V5 | Fees: creator + referral + platform = fee, every fee rounds up, every share rounds down, rates stay within the config's caps | `trade_core`, `rate` | `trading_is_path_independent_and_cannot_be_farmed`, `fee_schedules_stay_between_their_ends_and_only_fall` |
+| V6 | The pool opens at no less than the curve's closing price, within 3·10⁻⁶ of it | config validation (both roundings on at least 2²⁰ units) | `graduation_and_vesting`, `random_launches_match_the_model` |
+| V7 | The pool's k never falls; positions are owed no more fees than the pool took; the pool vaults hold reserves + fees owed | `swap`, `settle`, `surplus()` in `pool.rt` | `the_pool_keeps_k_and_pays_no_more_fees_than_it_took`, `random_launches_match_the_model` |
+| V8 | Graduation liquidity is locked forever; only its fees can be claimed, by the creator and the fee recipient | `locked` flag, LOCKED (29) | `random_launches_match_the_model` |
+| V9 | Vesting pays nothing before graduation + cliff, then linearly, and never more than the allocation | `claim_vesting` | `random_launches_match_the_model` |
+| V10 | Only the launchpad, inside `graduate`, can open a pool, and only for that curve's mint | `open` requires the curve authority's signature, which only the launchpad can give | `the_pool_refuses_every_substitution` |
+
+## Account checks
+
+Every instruction of both programs is run through `matrix()`: each
+account other than the signers and the caller's own token accounts is
+replaced in turn by a fresh key, a byte-for-byte copy at another address, a
+copy owned by another program, and the matching account of a second launch
+on the same config; each must fail. Then every writable flag and every
+signature is removed in turn, every account is duplicated into the next
+slot, and finally the real instruction must succeed. Accounts the caller
+may choose (their own token accounts, the referrer) are checked to be of
+the right mint. Separately tested: re-initialising a config or a curve,
+launching on an account the creator doesn't control, pre-funded program
+addresses (config, mint, vaults, metadata, pool, pool vaults, positions),
+Token-2022 and fake quote mints, someone else claiming creator fees,
+platform fees, vesting or locked pool fees, the leftover going to anyone
+but the configured receiver, and unknown or short instruction data.
+
+## Review findings and fixes
+
+Found while building v3, each with the test that shows it:
+
+| # | Severity | Finding | Fix | Test |
+|---|---|---|---|---|
+| V-1 | High (liveness) | Q rounds up, so a curve can reach its threshold a few tokens before the sale amount. Those tokens then cost nothing, every buy of them failed with ZERO_AMOUNT, and the launch could never sell out or graduate. A buy_exact_out to that exact point would strand any launch | the buy that completes the sale may cost nothing; free tokens can't be sold for anything, since Q depends only on tokens sold | found by `random_launches_match_the_model` (400 launches); the model and spec carry the rule |
+| V-2 | High (model) | The reference model narrowed a segment's quote to u64 before the overflow check, so it accepted overflowing configs | check in u128 before narrowing, in the model and the program | `quote_is_monotone_and_the_inverse_is_exact` (100,000 configs) |
+| V-3 | Low | Positions were trusted by owner and contents, not by address | each position's address is checked from its seeds and stored bump | `the_pool_refuses_every_substitution` (copy at another address) |
+| V-4 | Low (design) | Locked positions keyed by owner would collide when the creator is also the fee recipient, making graduation impossible (duplicate accounts) | they're keyed by role: `("locked-creator", pool)`, `("locked-platform", pool)` | `random_launches_match_the_model` |
+| V-5 | Info | Failed account creation came back as CALL_FAILED, hiding ALREADY_INITIALIZED | errors pass through | `config_creation_is_guarded` |
+
+## Trust model and known limitations
+
+* **Partners set the terms.** A config is the partner's and fixed once
+  created: fee schedule, shares, curve, supply, vesting and recipients.
+  Creators choose a config; traders should read it (the app shows it).
+* **The quote mint's issuer.** A quote token with a freeze authority (USDC
+  has one) can be frozen by its issuer, curve vaults included, which would
+  stop that launch. SOL launches use wrapped SOL, which has none.
+* **Self-referral.** The referrer is any quote account the trader names, so
+  a trader can refer themself and keep the referral share: a discount of at
+  most `referral_share` of the non-creator fee, by the partner's choice.
+* **Anyone can graduate** a sold-out launch and pays the pool's rent;
+  amounts are fixed by the config, so the caller can't change them.
+* **No fees in the base token**: fees are collected in the quote token only.
+* **LP is position accounts**, not transferable SPL LP tokens.
+* **Token-2022** mints are refused, for quote and base.
+* Not audited by a third party; devnet only; the contracts are not
+  machine-checked yet (the prover run waits on a Linux build machine).
