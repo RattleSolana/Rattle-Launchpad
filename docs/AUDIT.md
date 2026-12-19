@@ -254,6 +254,62 @@ before it.
 | S-4 | Low | With metadata policy 2 (the partner may update), a partner couldn't launch on its own config: it had to name itself twice and was refused as a duplicate account. | When the creator is the partner, policy 2 is policy 1 and the launch takes 12 accounts; the app leaves the partner out. (0c5c0ed) | `a_partner_can_launch_on_its_own_policy_2_config` |
 | S-5 | Info | The spec described `maxSold` with a step-down the program doesn't take; dust and stuck surplus weren't documented; the quote mint's authority is a trust assumption. | SPEC-v3 gives the closed form the program uses; the limitations below cover dust and donations; the quote mint's issuer was already listed. | spec and docs |
 
+## Changes since the second review (for a third review)
+
+Two new money paths, both after the second review, and not yet reviewed
+by anyone but their author. Each is in the spec, the model and the VM
+tests, with substitution matrices; this list is where a third review
+should start.
+
+**Fees in both tokens** (config option, `fee_mode` bit 4; 416d1e6):
+
+* Buys on such a config pay their fee in base tokens out of the gross
+  tokens the curve sells; sells still pay in quote. Exact-in buys take
+  `fee = ⌈tokens · rate⌉`; exact-out buys gross up `⌈a · 10⁴ / (10⁴ − rate)⌉`
+  and must fit the tokens left (SOLD_OUT otherwise).
+* The completing buy may leave the buyer nothing (`net = 0`), like V-1:
+  otherwise the last tokens of a sale could be unsellable.
+* Base fees accrue on the curve (offsets 280, 288) and are paid from the
+  base vault by two new instructions, 10 (creator) and 11 (fee
+  recipient), any time, before or after graduation.
+* Every base-vault check now counts the base fees owed (`base_owed`), and
+  graduation's after-check is vesting + leftover + base fees owed.
+* A buy's referral share is paid in base tokens: the referrer account must
+  be of the launch's mint for those buys, of the quote mint otherwise.
+* fee_mode bits other than the schedule (0–2) and bit 4 are refused.
+* Client: a SOL first buy closes the wrapped-SOL account in the same
+  transaction.
+* Tests: `the_fee_mode_takes_only_its_known_bits`,
+  `base_fee_trades_refuse_every_substitution`,
+  `base_fee_claims_refuse_every_substitution`,
+  `base_fees_survive_graduation_and_donations`,
+  `the_completing_base_fee_buy_may_leave_the_buyer_nothing`, the random
+  launches in both modes, and the model's books in both tokens.
+
+**LP tokens** (pool instructions 5–9):
+
+* `enable_lp`, by anyone, once per pool: creates an LP mint (authority the
+  pool's authority, no freeze authority), a stake vault and an LP state,
+  all at program addresses, and mints every existing share into the stake
+  vault. Old pools keep working; their positions become staked LP.
+* Afterwards tags 2 and 3 refuse (LP_ENABLED); liquidity is added for LP
+  (6) and removed by burning it (7). Positions are LP staked (8) and
+  unstaked (9); locked positions can do neither (LOCKED), and the stake
+  vault never signs a burn, so locked liquidity can't leave.
+* Fees of unstaked LP are swept into the quote reserve before anything
+  changes the shares or the staked amount. The rounding argument that
+  positions are owed no more than the fees taken now covers the sweep
+  too: worth checking.
+* Checks are deltas, not equalities: LP burned outside the pool or sent to
+  the stake vault must not block anything (the S-1 lesson).
+* Attack surface to check: the LP mint, stake vault and LP state taken
+  from seeds; `check_lp_account` (right mint, never the stake vault);
+  delegates burning LP (SPL semantics: the delegate chooses where the
+  proceeds go); the sweep's effect on share value; position creation in
+  `stake`; anyone calling `enable_lp` on any pool.
+* Tests: `lp_tokens_keep_the_books` (model), `lp_tokens_match_the_model`,
+  `lp_rules_hold`, `lp_instructions_refuse_every_substitution` (VM).
+
 ## Trust model and known limitations
 
 * **Partners set the terms.** A config is the partner's and fixed once
@@ -272,8 +328,12 @@ before it.
   Rounding dust (always in the curve's or pool's favour) stays the same way.
 * **Anyone can graduate** a sold-out launch and pays the pool's rent;
   amounts are fixed by the config, so the caller can't change them.
-* **No fees in the base token**: fees are collected in the quote token only.
-* **LP is position accounts**, not transferable SPL LP tokens.
+* **Fees in both tokens are a partner's choice** per config; base fees and
+  base referrals are paid in the launch's own token.
+* **Unstaked LP earns part of its fees.** Its fees go to the reserve,
+  shared by all LP; staked LP earns its whole share. Stake to earn it.
+* **LP burned outside the pool** is gone: its share of the reserves
+  passes to every other LP.
 * **Token-2022** mints are refused, for quote and base.
 * Not audited by a third party; devnet only; the contracts are not
   machine-checked yet (the prover run waits on a Linux build machine).

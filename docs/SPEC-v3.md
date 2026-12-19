@@ -384,3 +384,87 @@ every share of a fee rounds down, the positions together are owed no more
 than the fees taken, so fees owed never goes negative. Locked liquidity
 (at least 2^20 shares) means the pool can never be emptied, so the share
 price can't be manipulated from an empty pool.
+
+### LP tokens (pool instructions 5–9)
+
+Liquidity becomes a transferable SPL token, one LP token per share, while
+everything above keeps working: swaps, the two locked positions and every
+claim. Positions stay as the way to earn fees: a position is LP tokens
+*staked* with the pool, held in the pool's stake vault, and the two
+locked positions are LP tokens held there for good. LP tokens outside a
+position are ordinary tokens: anyone may hold, transfer or trade them, and
+they redeem for their share of the reserves.
+
+**Accounts**, per pool, all made by `enable_lp`:
+
+* LP mint `("lp", pool)`: SPL Token mint, 6 decimals, mint authority the
+  pool's authority `("authority", pool)`, no freeze authority.
+* Stake vault `("staked", pool)`: the LP mint's token account owned by the
+  pool's authority. It holds every staked share.
+* LP state `("lp-state", pool)`, 96 bytes: magic `"RLPSV3\0\0"` (0), pool
+  [32] (8), staked (40), mark (48 low, 56 high: the value of `acc` when
+  unstaked fees were last swept), bumps: mint (64), stake vault (72),
+  state (80).
+* The pool's bump word (248) keeps its bump in its low byte; byte 249 is 1
+  once LP is enabled.
+
+**Invariants**, from `enable_lp` on: `staked` = the sum of all
+positions' shares, held in the stake vault; LP supply ≤ the pool's total
+shares `S`, equal unless holders burned LP outside the pool (which gives
+its share of the reserves to everyone else); `S − staked` shares are
+unstaked. Each LP instruction checks that the supply and the stake vault
+moved by exactly what it minted, burned or moved, rather than that they
+equal the books, so LP burned or sent to the stake vault by anyone can't
+block the pool.
+
+**Fees.** Swaps are unchanged: they add `⌊fee · 2^64 / S⌋` to `acc`, over
+all shares. Staked shares claim theirs through their positions, as now.
+The share of unstaked LP has no position to claim it, so it is *swept
+into the reserve*: before any instruction that changes `S` or `staked`,
+
+    unstaked fees = ⌊(acc − mark) · (S − staked) / 2^64⌋    (as in claim_fees)
+    quote reserve += unstaked fees;  fees owed −= unstaked fees;  mark = acc
+
+That compounds unstaked holders' fees into the reserve, which every LP
+token owns a share of: unstaked LP earns only its share of its own fees,
+and the rest goes to all LP, staked or not. Stake to earn all of them.
+Rounding down everywhere keeps the positions' claims plus sweeps within
+the fees taken, so fees owed never goes negative. Staking or unstaking
+moves no reserve, so it can't capture a sweep.
+
+**Instructions:**
+
+| Tag | Instruction | Accounts |
+|---:|---|---|
+| 5 | enable_lp() | pool w, LP state w, LP mint w, stake vault w, authority, payer w s, system, token |
+| 6 | add_liquidity_lp(max_quote, max_base, min_lp) | pool w, LP state w, LP mint w, owner s, owner quote w, owner base w, owner LP w, base vault w, quote vault w, authority, token |
+| 7 | remove_liquidity_lp(lp, min_quote, min_base) | pool w, LP state w, LP mint w, owner s, owner LP w, owner quote w, owner base w, base vault w, quote vault w, authority, token |
+| 8 | stake(lp) | pool w, LP state w, position w, owner w s, owner LP w, stake vault w, system, token |
+| 9 | unstake(lp) | pool w, LP state w, position w, owner s, owner LP w, stake vault w, authority, token |
+
+* **enable_lp**: anyone, once per pool (ALREADY_INITIALIZED after); the
+  payer pays the three accounts' rent. Mints `S` LP into the stake vault
+  (every existing share is in a position), sets `staked = S`, `mark = acc`,
+  and marks the pool. Works for pools opened before LP tokens existed:
+  nothing about their positions changes.
+* **add_liquidity_lp**: sweep; shares as add_liquidity; takes the same
+  amounts; mints `shares` LP to the owner's LP account (unstaked);
+  SLIPPAGE below `min_lp`.
+* **remove_liquidity_lp**: sweep; burns `lp` from the owner's LP account
+  (the owner signs as its owner or delegate; never the stake vault) and pays `⌊lp · quote / S⌋` and
+  `⌊lp · base / S⌋`. Never touches staked LP, so locked liquidity can't
+  leave.
+* **stake**: sweep; settles the position (creating an unlocked one at
+  `("position", pool, owner)` on first use; LOCKED for a locked one), moves `lp` from the owner's LP
+  account into the stake vault, `shares += lp`, `staked += lp`.
+* **unstake**: sweep; LOCKED for locked positions; settles, `shares −= lp`,
+  `staked −= lp`, moves `lp` from the stake vault to the owner's LP account.
+* **Tags 2 and 3** (position add and remove) refuse with LP_ENABLED (31) once
+  LP is enabled, so LP supply can't drift from `S`: add with tag 6 and
+  stake, unstake and remove with tag 7.
+* **claim_fees** (4) is unchanged, for staked positions, locked or not.
+
+Instructions 6–9 refuse with LP_NOT_ENABLED (32) before `enable_lp`.
+Each LP instruction also checks the LP mint, stake vault and LP state
+addresses from their seeds, the LP accounts' mint, and that the vault and
+surplus checks above still hold.

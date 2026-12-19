@@ -532,6 +532,14 @@ pub struct Position {
     pub locked: bool,
 }
 
+/// A pool's LP state once LP tokens are enabled: shares staked in
+/// positions, and the fee index when unstaked LP's fees were last swept.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lp {
+    pub staked: u64,
+    pub mark: u128,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pool {
     pub quote: u64,
@@ -662,5 +670,95 @@ impl Pool {
         self.quote -= q;
         self.base -= b;
         Ok((q, b))
+    }
+
+    /// Enables LP tokens: every share so far is staked (pool instruction 5).
+    pub fn enable_lp(&self) -> Lp {
+        Lp { staked: self.shares, mark: self.acc }
+    }
+
+    /// Sweeps unstaked LP's fees since the mark into the quote reserve.
+    pub fn sweep(&mut self, lp: &mut Lp) {
+        let fees = share_of(self.acc - lp.mark, self.shares - lp.staked);
+        self.quote += fees;
+        self.fees_owed -= fees;
+        lp.mark = self.acc;
+    }
+
+    /// Fees unstaked LP would sweep now.
+    pub fn unstaked_fees(&self, lp: &Lp) -> u64 {
+        share_of(self.acc - lp.mark, self.shares - lp.staked)
+    }
+
+    /// Adds liquidity for LP tokens (6); returns (LP minted, quote taken, base taken).
+    pub fn add_lp(&mut self, lp: &mut Lp, max_quote: u64, max_base: u64, min_lp: u64) -> Result<(u64, u64, u64)> {
+        let (mut pool, mut l) = (self.clone(), *lp);
+        pool.sweep(&mut l);
+        let s = pool.shares as u128;
+        let shares = (max_quote as u128 * s / pool.quote as u128).min(max_base as u128 * s / pool.base as u128);
+        if shares == 0 {
+            return Err(Error::ZeroAmount);
+        }
+        if shares < min_lp as u128 || shares >= 1 << 63 {
+            return Err(Error::Slippage);
+        }
+        let shares = shares as u64;
+        let q = ceil_div(shares as u128 * pool.quote as u128, s) as u64;
+        let b = ceil_div(shares as u128 * pool.base as u128, s) as u64;
+        pool.shares += shares;
+        pool.quote += q;
+        pool.base += b;
+        (*self, *lp) = (pool, l);
+        Ok((shares, q, b))
+    }
+
+    /// Burns unstaked LP for its share of the reserves (7); returns (quote out, base out).
+    pub fn remove_lp(&mut self, lp: &mut Lp, amount: u64, min_quote: u64, min_base: u64) -> Result<(u64, u64)> {
+        if amount == 0 || amount > self.shares - lp.staked {
+            return Err(Error::ZeroAmount);
+        }
+        let (mut pool, mut l) = (self.clone(), *lp);
+        pool.sweep(&mut l);
+        let s = pool.shares as u128;
+        let q = (amount as u128 * pool.quote as u128 / s) as u64;
+        let b = (amount as u128 * pool.base as u128 / s) as u64;
+        if q < min_quote || b < min_base {
+            return Err(Error::Slippage);
+        }
+        pool.shares -= amount;
+        pool.quote -= q;
+        pool.base -= b;
+        (*self, *lp) = (pool, l);
+        Ok((q, b))
+    }
+
+    /// Stakes LP into a position (8).
+    pub fn stake(&mut self, lp: &mut Lp, p: &mut Position, amount: u64) -> Result<()> {
+        if p.locked {
+            return Err(Error::Locked);
+        }
+        if amount == 0 {
+            return Err(Error::ZeroAmount);
+        }
+        self.sweep(lp);
+        self.settle(p);
+        p.shares += amount;
+        lp.staked += amount;
+        Ok(())
+    }
+
+    /// Unstakes LP from a position (9).
+    pub fn unstake(&mut self, lp: &mut Lp, p: &mut Position, amount: u64) -> Result<()> {
+        if p.locked {
+            return Err(Error::Locked);
+        }
+        if amount == 0 || amount > p.shares {
+            return Err(Error::ZeroAmount);
+        }
+        self.sweep(lp);
+        self.settle(p);
+        p.shares -= amount;
+        lp.staked -= amount;
+        Ok(())
     }
 }

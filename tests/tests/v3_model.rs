@@ -326,3 +326,131 @@ fn the_pool_keeps_k_and_pays_no_more_fees_than_it_took() {
         }
     }
 }
+
+/// LP tokens (pool instructions 5–9): LP supply is always the pool's
+/// shares, staked LP is exactly what positions hold, the fees claimable plus
+/// those unstaked LP will sweep never exceed the fees owed, and no LP
+/// instruction lowers what a share of the reserves is worth.
+#[test]
+fn lp_tokens_keep_the_books() {
+    let mut rng = Rng(0x5eed_000b);
+    let mut done = [0u64; 5]; // adds, removes, stakes, unstakes, sweeps that moved fees
+    for _ in 0..cases() {
+        let q = rng.wide(1 << 50) + 1_000_000;
+        let b = rng.wide(1 << 55) + 1_000_000;
+        let (mut pool, creator, platform) = Pool::open(q, b, rng.range(1, 1_000), rng.range(0, 10_000));
+        let mut positions = vec![
+            Position { shares: creator, locked: true, ..Default::default() },
+            Position { shares: platform, locked: true, ..Default::default() },
+        ];
+        // Some trading before LP is enabled.
+        for _ in 0..rng.below(5) {
+            let _ = pool.buy(rng.wide(pool.quote), 0);
+        }
+        let mut lp = pool.enable_lp();
+        assert_eq!(lp.staked, pool.shares, "enabling stakes every share");
+        positions.extend([Position::default(); 3]);
+        let mut held = [0u64; 3]; // unstaked LP of three holders
+        let mut vault_q = pool.quote as u128 + pool.fees_owed as u128;
+        for _ in 0..150 {
+            let before = pool.clone();
+            let k = pool.quote as u128 * pool.base as u128;
+            let h = rng.below(3) as usize;
+            let lp_op = match rng.below(8) {
+                0 => {
+                    let amt = rng.wide(pool.quote);
+                    if pool.buy(amt, 0).is_ok() {
+                        vault_q += amt as u128;
+                    }
+                    false
+                }
+                1 => {
+                    let amt = rng.wide(pool.base);
+                    if let Ok(out) = pool.sell(amt, 0) {
+                        vault_q -= out as u128;
+                    }
+                    false
+                }
+                2 => {
+                    let i = rng.below(5) as usize;
+                    let mut p = positions[i];
+                    if let Ok(paid) = pool.claim(&mut p) {
+                        positions[i] = p;
+                        vault_q -= paid as u128;
+                    }
+                    false
+                }
+                3 => {
+                    let (mq, mb) = (rng.wide(pool.quote), rng.wide(pool.base));
+                    if let Ok((minted, qq, bb)) = pool.add_lp(&mut lp, mq, mb, 0) {
+                        assert!(qq <= mq && bb <= mb);
+                        held[h] += minted;
+                        done[0] += 1;
+                        vault_q += qq as u128;
+                        // Taking it straight back returns no more than was put in.
+                        let (mut p2, mut l2) = (pool.clone(), lp);
+                        let (bq, bb2) = p2.remove_lp(&mut l2, minted, 0, 0).unwrap();
+                        assert!(bq <= qq && bb2 <= bb, "an add and a remove extract nothing");
+                    }
+                    true
+                }
+                4 => {
+                    let amount = rng.range(0, held[h]);
+                    if let Ok((qq, _)) = pool.remove_lp(&mut lp, amount, 0, 0) {
+                        held[h] -= amount;
+                        vault_q -= qq as u128;
+                        done[1] += 1;
+                    } else {
+                        assert!(amount == 0, "a holder can always burn their LP");
+                    }
+                    true
+                }
+                5 => {
+                    let amount = rng.range(0, held[h]);
+                    let mut p = positions[2 + h];
+                    if pool.stake(&mut lp, &mut p, amount).is_ok() {
+                        positions[2 + h] = p;
+                        held[h] -= amount;
+                        done[2] += 1;
+                    }
+                    true
+                }
+                6 => {
+                    let mut p = positions[2 + h];
+                    let amount = rng.range(0, p.shares);
+                    if pool.unstake(&mut lp, &mut p, amount).is_ok() {
+                        positions[2 + h] = p;
+                        held[h] += amount;
+                        done[3] += 1;
+                    }
+                    true
+                }
+                _ => {
+                    // Locked positions can't unstake or take more.
+                    let i = rng.below(2) as usize;
+                    let mut p = positions[i];
+                    assert_eq!(pool.unstake(&mut lp, &mut p, 1), Err(Error::Locked));
+                    assert_eq!(pool.stake(&mut lp, &mut p, 1), Err(Error::Locked));
+                    false
+                }
+            };
+            if lp_op && pool.quote > before.quote && pool.shares == before.shares {
+                done[4] += 1;
+            }
+            if lp_op {
+                // A share of the reserves is worth no less afterwards.
+                assert!(pool.quote as u128 * before.shares as u128 >= before.quote as u128 * pool.shares as u128);
+                assert!(pool.base as u128 * before.shares as u128 >= before.base as u128 * pool.shares as u128);
+            } else {
+                assert!(pool.quote as u128 * pool.base as u128 >= k, "k never falls");
+            }
+            assert_eq!(pool.shares, lp.staked + held.iter().sum::<u64>(), "LP supply is the pool's shares");
+            assert_eq!(lp.staked, positions.iter().map(|p| p.shares).sum::<u64>(), "staked LP is what positions hold");
+            assert!(vault_q >= pool.quote as u128 + pool.fees_owed as u128);
+            let claimable: u128 = positions.iter().map(|p| pool.claimable(p) as u128).sum();
+            assert!(claimable + pool.unstaked_fees(&lp) as u128 <= pool.fees_owed as u128, "fees owed cover every claim");
+            assert!(positions[0].shares == creator && positions[1].shares == platform, "locked liquidity stays");
+        }
+    }
+    assert!(done.iter().all(|&n| n > 0), "every LP operation ran: {done:?}");
+}

@@ -1598,8 +1598,15 @@ fn compute_budgets() {
     let left = env.token_account(&l.mint, &env.leftover.pubkey(), 0);
     let graduate = { let ix = env.graduate_ix(&l, &payer.pubkey(), &left); units(&mut env, &[ix], &[&payer]) };
     let swap = { let ix = env.swap_ix(&l, &t, 0, 1_000_000, 0); units(&mut env, &[ix], &[&t.kp]) };
-    eprintln!("compute units: launch {launch}, buy {buy}, graduate {graduate}, pool swap {swap}");
+    let enable = { let ix = env.enable_lp_ix(&l, &payer.pubkey()); units(&mut env, &[ix], &[&payer]) };
+    let h = env.holder(&l, &t, 1 << 40);
+    let add = { let ix = env.add_lp_ix(&l, &h, 1 << 30, 1 << 40, 0); units(&mut env, &[ix], &[&h.t.kp]) };
+    let pos = position_address(&l.pool().pool, &h.t.kp.pubkey());
+    let stake = { let ix = env.stake_ix(&l, &pos, &h, 1 << 10); units(&mut env, &[ix], &[&h.t.kp]) };
+    let remove = { let ix = env.remove_lp_ix(&l, &h, 1 << 10, 0, 0); units(&mut env, &[ix], &[&h.t.kp]) };
+    eprintln!("compute units: launch {launch}, buy {buy}, graduate {graduate}, pool swap {swap}, enable_lp {enable}, add_lp {add}, stake {stake}, remove_lp {remove}");
     assert!(launch < 400_000 && buy < 200_000 && graduate < 1_000_000 && swap < 200_000);
+    assert!(enable < 200_000 && add < 200_000 && stake < 200_000 && remove < 200_000);
 }
 
 // ------------------------------------------------------------- base fees
@@ -1782,4 +1789,351 @@ fn the_completing_base_fee_buy_may_leave_the_buyer_nothing() {
     assert_eq!(env.curve(&l), m);
     assert_eq!(m.state, 1, "sold out");
     assert_eq!(env.amount(&t.base), before);
+}
+
+// -------------------------------------------------------------- LP tokens
+
+const WRONG_ADDRESS: u32 = 21;
+const LP_ENABLED: u32 = 31;
+const LP_NOT_ENABLED: u32 = 32;
+
+struct LpKeys {
+    state: Address,
+    mint: Address,
+    vault: Address,
+}
+
+fn lp_keys(l: &Launch) -> LpKeys {
+    let pool = l.pool().pool;
+    let p = pool_id();
+    LpKeys {
+        state: pda(&[b"lp-state", pool.as_ref()], &p),
+        mint: pda(&[b"lp", pool.as_ref()], &p),
+        vault: pda(&[b"staked", pool.as_ref()], &p),
+    }
+}
+
+/// An LP holder: a trader with an LP token account.
+struct Holder {
+    t: Trader,
+    lp: Address,
+}
+
+fn read_lp(d: &[u8]) -> model::Lp {
+    model::Lp { staked: u64_at(d, 40), mark: (u64_at(d, 56) as u128) << 64 | u64_at(d, 48) as u128 }
+}
+
+fn spl_burn(from: &Address, mint: &Address, owner: &Address, amount: u64) -> Instruction {
+    let mut data = vec![8u8];
+    data.extend_from_slice(&amount.to_le_bytes());
+    ix(token_program(), data, vec![AccountMeta::new(*from, false), AccountMeta::new(*mint, false), AccountMeta::new_readonly(*owner, true)])
+}
+
+impl Env {
+    fn enable_lp_ix(&self, l: &Launch, payer: &Address) -> Instruction {
+        let (p, k) = (l.pool(), lp_keys(l));
+        ix(pool_id(), words(5, &[]), vec![
+            AccountMeta::new(p.pool, false),
+            AccountMeta::new(k.state, false),
+            AccountMeta::new(k.mint, false),
+            AccountMeta::new(k.vault, false),
+            AccountMeta::new_readonly(p.authority, false),
+            AccountMeta::new(*payer, true),
+            AccountMeta::new_readonly(system_program(), false),
+            AccountMeta::new_readonly(token_program(), false),
+        ])
+    }
+
+    fn add_lp_ix(&self, l: &Launch, h: &Holder, max_quote: u64, max_base: u64, min_lp: u64) -> Instruction {
+        let (p, k) = (l.pool(), lp_keys(l));
+        ix(pool_id(), words(6, &[max_quote, max_base, min_lp]), vec![
+            AccountMeta::new(p.pool, false),
+            AccountMeta::new(k.state, false),
+            AccountMeta::new(k.mint, false),
+            AccountMeta::new_readonly(h.t.kp.pubkey(), true),
+            AccountMeta::new(h.t.quote, false),
+            AccountMeta::new(h.t.base, false),
+            AccountMeta::new(h.lp, false),
+            AccountMeta::new(p.base_vault, false),
+            AccountMeta::new(p.quote_vault, false),
+            AccountMeta::new_readonly(p.authority, false),
+            AccountMeta::new_readonly(token_program(), false),
+        ])
+    }
+
+    fn remove_lp_ix(&self, l: &Launch, h: &Holder, lp: u64, min_quote: u64, min_base: u64) -> Instruction {
+        let (p, k) = (l.pool(), lp_keys(l));
+        ix(pool_id(), words(7, &[lp, min_quote, min_base]), vec![
+            AccountMeta::new(p.pool, false),
+            AccountMeta::new(k.state, false),
+            AccountMeta::new(k.mint, false),
+            AccountMeta::new_readonly(h.t.kp.pubkey(), true),
+            AccountMeta::new(h.lp, false),
+            AccountMeta::new(h.t.quote, false),
+            AccountMeta::new(h.t.base, false),
+            AccountMeta::new(p.base_vault, false),
+            AccountMeta::new(p.quote_vault, false),
+            AccountMeta::new_readonly(p.authority, false),
+            AccountMeta::new_readonly(token_program(), false),
+        ])
+    }
+
+    fn stake_ix(&self, l: &Launch, position: &Address, h: &Holder, lp: u64) -> Instruction {
+        let (p, k) = (l.pool(), lp_keys(l));
+        ix(pool_id(), words(8, &[lp]), vec![
+            AccountMeta::new(p.pool, false),
+            AccountMeta::new(k.state, false),
+            AccountMeta::new(*position, false),
+            AccountMeta::new(h.t.kp.pubkey(), true),
+            AccountMeta::new(h.lp, false),
+            AccountMeta::new(k.vault, false),
+            AccountMeta::new_readonly(system_program(), false),
+            AccountMeta::new_readonly(token_program(), false),
+        ])
+    }
+
+    fn unstake_ix(&self, l: &Launch, position: &Address, owner: &Address, to: &Address, lp: u64) -> Instruction {
+        let (p, k) = (l.pool(), lp_keys(l));
+        ix(pool_id(), words(9, &[lp]), vec![
+            AccountMeta::new(p.pool, false),
+            AccountMeta::new(k.state, false),
+            AccountMeta::new(*position, false),
+            AccountMeta::new_readonly(*owner, true),
+            AccountMeta::new(*to, false),
+            AccountMeta::new(k.vault, false),
+            AccountMeta::new_readonly(p.authority, false),
+            AccountMeta::new_readonly(token_program(), false),
+        ])
+    }
+
+    /// A holder with `quote`, some of `from`'s base tokens and an empty LP account.
+    fn holder(&mut self, l: &Launch, from: &Trader, base: u64) -> Holder {
+        let t = self.trader(l, 1 << 50);
+        let kp = from.kp.insecure_clone();
+        self.send(&[spl_transfer(&from.base, &t.base, &from.kp.pubkey(), base)], &[&kp]).unwrap();
+        let lp = self.token_account(&lp_keys(l).mint, &t.kp.pubkey(), 0);
+        Holder { t, lp }
+    }
+}
+
+/// A graduated launch with its pool, and the trader who bought it out.
+fn graduated(env: &mut Env) -> (Launch, Launch, Keypair, Trader, Trader) {
+    let (l, l2, creator, t, t2) = two_launches(env);
+    sell_out(env, &l, &t);
+    sell_out(env, &l2, &t2);
+    let payer = env.user();
+    for l in [&l, &l2] {
+        let left = env.token_account(&l.mint, &env.leftover.pubkey(), 0);
+        let ix = env.graduate_ix(l, &payer.pubkey(), &left);
+        env.send(&[ix], &[&payer]).unwrap();
+    }
+    (l, l2, creator, t, t2)
+}
+
+#[test]
+fn lp_tokens_match_the_model() {
+    let mut rng = Rng(0x7633_00a1);
+    let mut ran = [0u32; 6];
+    for case in 0..cases().min(6) {
+        let mut env = Env::new();
+        let (l, _, creator, t, _) = graduated(&mut env);
+        let p = l.pool();
+        let k = lp_keys(&l);
+        // A pre-LP position, added the old way, and some fees.
+        let early = env.holder(&l, &t, 1 << 45);
+        env.send(&[env.add_ix(&l, &early.t, 1 << 34, 1 << 45, 0)], &[&early.t.kp]).unwrap();
+        env.send(&[env.swap_ix(&l, &t, 0, 1 << 33, 0)], &[&t.kp]).unwrap();
+        let payer = env.user();
+        env.send(&[env.enable_lp_ix(&l, &payer.pubkey())], &[&payer]).unwrap();
+        let mut pool = read_pool(&env.data(&p.pool));
+        let mut lp = read_lp(&env.data(&k.state));
+        assert_eq!(lp, pool.enable_lp(), "enable_lp stakes every share at the current fee index");
+        assert_eq!(env.amount(&k.vault), pool.shares);
+        let early_lp = env.token_account(&k.mint, &early.t.kp.pubkey(), 0);
+        let early = Holder { lp: early_lp, ..early };
+        let holders: Vec<Holder> = (0..3).map(|_| env.holder(&l, &t, 1 << 45)).collect();
+        let holders: Vec<&Holder> = holders.iter().chain([&early]).collect();
+        let positions: Vec<Address> = holders.iter().map(|h| position_address(&p.pool, &h.t.kp.pubkey())).collect();
+        let mut pos: Vec<model::Position> = positions.iter().map(|a| env.svm.get_account(a).map(|x| read_position(&x.data)).unwrap_or_default()).collect();
+        let mut locked = [read_position(&env.data(&p.creator_position)), read_position(&env.data(&p.platform_position))];
+        let mut held = vec![0u64; holders.len()];
+        for step in 0..80 {
+            let i = rng.below(holders.len() as u64) as usize;
+            let h = holders[i];
+            let what = format!("case {case} step {step}");
+            let (want, r): (Result<(), model::Error>, _) = match rng.below(7) {
+                0 => {
+                    let amt = rng.wide(1 << 33) + 1;
+                    let want = pool.buy(amt, 0).map(|_| ());
+                    (want, env.send(&[env.swap_ix(&l, &h.t, 0, amt, 0)], &[&h.t.kp]))
+                }
+                1 => {
+                    let amt = rng.range(1, env.amount(&h.t.base).max(1));
+                    let want = pool.sell(amt, 0).map(|_| ());
+                    (want, env.send(&[env.swap_ix(&l, &h.t, 1, amt, 0)], &[&h.t.kp]))
+                }
+                2 => {
+                    let (mq, mb) = (rng.wide(1 << 34) + 1, rng.range(1, env.amount(&h.t.base).max(1)));
+                    let want = pool.add_lp(&mut lp, mq, mb, 0).map(|(n, _, _)| held[i] += n);
+                    ran[0] += want.is_ok() as u32;
+                    (want, env.send(&[env.add_lp_ix(&l, h, mq, mb, 0)], &[&h.t.kp]))
+                }
+                3 => {
+                    let n = rng.range(1, held[i].max(1));
+                    if held[i] == 0 {
+                        continue;
+                    }
+                    let want = pool.remove_lp(&mut lp, n, 0, 0).map(|_| held[i] -= n);
+                    ran[1] += want.is_ok() as u32;
+                    (want, env.send(&[env.remove_lp_ix(&l, h, n, 0, 0)], &[&h.t.kp]))
+                }
+                4 => {
+                    if held[i] == 0 {
+                        continue;
+                    }
+                    let n = rng.range(1, held[i]);
+                    let want = pool.stake(&mut lp, &mut pos[i], n).map(|_| held[i] -= n);
+                    ran[2] += want.is_ok() as u32;
+                    (want, env.send(&[env.stake_ix(&l, &positions[i], h, n)], &[&h.t.kp]))
+                }
+                5 => {
+                    if pos[i].shares == 0 {
+                        continue;
+                    }
+                    let n = rng.range(1, pos[i].shares);
+                    let want = pool.unstake(&mut lp, &mut pos[i], n).map(|_| held[i] += n);
+                    ran[3] += want.is_ok() as u32;
+                    (want, env.send(&[env.unstake_ix(&l, &positions[i], &h.t.kp.pubkey(), &h.lp, n)], &[&h.t.kp]))
+                }
+                _ => {
+                    // Fees: the creator's locked position, or a holder's.
+                    if rng.below(2) == 0 {
+                        let want = pool.claim(&mut locked[0]).map(|_| ());
+                        ran[4] += want.is_ok() as u32;
+                        let to = env.token_account(&env.quote_mint.clone(), &creator.pubkey(), 0);
+                        (want, env.send(&[env.pool_claim_ix(&l, &p.creator_position, &creator.pubkey(), &to)], &[&creator]))
+                    } else {
+                        if env.svm.get_account(&positions[i]).map_or(true, |a| a.data.is_empty()) {
+                            continue;
+                        }
+                        let want = pool.claim(&mut pos[i]).map(|_| ());
+                        ran[5] += want.is_ok() as u32;
+                        (want, env.send(&[env.pool_claim_ix(&l, &positions[i], &h.t.kp.pubkey(), &h.t.quote)], &[&h.t.kp]))
+                    }
+                }
+            };
+            match want {
+                Ok(()) => assert!(r.is_ok(), "{what}: the model succeeded, the VM: {r:?}"),
+                Err(e) => assert_eq!(code(&r), Some(e as u32), "{what}: the model refused with {e:?}"),
+            }
+            assert_eq!(read_pool(&env.data(&p.pool)), pool, "{what}: pool");
+            assert_eq!(read_lp(&env.data(&k.state)), lp, "{what}: LP state");
+            for (j, h) in holders.iter().enumerate() {
+                assert_eq!(env.amount(&h.lp), held[j], "{what}: holder {j}'s LP");
+                if let Some(a) = env.svm.get_account(&positions[j]).filter(|a| !a.data.is_empty()) {
+                    assert_eq!(read_position(&a.data), pos[j], "{what}: holder {j}'s position");
+                }
+            }
+            assert_eq!(read_position(&env.data(&p.creator_position)), locked[0]);
+            assert_eq!(env.amount(&k.vault), lp.staked);
+            assert_eq!(u64_at(&env.data(&k.mint), 36), pool.shares, "LP supply is the pool's shares");
+            assert!(env.amount(&p.quote_vault) >= pool.quote + pool.fees_owed);
+        }
+    }
+    assert!(ran.iter().all(|&n| n > 0), "every LP operation ran: {ran:?}");
+}
+
+#[test]
+fn lp_rules_hold() {
+    let mut env = Env::new();
+    let (l, l2, creator, t, _) = graduated(&mut env);
+    let p = l.pool();
+    let k = lp_keys(&l);
+    let payer = env.user();
+    // An old-style position, from before LP.
+    let early = env.trader(&l, 1 << 50);
+    env.send(&[spl_transfer(&t.base, &early.base, &t.kp.pubkey(), 1 << 45)], &[&t.kp]).unwrap();
+    env.send(&[env.add_ix(&l, &early, 1 << 34, 1 << 45, 0)], &[&early.kp]).unwrap();
+    // Before enable_lp, the LP instructions refuse.
+    let mint_stub = Address::new_unique();
+    let fake = Holder { t: env.trader(&l, 1 << 50), lp: env.token_account(&mint_stub, &Address::new_unique(), 0) };
+    expect_code(env.send(&[env.add_lp_ix(&l, &fake, 1_000, 1_000, 0)], &[&fake.t.kp]), LP_NOT_ENABLED, "LP before enable_lp");
+    env.send(&[env.enable_lp_ix(&l, &payer.pubkey())], &[&payer]).unwrap();
+    env.svm.expire_blockhash();
+    expect_code(env.send(&[env.enable_lp_ix(&l, &payer.pubkey())], &[&payer]), ALREADY_INITIALIZED, "enable_lp twice");
+    // The position instructions refuse now: liquidity moves as LP.
+    expect_code(env.send(&[env.add_ix(&l, &early, 1 << 30, 1 << 40, 0)], &[&early.kp]), LP_ENABLED, "add_liquidity after LP");
+    let early_pos = position_address(&p.pool, &early.kp.pubkey());
+    expect_code(env.send(&[env.remove_ix(&l, &early_pos, &early, 1, 0, 0)], &[&early.kp]), LP_ENABLED, "remove_liquidity after LP");
+    // The old position unstakes into LP and burns it for its share.
+    let early_lp = env.token_account(&k.mint, &early.kp.pubkey(), 0);
+    let shares = read_position(&env.data(&early_pos)).shares;
+    env.send(&[env.unstake_ix(&l, &early_pos, &early.kp.pubkey(), &early_lp, shares)], &[&early.kp]).unwrap();
+    assert_eq!(env.amount(&early_lp), shares);
+    // LP is a token: it can change hands, and the new holder redeems it.
+    let h = env.holder(&l, &t, 1 << 40);
+    env.send(&[spl_transfer(&early_lp, &h.lp, &early.kp.pubkey(), shares / 2)], &[&early.kp]).unwrap();
+    let q0 = env.amount(&h.t.quote);
+    env.send(&[env.remove_lp_ix(&l, &h, shares / 2, 1, 1)], &[&h.t.kp]).unwrap();
+    assert!(env.amount(&h.t.quote) > q0, "the new holder redeems what they were sent");
+    // Locked positions stay: no unstaking, no staking into them; their fees still pay.
+    let to = env.token_account(&k.mint, &creator.pubkey(), 0);
+    expect_code(env.send(&[env.unstake_ix(&l, &p.creator_position, &creator.pubkey(), &to, 1)], &[&creator]), LOCKED, "unstaking locked LP");
+    let ch = Holder { t: Trader { kp: creator.insecure_clone(), quote: env.token_account(&env.quote_mint.clone(), &creator.pubkey(), 0), base: env.token_account(&l.mint, &creator.pubkey(), 0) }, lp: to };
+    env.send(&[env.add_lp_ix(&l, &h, 1 << 30, 1 << 40, 0)], &[&h.t.kp]).unwrap();
+    env.send(&[spl_transfer(&h.lp, &ch.lp, &h.t.kp.pubkey(), 10)], &[&h.t.kp]).unwrap();
+    expect_code(env.send(&[env.stake_ix(&l, &p.creator_position, &ch, 10)], &[&creator]), LOCKED, "staking into a locked position");
+    env.send(&[env.swap_ix(&l, &t, 0, 1 << 33, 0)], &[&t.kp]).unwrap();
+    env.send(&[env.pool_claim_ix(&l, &p.creator_position, &creator.pubkey(), &ch.t.quote)], &[&creator]).unwrap();
+    assert!(env.amount(&ch.t.quote) > 0, "locked fees still pay after LP");
+    // Nobody burns the stake vault's LP.
+    let thief = Holder { t: env.trader(&l, 0), lp: k.vault };
+    expect_code(env.send(&[env.remove_lp_ix(&l, &thief, 1, 0, 0)], &[&thief.t.kp]), WRONG_ADDRESS, "burning staked LP");
+    // LP burned outside the pool, or sent to the stake vault, blocks nothing.
+    env.send(&[spl_burn(&h.lp, &k.mint, &h.t.kp.pubkey(), 7)], &[&h.t.kp]).unwrap();
+    env.send(&[spl_transfer(&h.lp, &k.vault, &h.t.kp.pubkey(), 5)], &[&h.t.kp]).unwrap();
+    let hp = position_address(&p.pool, &h.t.kp.pubkey());
+    env.send(&[env.stake_ix(&l, &hp, &h, 100)], &[&h.t.kp]).unwrap();
+    env.send(&[env.unstake_ix(&l, &hp, &h.t.kp.pubkey(), &h.lp, 40)], &[&h.t.kp]).unwrap();
+    env.send(&[env.add_lp_ix(&l, &h, 1 << 20, 1 << 30, 0)], &[&h.t.kp]).unwrap();
+    env.send(&[env.remove_lp_ix(&l, &h, 1_000, 0, 0)], &[&h.t.kp]).unwrap();
+    // Someone else's position.
+    let other = env.holder(&l, &t, 1 << 40);
+    expect_code(env.send(&[env.unstake_ix(&l, &hp, &other.t.kp.pubkey(), &other.lp, 1)], &[&other.t.kp]), WRONG_ADDRESS, "unstaking someone else's LP");
+    // Another pool's LP accounts.
+    env.send(&[env.enable_lp_ix(&l2, &payer.pubkey())], &[&payer]).unwrap();
+    let wrong = Holder { lp: env.token_account(&lp_keys(&l2).mint, &h.t.kp.pubkey(), 0), t: Trader { kp: h.t.kp.insecure_clone(), quote: h.t.quote, base: h.t.base } };
+    assert!(env.send(&[env.add_lp_ix(&l, &wrong, 1 << 20, 1 << 30, 0)], &[&h.t.kp]).is_err(), "minting into another pool's LP account");
+}
+
+#[test]
+fn lp_instructions_refuse_every_substitution() {
+    let mut env = Env::new();
+    let (l, l2, _, t, t2) = graduated(&mut env);
+    let payer = env.user();
+    let ix = env.enable_lp_ix(&l, &payer.pubkey());
+    let alt = env.enable_lp_ix(&l2, &payer.pubkey());
+    matrix(&mut env, &ix, &alt, &[&payer], &[], "enable_lp");
+    env.send(&[alt], &[&payer]).unwrap();
+    let h = env.holder(&l, &t, 1 << 45);
+    let h2 = env.holder(&l2, &t2, 1 << 45);
+    let ix = env.add_lp_ix(&l, &h, 1 << 34, 1 << 45, 0);
+    let alt = env.add_lp_ix(&l2, &h2, 1 << 34, 1 << 45, 0);
+    matrix(&mut env, &ix, &alt, &[&h.t.kp], &[4, 5, 6], "add_liquidity_lp");
+    env.send(&[alt], &[&h2.t.kp]).unwrap();
+    let ix = env.remove_lp_ix(&l, &h, 1 << 20, 0, 0);
+    let alt = env.remove_lp_ix(&l2, &h2, 1 << 20, 0, 0);
+    // The owner's own accounts (4, 5, 6) are theirs to choose.
+    matrix(&mut env, &ix, &alt, &[&h.t.kp], &[4, 5, 6], "remove_liquidity_lp");
+    let (pos, pos2) = (position_address(&l.pool().pool, &h.t.kp.pubkey()), position_address(&l2.pool().pool, &h2.t.kp.pubkey()));
+    let ix = env.stake_ix(&l, &pos, &h, 1 << 20);
+    let alt = env.stake_ix(&l2, &pos2, &h2, 1 << 20);
+    matrix(&mut env, &ix, &alt, &[&h.t.kp], &[4], "stake (creating the position)");
+    env.send(&[alt], &[&h2.t.kp]).unwrap();
+    let ix = env.stake_ix(&l, &pos, &h, 1 << 10);
+    let alt = env.stake_ix(&l2, &pos2, &h2, 1 << 10);
+    matrix(&mut env, &ix, &alt, &[&h.t.kp], &[4], "stake");
+    let ix = env.unstake_ix(&l, &pos, &h.t.kp.pubkey(), &h.lp, 1 << 10);
+    let alt = env.unstake_ix(&l2, &pos2, &h2.t.kp.pubkey(), &h2.lp, 1 << 10);
+    matrix(&mut env, &ix, &alt, &[&h.t.kp], &[4], "unstake");
 }
