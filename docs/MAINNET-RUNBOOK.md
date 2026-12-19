@@ -274,6 +274,24 @@ Be clear about this, to users and internally:
   lock is a trade between users' safety from the authority and the speed
   of a fix. A multisig can be set up with a shorter emergency path, which
   users must then trust as well; say so if it exists.
+- **An emergency pause is a choice the user could make; it isn't built.**
+  A trading halt held by a multisig (trades and graduations refused while
+  it is set; claims and withdrawals still open, or not) would let a bug
+  be contained in minutes instead of waiting out the time lock. The
+  trade-off:
+  - *Safety:* a live exploit can be stopped before the upgrade that fixes
+    it lands, and the time lock on upgrades can stay long.
+  - *Trust:* whoever holds the pause can freeze every launch at will, for
+    example in the middle of a sale, or selectively. Users must trust the
+    holders not to; "nothing can be paused" stops being true, and the
+    claims below change with it. A pause that also blocks claims or
+    withdrawals is a stronger power still.
+  - *Design questions if chosen:* who holds it (a separate, smaller
+    multisig than the upgrade authority, or the same); whether it can
+    only halt and never move funds; whether claims and withdrawals stay
+    open while halted; whether it expires on its own after a fixed time;
+    and stating all of it where users see it. It would be a program
+    change, with its own spec, model, tests and review.
 - **If the programs are immutable**, nothing can be fixed in place. The
   response is to warn users, take the configs off the page, and deploy new
   programs.
