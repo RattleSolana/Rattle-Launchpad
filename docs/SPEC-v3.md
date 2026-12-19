@@ -518,14 +518,23 @@ launchpad isn't involved after launch.
 
 **Accounts and programs.** The base vault, the holder vault and pool v3's
 base vault are Token-2022 accounts (165 bytes) for these launches. Every
-instruction that moves base tokens names the base token program: those
-that move only base tokens (claim_vesting, the base-fee claims, holder
-stake and unstake) take it in their existing token slot; those that move
-both (launch, the four trades, graduate, graduate_cpmm, claim_cpmm_fees,
-and pool v3's open, swap, add, remove and claims) take it as one more
-account at the end. The programs check it: Token-2022 for a TOKEN_2022
-config, SPL Token otherwise, and every base token account's owner and
-mint against it.
+instruction that moves base tokens names the base token program:
+- launch takes 11 accounts (12 with the partner for policy 2): curve w s,
+  config, creator w s, mint w, authority, base vault w, quote vault w,
+  quote mint, **Token-2022**, system, token (SPL Token, for the quote
+  vault); no Metaplex metadata account or program;
+- those that move only base tokens (claim_vesting, the base-fee claims,
+  holder stake and unstake) take it in their existing token slot;
+- those that move both (the four trades, graduate, graduate_cpmm,
+  claim_cpmm_fees, and pool v3's open, swap, add and remove, with and
+  without LP tokens) take it as one more account at the very end (after
+  a trade's optional referrer and allowlist entry, after a swap's LP
+  state);
+- those that move no base tokens (the quote-fee claims, pool v3's
+  fee claim, enable_lp, LP stake and unstake) are unchanged.
+
+The programs check it: Token-2022 for a TOKEN_2022 config, SPL Token
+otherwise, and every base token account's owner and mint against it.
 
 **What a holder's own account can do.** Token-2022 lets a holder put
 extensions on their own token account. Two can make that holder's own
@@ -538,7 +547,11 @@ turn them off; the launchpad doesn't add memos.
 the mint's size (the launch's rent): `token_2022_mint_size(name, symbol,
 uri)`.
 
-**Tests to write with the program change** (after the CPMM re-check):
+**Tests** (`tests/tests/v3_vm.rs`, written before the program change, as
+`token_2022_*` and `random_*token_2022*`): the attack and model suites
+run again with Token-2022 launch tokens (`as_token_2022`), and the
+matrix now also tries SPL Token for Token-2022 and back in every token
+slot, for both kinds of launch. Planned coverage:
 launches on a TOKEN_2022 config for both quote kinds, the mint's
 extensions and size, metadata under each policy, every base-moving
 instruction with the right program and with each substitution (SPL

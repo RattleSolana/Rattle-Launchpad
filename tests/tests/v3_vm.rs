@@ -27,6 +27,7 @@ const CURVE_SIZE: usize = 384;
 /// The curve's pool address, once graduated.
 const CURVE_POOL: usize = 248;
 const BURN_LP_BIT: u64 = 128;
+const TOKEN_2022_BIT: u64 = 256;
 const SOURCE_HASH: [u8; 32] = *b"0123456789abcdef0123456789abcdef";
 
 // Error codes (programs/v3/cpi.rt).
@@ -109,9 +110,16 @@ struct Launch {
     authority: Address,
     base_vault: Address,
     quote_vault: Address,
+    /// A Token-2022 launch (its config has TOKEN_2022).
+    t22: bool,
 }
 
 impl Launch {
+    /// The base token's program: Token-2022 for a Token-2022 launch.
+    fn base_program(&self) -> Address {
+        if self.t22 { token_2022() } else { token_program() }
+    }
+
     fn new(curve: Address, config: Address, creator: Address) -> Launch {
         let p = launchpad_id();
         Launch {
@@ -122,6 +130,7 @@ impl Launch {
             authority: pda(&[b"authority", curve.as_ref()], &p),
             base_vault: pda(&[b"base", curve.as_ref()], &p),
             quote_vault: pda(&[b"quote", curve.as_ref()], &p),
+            t22: false,
         }
     }
 
@@ -326,7 +335,12 @@ impl Env {
             d[113..121].copy_from_slice(&lamports.to_le_bytes());
             lamports += amount;
         }
-        self.svm.set_account(*key, Account { lamports, data: d, owner: token_program(), executable: false, rent_epoch: 0 }).unwrap();
+        // A token account belongs to its mint's program (Token-2022 for a Token-2022 launch's mint).
+        let owner = match self.svm.get_account(mint) {
+            Some(m) if m.owner == token_2022() => token_2022(),
+            _ => token_program(),
+        };
+        self.svm.set_account(*key, Account { lamports, data: d, owner, executable: false, rent_epoch: 0 }).unwrap();
     }
 
     fn amount(&self, key: &Address) -> u64 {
@@ -386,6 +400,26 @@ impl Env {
     }
 
     fn launch_ix(&self, l: &Launch, policy: u64) -> Instruction {
+        if l.t22 {
+            // Token-2022: the metadata is in the mint; the base token program in slot 8.
+            let mut accounts = vec![
+                AccountMeta::new(l.curve, true),
+                AccountMeta::new_readonly(l.config, false),
+                AccountMeta::new(l.creator, true),
+                AccountMeta::new(l.mint, false),
+                AccountMeta::new_readonly(l.authority, false),
+                AccountMeta::new(l.base_vault, false),
+                AccountMeta::new(l.quote_vault, false),
+                AccountMeta::new_readonly(self.quote_mint, false),
+                AccountMeta::new_readonly(token_2022(), false),
+                AccountMeta::new_readonly(system_program(), false),
+                AccountMeta::new_readonly(token_program(), false),
+            ];
+            if policy == 2 {
+                accounts.push(AccountMeta::new_readonly(self.partner.pubkey(), false));
+            }
+            return ix(launchpad_id(), launch_data("Rattle Test", "RTEST", "https://example.com/t.json"), accounts);
+        }
         let mut accounts = vec![
             AccountMeta::new(l.curve, true),
             AccountMeta::new_readonly(l.config, false),
@@ -419,7 +453,8 @@ impl Env {
 
     fn try_launch(&mut self, config: &Address, creator: &Keypair, policy: u64) -> (Launch, Result<Vec<String>, String>) {
         let curve = self.blank_curve();
-        let l = Launch::new(curve.pubkey(), *config, creator.pubkey());
+        let mut l = Launch::new(curve.pubkey(), *config, creator.pubkey());
+        l.t22 = self.svm.get_account(config).is_some_and(|a| a.data.len() > 264 && u64_at(&a.data, 256) & TOKEN_2022_BIT != 0);
         let ix = self.launch_ix(&l, policy);
         let r = self.send(&[ix], &[creator, &curve]);
         (l, r)
@@ -451,6 +486,9 @@ impl Env {
         ];
         if let Some(r) = referrer {
             accounts.push(AccountMeta::new(r, false));
+        }
+        if l.t22 {
+            accounts.push(AccountMeta::new_readonly(token_2022(), false));
         }
         ix(launchpad_id(), words(tag, &[a, b]), accounts)
     }
@@ -496,13 +534,13 @@ impl Env {
             AccountMeta::new(*to, false),
             AccountMeta::new(l.base_vault, false),
             AccountMeta::new_readonly(l.authority, false),
-            AccountMeta::new_readonly(token_program(), false),
+            AccountMeta::new_readonly(l.base_program(), false),
         ])
     }
 
     fn graduate_ix(&self, l: &Launch, payer: &Address, leftover_account: &Address) -> Instruction {
         let p = l.pool();
-        ix(launchpad_id(), words(8, &[]), vec![
+        let mut i = ix(launchpad_id(), words(8, &[]), vec![
             AccountMeta::new(l.curve, false),
             AccountMeta::new_readonly(l.config, false),
             AccountMeta::new(*payer, true),
@@ -521,7 +559,11 @@ impl Env {
             AccountMeta::new(p.quote_vault, false),
             AccountMeta::new(p.creator_position, false),
             AccountMeta::new(p.platform_position, false),
-        ])
+        ]);
+        if l.t22 {
+            i.accounts.push(AccountMeta::new_readonly(token_2022(), false));
+        }
+        i
     }
 
     fn curve(&self, l: &Launch) -> model::Curve {
@@ -535,14 +577,16 @@ impl Env {
         let lp_on = self.svm.get_account(&p.pool).map_or(false, |a| a.data.len() > 249 && a.data[249] != 0);
         let mut i = self.swap_ix_without_lp(l, t, side, amount, min_out);
         if lp_on {
-            i.accounts.push(AccountMeta::new(pda(&[b"lp-state", p.pool.as_ref()], &pool_id()), false));
+            // The LP state goes before a Token-2022 launch's base program, which comes last.
+            let at = i.accounts.len() - l.t22 as usize;
+            i.accounts.insert(at, AccountMeta::new(pda(&[b"lp-state", p.pool.as_ref()], &pool_id()), false));
         }
         i
     }
 
     fn swap_ix_without_lp(&self, l: &Launch, t: &Trader, side: u64, amount: u64, min_out: u64) -> Instruction {
         let p = l.pool();
-        ix(pool_id(), words(1, &[side, amount, min_out]), vec![
+        let mut i = ix(pool_id(), words(1, &[side, amount, min_out]), vec![
             AccountMeta::new(p.pool, false),
             AccountMeta::new_readonly(p.authority, false),
             AccountMeta::new(p.base_vault, false),
@@ -551,12 +595,16 @@ impl Env {
             AccountMeta::new(t.quote, false),
             AccountMeta::new(t.base, false),
             AccountMeta::new_readonly(token_program(), false),
-        ])
+        ]);
+        if l.t22 {
+            i.accounts.push(AccountMeta::new_readonly(token_2022(), false));
+        }
+        i
     }
 
     fn add_ix(&self, l: &Launch, t: &Trader, max_quote: u64, max_base: u64, min_shares: u64) -> Instruction {
         let p = l.pool();
-        ix(pool_id(), words(2, &[max_quote, max_base, min_shares]), vec![
+        let mut i = ix(pool_id(), words(2, &[max_quote, max_base, min_shares]), vec![
             AccountMeta::new(p.pool, false),
             AccountMeta::new(position_address(&p.pool, &t.kp.pubkey()), false),
             AccountMeta::new(t.kp.pubkey(), true),
@@ -566,12 +614,16 @@ impl Env {
             AccountMeta::new(p.quote_vault, false),
             AccountMeta::new_readonly(system_program(), false),
             AccountMeta::new_readonly(token_program(), false),
-        ])
+        ]);
+        if l.t22 {
+            i.accounts.push(AccountMeta::new_readonly(token_2022(), false));
+        }
+        i
     }
 
     fn remove_ix(&self, l: &Launch, position: &Address, t: &Trader, shares: u64, min_quote: u64, min_base: u64) -> Instruction {
         let p = l.pool();
-        ix(pool_id(), words(3, &[shares, min_quote, min_base]), vec![
+        let mut i = ix(pool_id(), words(3, &[shares, min_quote, min_base]), vec![
             AccountMeta::new(p.pool, false),
             AccountMeta::new(*position, false),
             AccountMeta::new_readonly(t.kp.pubkey(), true),
@@ -581,7 +633,11 @@ impl Env {
             AccountMeta::new(p.quote_vault, false),
             AccountMeta::new_readonly(p.authority, false),
             AccountMeta::new_readonly(token_program(), false),
-        ])
+        ]);
+        if l.t22 {
+            i.accounts.push(AccountMeta::new_readonly(token_2022(), false));
+        }
+        i
     }
 
     fn pool_claim_ix(&self, l: &Launch, position: &Address, owner: &Address, to: &Address) -> Instruction {
@@ -614,6 +670,18 @@ fn compute_limit(units: u32) -> Instruction {
     ix(Address::from_str("ComputeBudget111111111111111111111111111111").unwrap(), data, vec![])
 }
 
+thread_local! {
+    // Set by `as_token_2022`: every *_params() config is then a Token-2022 one.
+    static T22_MODE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs a test with Token-2022 launch tokens: its configs from simple_params
+/// (and those built on it) get TOKEN_2022, its builders name Token-2022.
+fn as_token_2022(test: fn()) {
+    T22_MODE.with(|m| m.set(true));
+    test();
+}
+
 /// A simple config: two segments, a linear anti-sniper fee, a dynamic fee,
 /// creator and referral shares, vesting and a leftover.
 fn simple_params() -> ConfigParams {
@@ -644,7 +712,7 @@ fn simple_params() -> ConfigParams {
         referral_share_bps: 2_000,
         segments,
         cpmm: None,
-        token_2022: false,
+        token_2022: T22_MODE.with(|m| m.get()),
     };
     p.total_supply = 1 << 62;
     let c = Config::new(p.clone()).unwrap();
@@ -818,7 +886,7 @@ fn launch_is_guarded() {
 /// and the pool, all checked step by step.
 #[test]
 fn random_launches_match_the_model() {
-    random_launches(false, 0x7633_0002);
+    random_launches(false, false, 0x7633_0002);
 }
 
 /// Regression: at V3_VM_CASES=400 this seed drains the liquidity
@@ -834,7 +902,7 @@ fn random_launches_with_a_drained_provider_match_the_model() {
 /// lamports with every transfer.
 #[test]
 fn random_wrapped_sol_launches_match_the_model() {
-    random_launches(true, 0x7633_5017);
+    random_launches(true, false, 0x7633_5017);
 }
 
 /// The exact product of `factors` as a 256-bit number, most significant
@@ -882,21 +950,24 @@ fn mul256_multiplies() {
     assert!(mul256(&[u128::MAX, u128::MAX]) > mul256(&[u128::MAX, u128::MAX - 1]));
 }
 
-fn random_launches(native: bool, seed: u64) {
+fn random_launches(native: bool, t22: bool, seed: u64) {
     let mut rng = Rng(seed);
     for case in 0..cases() {
         let mut env = if native { Env::native() } else { Env::new() };
-        let c = loop {
+        let mut c = loop {
             let c = random_config(&mut rng);
             // Keep amounts a trader can hold.
             if c.threshold < 1 << 61 {
                 break c;
             }
         };
+        c.p.token_2022 = t22;
         let policy = c.p.metadata_policy;
         let config = env.config(&c.p);
         let creator = env.user();
         let l = env.launch(&config, &creator, policy);
+        assert_eq!(l.t22, t22);
+        assert_eq!(env.svm.get_account(&l.mint).unwrap().owner, l.base_program(), "case {case}: the mint's program");
         let mut m = env.curve(&l);
         let traders: Vec<Trader> = (0..3).map(|_| env.trader(&l, 1 << 62)).collect();
         let q = env.quote_mint;
@@ -1066,6 +1137,7 @@ fn random_launches(native: bool, seed: u64) {
         assert_eq!(env.amount(&l.base_vault), c.p.vest_amount);
         assert_eq!(env.amount(&l.quote_vault), m.creator_fees + m.platform_fees);
         let keys = l.pool();
+        assert_eq!(env.svm.get_account(&keys.base_vault).unwrap().owner, l.base_program(), "case {case}: the pool's base vault");
         let (mut pool, creator_shares, platform_shares) = model::Pool::open(g.pool_quote, g.pool_tokens, c.p.pool_fee_bps, c.p.lp_creator_bps);
         assert_eq!(read_pool(&env.data(&keys.pool)), pool);
         assert_eq!(env.amount(&keys.quote_vault), g.pool_quote);
@@ -1241,6 +1313,12 @@ fn substitutes(env: &mut Env, key: &Address, alt: &Address) -> Vec<Address> {
     }
     if alt != key {
         out.push(*alt);
+    }
+    // One token program for the other: SPL Token for Token-2022 and back.
+    if *key == token_program() {
+        out.push(token_2022());
+    } else if *key == token_2022() {
+        out.push(token_program());
     }
     out
 }
@@ -1941,7 +2019,7 @@ impl Env {
 
     fn add_lp_ix(&self, l: &Launch, h: &Holder, max_quote: u64, max_base: u64, min_lp: u64) -> Instruction {
         let (p, k) = (l.pool(), lp_keys(l));
-        ix(pool_id(), words(6, &[max_quote, max_base, min_lp]), vec![
+        let mut i = ix(pool_id(), words(6, &[max_quote, max_base, min_lp]), vec![
             AccountMeta::new(p.pool, false),
             AccountMeta::new(k.state, false),
             AccountMeta::new(k.mint, false),
@@ -1953,12 +2031,16 @@ impl Env {
             AccountMeta::new(p.quote_vault, false),
             AccountMeta::new_readonly(p.authority, false),
             AccountMeta::new_readonly(token_program(), false),
-        ])
+        ]);
+        if l.t22 {
+            i.accounts.push(AccountMeta::new_readonly(token_2022(), false));
+        }
+        i
     }
 
     fn remove_lp_ix(&self, l: &Launch, h: &Holder, lp: u64, min_quote: u64, min_base: u64) -> Instruction {
         let (p, k) = (l.pool(), lp_keys(l));
-        ix(pool_id(), words(7, &[lp, min_quote, min_base]), vec![
+        let mut i = ix(pool_id(), words(7, &[lp, min_quote, min_base]), vec![
             AccountMeta::new(p.pool, false),
             AccountMeta::new(k.state, false),
             AccountMeta::new(k.mint, false),
@@ -1970,7 +2052,11 @@ impl Env {
             AccountMeta::new(p.quote_vault, false),
             AccountMeta::new_readonly(p.authority, false),
             AccountMeta::new_readonly(token_program(), false),
-        ])
+        ]);
+        if l.t22 {
+            i.accounts.push(AccountMeta::new_readonly(token_2022(), false));
+        }
+        i
     }
 
     fn stake_ix(&self, l: &Launch, position: &Address, h: &Holder, lp: u64) -> Instruction {
@@ -2451,7 +2537,7 @@ impl Env {
             AccountMeta::new(holder_vault(l), false),
             AccountMeta::new_readonly(l.authority, false),
             AccountMeta::new_readonly(l.mint, false),
-            AccountMeta::new_readonly(token_program(), false),
+            AccountMeta::new_readonly(l.base_program(), false),
             AccountMeta::new_readonly(system_program(), false),
         ])
     }
@@ -2464,7 +2550,7 @@ impl Env {
             AccountMeta::new(*to, false),
             AccountMeta::new(holder_vault(l), false),
             AccountMeta::new_readonly(l.authority, false),
-            AccountMeta::new_readonly(token_program(), false),
+            AccountMeta::new_readonly(l.base_program(), false),
         ])
     }
 
@@ -2879,7 +2965,11 @@ fn amm_config_address(index: u16) -> Address {
     pda(&[b"amm_config", &index.to_be_bytes()], &cpmm_id())
 }
 fn ata(owner: &Address, mint: &Address) -> Address {
-    pda(&[owner.as_ref(), token_program().as_ref(), mint.as_ref()], &ata_program())
+    ata_of(owner, mint, &token_program())
+}
+/// The associated account of `mint` under its token `program`.
+fn ata_of(owner: &Address, mint: &Address, program: &Address) -> Address {
+    pda(&[owner.as_ref(), program.as_ref(), mint.as_ref()], &ata_program())
 }
 
 /// CPMM's accounts for a launch's pool on AmmConfig `index`.
@@ -2895,11 +2985,16 @@ struct CpmmKeys {
     vault0: Address,
     vault1: Address,
     observation: Address,
+    /// The token programs of mint0 and mint1.
+    prog0: Address,
+    prog1: Address,
 }
 
 fn cpmm_keys(l: &Launch, quote_mint: &Address, index: u16) -> CpmmKeys {
     let amm_config = amm_config_address(index);
     let (mint0, mint1) = if l.mint.as_ref() < quote_mint.as_ref() { (l.mint, *quote_mint) } else { (*quote_mint, l.mint) };
+    let prog = |m: &Address| if *m == l.mint { l.base_program() } else { token_program() };
+    let (prog0, prog1) = (prog(&mint0), prog(&mint1));
     // The launch's own pool-state address (review C-1), not CPMM's canonical one.
     let pool = pda(&[b"cpmm_pool", l.curve.as_ref()], &launchpad_id());
     let lp_mint = pda(&[b"pool_lp_mint", pool.as_ref()], &cpmm_id());
@@ -2914,6 +3009,8 @@ fn cpmm_keys(l: &Launch, quote_mint: &Address, index: u16) -> CpmmKeys {
         vault0: pda(&[b"pool_vault", pool.as_ref(), mint0.as_ref()], &cpmm_id()),
         vault1: pda(&[b"pool_vault", pool.as_ref(), mint1.as_ref()], &cpmm_id()),
         observation: pda(&[b"observation", pool.as_ref()], &cpmm_id()),
+        prog0,
+        prog1,
     }
 }
 
@@ -2926,7 +3023,7 @@ fn cpmm_params(index: u16, burn_lp: bool) -> ConfigParams {
 
 impl Env {
     fn graduate_cpmm_ix(&self, l: &Launch, payer: &Address, leftover_account: &Address, k: &CpmmKeys) -> Instruction {
-        ix(launchpad_id(), words(17, &[]), vec![
+        let mut i = ix(launchpad_id(), words(17, &[]), vec![
             AccountMeta::new(l.curve, false),
             AccountMeta::new_readonly(l.config, false),
             AccountMeta::new(*payer, true),
@@ -2949,7 +3046,11 @@ impl Env {
             AccountMeta::new(cpmm_fee_receiver(), false),
             AccountMeta::new(k.observation, false),
             AccountMeta::new_readonly(ata_program(), false),
-        ])
+        ]);
+        if l.t22 {
+            i.accounts.push(AccountMeta::new_readonly(token_2022(), false));
+        }
+        i
     }
 
     /// A CPMM launch, sold out: (launch, its CPMM keys, a leftover account).
@@ -2977,7 +3078,7 @@ fn mint_supply(env: &Env, mint: &Address) -> u64 {
 
 /// `swap_base_input` on a CPMM pool, `amount` of `mint_in` from `input` to `output`.
 fn cpmm_swap(k: &CpmmKeys, payer: &Address, input: &Address, output: &Address, mint_in: &Address, amount: u64) -> Instruction {
-    let (vin, vout, mint_out) = if *mint_in == k.mint0 { (k.vault0, k.vault1, k.mint1) } else { (k.vault1, k.vault0, k.mint0) };
+    let (vin, vout, mint_out, pin, pout) = if *mint_in == k.mint0 { (k.vault0, k.vault1, k.mint1, k.prog0, k.prog1) } else { (k.vault1, k.vault0, k.mint0, k.prog1, k.prog0) };
     let mut data = vec![143, 190, 90, 218, 196, 30, 51, 222];
     data.extend_from_slice(&amount.to_le_bytes());
     data.extend_from_slice(&0u64.to_le_bytes());
@@ -2990,8 +3091,8 @@ fn cpmm_swap(k: &CpmmKeys, payer: &Address, input: &Address, output: &Address, m
         AccountMeta::new(*output, false),
         AccountMeta::new(vin, false),
         AccountMeta::new(vout, false),
-        AccountMeta::new_readonly(token_program(), false),
-        AccountMeta::new_readonly(token_program(), false),
+        AccountMeta::new_readonly(pin, false),
+        AccountMeta::new_readonly(pout, false),
         AccountMeta::new_readonly(*mint_in, false),
         AccountMeta::new_readonly(mint_out, false),
         AccountMeta::new(k.observation, false),
@@ -3204,7 +3305,7 @@ fn lamports_sent_to_the_authority_do_not_block_cpmm_graduation() {
 impl Env {
     fn claim_cpmm_fees_ix(&self, l: &Launch, k: &CpmmKeys) -> Instruction {
         let share = pda(&[b"creator_fee_share", l.authority.as_ref(), k.amm_config.as_ref()], &cpmm_id());
-        ix(launchpad_id(), words(18, &[]), vec![
+        let mut i = ix(launchpad_id(), words(18, &[]), vec![
             AccountMeta::new(l.curve, false),
             AccountMeta::new_readonly(l.config, false),
             AccountMeta::new(l.authority, false),
@@ -3220,11 +3321,15 @@ impl Env {
             AccountMeta::new_readonly(k.amm_config, false),
             AccountMeta::new(k.vault0, false),
             AccountMeta::new(k.vault1, false),
-            AccountMeta::new(ata(&l.authority, &l.mint), false),
+            AccountMeta::new(ata_of(&l.authority, &l.mint, &l.base_program()), false),
             AccountMeta::new(ata(&l.authority, &self.quote_mint), false),
             AccountMeta::new_readonly(ata_program(), false),
             AccountMeta::new_readonly(share, false),
-        ])
+        ]);
+        if l.t22 {
+            i.accounts.push(AccountMeta::new_readonly(token_2022(), false));
+        }
+        i
     }
 
     /// A graduated CPMM launch whose pool has traded both ways, and the
@@ -3239,8 +3344,8 @@ impl Env {
         self.svm.set_sysvar(&clock);
         self.cpmm_trade_both_ways(&l, &k, amount);
         let q = self.quote_mint;
-        for m in [l.mint, q] {
-            let at = ata(&l.authority, &m);
+        for (m, prog) in [(l.mint, l.base_program()), (q, token_program())] {
+            let at = ata_of(&l.authority, &m, &prog);
             self.set_token(&at, &m, &l.authority, 0);
         }
         (l, k)
@@ -3284,7 +3389,7 @@ fn cpmm_creator_fees_are_booked_and_claimed() {
         want.book_cpmm_fees(&c, base, quote).unwrap();
         let got = env.curve(&l);
         assert_eq!((got.creator_fees, got.platform_fees, got.creator_base_fees, got.platform_base_fees), (want.creator_fees, want.platform_fees, want.creator_base_fees, want.platform_base_fees), "booked as the model books it");
-        assert_eq!(env.amount(&ata(&l.authority, &l.mint)) + env.amount(&ata(&l.authority, &env.quote_mint.clone())), 0, "nothing left with the authority");
+        assert_eq!(env.amount(&ata_of(&l.authority, &l.mint, &l.base_program())) + env.amount(&ata(&l.authority, &env.quote_mint.clone())), 0, "nothing left with the authority");
         // Nothing new: CPMM refuses the collect (NoFeeCollect, 6014), and
         // the whole call with it.
         expect_code(env.send(&[env.claim_cpmm_fees_ix(&l, &k)], &[&anyone]), 6014, "a second collect");
@@ -3375,8 +3480,8 @@ fn attacker_initialize(l: &Launch, quote_mint: &Address, creator: &Address, from
         AccountMeta::new(cpmm_fee_receiver(), false),
         AccountMeta::new(observation, false),
         AccountMeta::new_readonly(token_program(), false),
-        AccountMeta::new_readonly(token_program(), false),
-        AccountMeta::new_readonly(token_program(), false),
+        AccountMeta::new_readonly(if mint0 == l.mint { l.base_program() } else { token_program() }, false),
+        AccountMeta::new_readonly(if mint1 == l.mint { l.base_program() } else { token_program() }, false),
         AccountMeta::new_readonly(ata_program(), false),
         AccountMeta::new_readonly(system_program(), false),
     ])
@@ -3472,7 +3577,7 @@ fn claim_cpmm_fees_can_sweep_without_collecting() {
     let anyone = env.user();
     env.send(&[env.claim_cpmm_fees_ix(&l, &k)], &[&anyone]).unwrap();
     let q = env.quote_mint;
-    let (aq, ab) = (ata(&l.authority, &q), ata(&l.authority, &l.mint));
+    let (aq, ab) = (ata(&l.authority, &q), ata_of(&l.authority, &l.mint, &l.base_program()));
     env.set_token(&aq, &q, &l.authority, 7_000_000);
     env.set_token(&ab, &l.mint, &l.authority, 3_000_000);
     expect_code(env.send(&[env.claim_cpmm_fees_ix(&l, &k)], &[&anyone]), 6014, "collecting when CPMM owes nothing");
@@ -3487,4 +3592,266 @@ fn claim_cpmm_fees_can_sweep_without_collecting() {
     let mut bad = sweep;
     bad.data = words(18, &[2]);
     expect_code(env.send(&[bad], &[&anyone]), 7, "an unknown mode");
+}
+
+// ------------------------------------------------------------ Token-2022
+
+/// Random launches with Token-2022 launch tokens, against the same model.
+#[test]
+fn random_token_2022_launches_match_the_model() {
+    random_launches(false, true, 0x7633_2022);
+}
+
+#[test]
+fn random_wrapped_sol_token_2022_launches_match_the_model() {
+    random_launches(true, true, 0x7633_2023);
+}
+
+/// A Token-2022 mint's extensions after its account-type byte: (type, value).
+fn extensions(mint: &[u8]) -> Vec<(u16, Vec<u8>)> {
+    let mut out = vec![];
+    let mut at = 166;
+    while at + 4 <= mint.len() {
+        let kind = u16::from_le_bytes([mint[at], mint[at + 1]]);
+        let len = u16::from_le_bytes([mint[at + 2], mint[at + 3]]) as usize;
+        if kind == 0 {
+            break;
+        }
+        out.push((kind, mint[at + 4..at + 4 + len].to_vec()));
+        at += 4 + len;
+    }
+    out
+}
+
+const METADATA_POINTER: u16 = 18;
+const TOKEN_METADATA: u16 = 19;
+
+/// The mint is Token-2022's, with exactly the metadata pointer (at itself)
+/// and the metadata (update authority by policy), no mint or freeze
+/// authority, at its final size and funded for exactly that; no Metaplex
+/// account; the vaults are of the right programs. Pre-funding the mint and
+/// vaults doesn't block it.
+#[test]
+fn token_2022_launches_put_the_metadata_in_the_mint() {
+    let mut env = Env::new();
+    let (name, symbol, uri) = ("Rattle Test", "RTEST", "https://example.com/t.json");
+    for policy in 0..3 {
+        let mut p = simple_params();
+        p.token_2022 = true;
+        p.metadata_policy = policy;
+        let config = env.config(&p);
+        let creator = env.user();
+        let curve = env.blank_curve();
+        let mut l = Launch::new(curve.pubkey(), config, creator.pubkey());
+        l.t22 = true;
+        let grief = env.user();
+        let ixs: Vec<_> = [l.mint, l.base_vault, l.quote_vault].iter().map(|k| transfer(&grief.pubkey(), k, 1_000_000)).collect();
+        env.send(&ixs, &[&grief]).unwrap();
+        let ix = env.launch_ix(&l, policy);
+        env.send(&[ix.clone()], &[&creator, &curve]).unwrap_or_else(|e| panic!("policy {policy}: {e}"));
+
+        let a = env.svm.get_account(&l.mint).unwrap();
+        assert_eq!(a.owner, token_2022());
+        let size = model::token_2022_mint_size(name, symbol, uri) as usize;
+        assert_eq!(a.data.len(), size, "the mint's final size");
+        assert_eq!(a.lamports, env.svm.minimum_balance_for_rent_exemption(size), "funded for exactly its size");
+        let m = &a.data;
+        assert_eq!(&m[0..4], &[0, 0, 0, 0], "no mint authority");
+        assert_eq!(u64_at(m, 36), p.total_supply);
+        assert_eq!(m[44] as u64, p.token_decimals);
+        assert_eq!(&m[46..50], &[0, 0, 0, 0], "no freeze authority");
+        assert_eq!(m[165], 1, "account type: mint");
+        let ext = extensions(m);
+        assert_eq!(ext.iter().map(|e| e.0).collect::<Vec<_>>(), vec![METADATA_POINTER, TOKEN_METADATA], "exactly two extensions");
+        assert_eq!(&ext[0].1[..32], &[0u8; 32], "nobody can move the pointer");
+        assert_eq!(&ext[0].1[32..], l.mint.as_ref(), "the pointer is at the mint");
+        let md = &ext[1].1;
+        let update = [Address::default(), creator.pubkey(), env.partner.pubkey()][policy as usize];
+        assert_eq!(&md[..32], update.as_ref(), "update authority, policy {policy}");
+        assert_eq!(&md[32..64], l.mint.as_ref());
+        let mut want = vec![];
+        for f in [name, symbol, uri] {
+            rattle_launchpad_tests::token2022::borsh_str(&mut want, f);
+        }
+        want.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(&md[64..], &want[..], "name, symbol, uri, no additional metadata");
+        assert!(env.svm.get_account(&metadata_address(&l.mint)).is_none_or(|a| a.data.is_empty()), "no Metaplex account");
+
+        for (vault, owner, amount) in [(l.base_vault, token_2022(), p.total_supply), (l.quote_vault, token_program(), 0)] {
+            let v = env.svm.get_account(&vault).unwrap();
+            assert_eq!((v.owner, v.data.len()), (owner, 165));
+            assert_eq!(u64_at(&v.data, 64), amount);
+        }
+        let d = env.data(&l.curve);
+        assert_eq!(&d[40..72], creator.pubkey().as_ref());
+        let c = env.curve(&l);
+        assert_eq!(c, model::Curve::launch(c.launch_slot));
+        expect_code(env.send(&[ix], &[&creator, &curve]), ALREADY_INITIALIZED, "a second launch");
+    }
+}
+
+/// The mint's own metadata update: by the policy's authority only, and by
+/// nobody under policy 0.
+#[test]
+fn token_2022_metadata_updates_follow_the_policy() {
+    let mut env = Env::new();
+    for policy in 0..3 {
+        let mut p = simple_params();
+        p.token_2022 = true;
+        p.metadata_policy = policy;
+        let config = env.config(&p);
+        let creator = env.user();
+        let l = env.launch(&config, &creator, policy);
+        let partner = env.partner.insecure_clone();
+        let mallory = env.user();
+        for (who, allowed) in [(&creator, policy == 1), (&partner, policy == 2), (&mallory, false)] {
+            let ix = rattle_launchpad_tests::token2022::update_metadata_authority(&l.mint, &who.pubkey(), &who.pubkey());
+            let r = env.send(&[ix], &[who]);
+            assert_eq!(r.is_ok(), allowed, "policy {policy}: {r:?}");
+        }
+    }
+}
+
+/// Launch on a Token-2022 config takes only the Token-2022 account list;
+/// a Token-2022 list on an SPL Token config fails; every account substituted fails.
+#[test]
+fn token_2022_launch_is_guarded() {
+    let mut env = Env::new();
+    let mut p = simple_params();
+    p.token_2022 = true;
+    let config = env.config(&p);
+    let classic = env.config(&simple_params());
+    let creator = env.user();
+    // The SPL Token list on a Token-2022 config, and the other way round.
+    for (cfg, t22) in [(config, false), (classic, true)] {
+        let curve = env.blank_curve();
+        let mut l = Launch::new(curve.pubkey(), cfg, creator.pubkey());
+        l.t22 = t22;
+        let ix = env.launch_ix(&l, 0);
+        assert!(env.send(&[ix], &[&creator, &curve]).is_err(), "a launch with the other program's accounts (t22 list: {t22})");
+    }
+    // Every account substituted, the token programs swapped among them.
+    let curve = env.blank_curve();
+    let mut l = Launch::new(curve.pubkey(), config, creator.pubkey());
+    l.t22 = true;
+    let ix = env.launch_ix(&l, 0);
+    let fresh = env.blank_curve();
+    let mut alt = Launch::new(fresh.pubkey(), config, creator.pubkey());
+    alt.t22 = true;
+    let alt_ix = env.launch_ix(&alt, 0);
+    for i in 3..ix.accounts.len() {
+        let mut subs = substitutes(&mut env, &ix.accounts[i].pubkey, &alt_ix.accounts[i].pubkey);
+        subs.extend([token_program(), token_2022(), metadata_program()]);
+        for sub in subs {
+            if sub == ix.accounts[i].pubkey {
+                continue;
+            }
+            let mut bad = ix.clone();
+            bad.accounts[i].pubkey = sub;
+            assert!(env.send(&[bad], &[&creator, &curve]).is_err(), "launch with account {i} substituted by {sub}");
+        }
+    }
+    // Missing the base token program.
+    let mut short = ix.clone();
+    short.accounts.remove(8);
+    assert!(env.send(&[short], &[&creator, &curve]).is_err(), "launch without the base token program");
+    env.send(&[ix], &[&creator, &curve]).unwrap();
+}
+
+/// A Token-2022 launch's instructions without the trailing base token
+/// program (as an SPL Token launch's) fail, and an SPL Token launch's with
+/// one added fail.
+#[test]
+fn the_base_token_program_is_where_the_launch_says() {
+    let mut env = Env::new();
+    let mut p = simple_params();
+    p.token_2022 = true;
+    let config = env.config(&p);
+    let creator = env.user();
+    let l = env.launch(&config, &creator, 0);
+    let t = env.trader(&l, 1 << 62);
+    let classic_cfg = env.config(&simple_params());
+    let c = env.launch(&classic_cfg, &creator, 0);
+    let ct = env.trader(&c, 1 << 62);
+    for (l, t) in [(&l, &t), (&c, &ct)] {
+        let ix = env.trade_ix(l, Kind::BuyExactIn, t, 1_000_000_000, 0, None);
+        let mut bad = ix.clone();
+        if l.t22 {
+            bad.accounts.pop();
+        } else {
+            bad.accounts.push(AccountMeta::new_readonly(token_2022(), false));
+        }
+        assert!(env.send(&[bad], &[&t.kp]).is_err(), "a buy with the wrong account list (t22: {})", l.t22);
+        env.send(&[ix], &[&t.kp]).unwrap();
+    }
+}
+
+// The attack and model suites, again with Token-2022 launch tokens.
+#[test]
+fn token_2022_trades_refuse_every_substitution() {
+    as_token_2022(trades_refuse_every_substitution);
+}
+#[test]
+fn token_2022_claims_and_vesting_refuse_every_substitution() {
+    as_token_2022(claims_and_vesting_refuse_every_substitution);
+}
+#[test]
+fn token_2022_graduation_refuses_every_substitution() {
+    as_token_2022(graduation_refuses_every_substitution);
+}
+#[test]
+fn token_2022_pool_refuses_every_substitution() {
+    as_token_2022(the_pool_refuses_every_substitution);
+}
+#[test]
+fn token_2022_base_fee_trades_refuse_every_substitution() {
+    as_token_2022(base_fee_trades_refuse_every_substitution);
+}
+#[test]
+fn token_2022_base_fee_claims_refuse_every_substitution() {
+    as_token_2022(base_fee_claims_refuse_every_substitution);
+}
+#[test]
+fn token_2022_base_fees_survive_graduation_and_donations() {
+    as_token_2022(base_fees_survive_graduation_and_donations);
+}
+#[test]
+fn token_2022_lp_tokens_match_the_model() {
+    as_token_2022(lp_tokens_match_the_model);
+}
+#[test]
+fn token_2022_lp_instructions_refuse_every_substitution() {
+    as_token_2022(lp_instructions_refuse_every_substitution);
+}
+#[test]
+fn token_2022_holder_rewards_match_the_model() {
+    as_token_2022(holder_rewards_match_the_model);
+}
+#[test]
+fn token_2022_holder_instructions_refuse_every_substitution() {
+    as_token_2022(holder_instructions_refuse_every_substitution);
+}
+#[test]
+fn token_2022_cpmm_graduation_matches_the_model() {
+    as_token_2022(cpmm_graduation_matches_the_model);
+}
+#[test]
+fn token_2022_cpmm_graduation_refuses_every_substitution() {
+    as_token_2022(cpmm_graduation_refuses_every_substitution);
+}
+#[test]
+fn token_2022_cpmm_creator_fees_are_booked_and_claimed() {
+    as_token_2022(cpmm_creator_fees_are_booked_and_claimed);
+}
+#[test]
+fn token_2022_cpmm_fee_claims_refuse_every_substitution() {
+    as_token_2022(cpmm_fee_claims_refuse_every_substitution);
+}
+#[test]
+fn token_2022_cpmm_launch_falls_back_to_pool_v3() {
+    as_token_2022(a_cpmm_launch_falls_back_to_pool_v3_after_a_day_sold_out);
+}
+#[test]
+fn token_2022_compute_budgets() {
+    as_token_2022(compute_budgets);
 }
