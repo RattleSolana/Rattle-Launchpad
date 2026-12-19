@@ -1,8 +1,9 @@
 // "Verify this program": rebuilds launchpad v3 or pool v3 from the commit
-// its launch recorded, with the compiler that commit pins for them in
-// tests/Cargo.toml (rattle-svm 3805811 before the v0.4.0 move, rattlec
-// v0.4.0 f8f0eee after), built as WebAssembly (vendor/), and compares
-// the bytes with the program deployed on chain. The build is the same one
+// its launch recorded, with the compiler that commit
+// pins for them (tests/Cargo.toml, a tag through tests/Cargo.lock:
+// rattle-svm v0.1.0, then 3805811, then rattlec v0.4.0 f8f0eee), built as
+// WebAssembly (vendor/, each sha256-checked), and compares the bytes with
+// the program deployed on chain. The build is the same one
 // tests/src/lib.rs (`compile_v3`) runs: the commit goes into
 // `source_hash()` in programs/v3/ids.rt, in place of its 32 zero bytes,
 // and the sources' sha256 into `source_sha256()`.
@@ -50,31 +51,64 @@ export async function sourcesAt(commit, fetchText = fetchOk) {
   return files;
 }
 
-/** The compilers the page has, by the commit a launchpad commit pins (tests/Cargo.toml). */
+/**
+ * The compilers the page carries, by the compiler commit a launchpad commit
+ * resolves to (tests/Cargo.toml's `rev`, or for a `tag` the commit
+ * tests/Cargo.lock resolved it to), each with its file's sha256, checked
+ * before it is loaded. ce7a846 (tag v0.1.0) is mapped because its file
+ * gives the Rust ce7a846 build's bytes for 0a7f8f7's and 23f3e47's
+ * programs (checked when it was added).
+ */
 export const COMPILERS = {
-  "380581199daf0183171718ee26489de43bab185a": "rattle_svm-3805811.wasm",
-  "f8f0eee584b57490a6821973b0a8f91bdc2fa01c": "rattlec-f8f0eee.wasm",
+  "ce7a846900be39582605a644287c6009efa28140": { file: "rattle_svm-0.1.0.wasm", sha256: "db8fd64265070c741aee82e745df470701d543096dbc1bbeb2396c4007244573" },
+  "380581199daf0183171718ee26489de43bab185a": { file: "rattle_svm-3805811.wasm", sha256: "f830e5fbd0873de1ad3fb9d3bc2314cb3b74c8ed0e91319a3b7b3be991a2ccb6" },
+  "f8f0eee584b57490a6821973b0a8f91bdc2fa01c": { file: "rattlec-f8f0eee.wasm", sha256: "10c52a088c92397ee727472194f8014d2e6ffe5112c1b3266d38084fa87cf886" },
 };
 
-/** The vendor file of the compiler `commit` pins for the v3 programs. */
-export async function compilerAt(commit, fetchText = fetchOk) {
+/** The compiler commit `commit` builds its v3 programs with (40 hex digits). */
+export async function compilerCommitAt(commit, fetchText = fetchOk) {
   const toml = await fetchText(`${RAW}/${commit}/tests/Cargo.toml`);
   const line = toml.split("\n").find((l) => /^(rattle-svm-v3|rattlec)\s*=/.test(l));
-  const rev = line?.match(/rev = "([0-9a-f]{40})"/)?.[1];
-  if (!rev || !COMPILERS[rev]) throw new Error(`that commit pins a compiler this page doesn't have (${rev ?? "none found"})`);
-  return COMPILERS[rev];
+  if (!line) throw new Error("that commit's tests/Cargo.toml names no compiler for the v3 programs");
+  const rev = line.match(/rev = "([0-9a-f]{40})"/)?.[1];
+  if (rev) return rev;
+  const tag = line.match(/tag = "([^"]+)"/)?.[1];
+  if (!tag) throw new Error("that commit pins its v3 compiler by neither a rev nor a tag");
+  const lock = await fetchText(`${RAW}/${commit}/tests/Cargo.lock`);
+  const esc = tag.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const sha = lock.match(new RegExp(`\\?tag=${esc}#([0-9a-f]{40})"`))?.[1];
+  if (!sha) throw new Error(`that commit's tests/Cargo.lock doesn't resolve its compiler tag ${tag}`);
+  return sha;
 }
+
+/** The vendor file of the compiler `commit` builds its v3 programs with. */
+export async function compilerAt(commit, fetchText = fetchOk) {
+  const rev = await compilerCommitAt(commit, fetchText);
+  if (!COMPILERS[rev]) throw new Error(`it was built with a compiler this page doesn't carry (${rev.slice(0, 7)})`);
+  return COMPILERS[rev].file;
+}
+
+const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+const sha256 = async (bytes) => hex(await crypto.subtle.digest("SHA-256", bytes));
 
 const compilers = {};
 
 /**
  * Compiles `root` ("launchpad.rt" or "pool.rt") from `files` with
- * `wasm` (a vendor file name from COMPILERS, or the compiler's bytes) and
- * compares it with the program at `programId`: { same, why, size }.
+ * `wasm` (a vendor file name from COMPILERS, whose sha256 is checked
+ * first, or the compiler's bytes) and compares it with the program at
+ * `programId`: { same, why, size }.
  */
 export async function verify(conn, programId, root, files, wasm) {
+  let bytes = wasm;
+  if (typeof wasm === "string") {
+    const known = Object.values(COMPILERS).find((c) => c.file === wasm);
+    if (!known) throw new Error(`no compiler ${wasm} on this page`);
+    bytes = await fetch(new URL(`./vendor/${wasm}`, import.meta.url)).then((r) => r.arrayBuffer());
+    if ((await sha256(bytes)) !== known.sha256) throw new Error(`this page's copy of ${wasm} isn't the recorded one (sha256 differs)`);
+  }
   const key = typeof wasm === "string" ? wasm : "given";
-  compilers[key] ??= await loadCompiler(typeof wasm === "string" ? await fetch(new URL(`./vendor/${wasm}`, import.meta.url)).then((r) => r.arrayBuffer()) : wasm);
+  compilers[key] ??= await loadCompiler(bytes);
   const r = compilers[key].compileFiles(root, files);
   if (!r.ok) return { same: false, why: `the source doesn't compile: ${r.error}` };
   const deployed = await fetchProgramBytes(conn, programId);
