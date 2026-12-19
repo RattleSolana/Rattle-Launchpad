@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  vm:
+    name: Launchpad and pool in Solana's VM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the Solana CLI
+        run: |
+          sh -c "$(curl -sSfL https://release.anza.xyz/v3.1.10/install)"
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+      - name: Fetch the Token Metadata program from devnet
+        run: tests/fetch-fixtures.sh
+      - name: Run the tests
+        working-directory: tests
+        run: cargo test --release --locked
+
+  app:
+    name: App module loads
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - working-directory: app
+        run: npm ci && node -e 'import("./launchpad.js").then(m => console.log("ok", Object.keys(m).length, "exports"))'
