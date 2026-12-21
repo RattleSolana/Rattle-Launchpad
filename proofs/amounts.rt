@@ -1,9 +1,10 @@
 #![dialect(Rust)]
 //! Scalar proofs for the frozen v3 arithmetic. Field reads become arguments.
-//! The release check attaches the first two contracts to the program itself.
+//! The release check attaches the first three contracts to the program itself.
 //! See docs/VERIFICATION.md for the scope of the other properties.
 
 const BPS: u64 = 10_000;
+const SEGMENTS: u64 = 344;
 
 /// The two basis-point helpers have exactly the bodies in curve.rt.
 fn bps_up(amount: u64, bps: u64) -> u64
@@ -23,6 +24,17 @@ fn bps_down(amount: u64, bps: u64) -> u64
     ensures maximal { (result + 1) * BPS > amount * bps }
 {
     (amount as u128 * bps as u128 / 10_000) as u64
+}
+
+/// All 16 fixed-size segment records must fit inside the config.
+fn seg_at(c: u64, i: u64) -> u64
+    requires fits { c + 856 < 2 ^ 64 }
+    requires index { i < 16 }
+    ensures begin { result >= c + 344 }
+    ensures end { result + 32 <= c + 856 }
+    ensures stride { result == c + 344 + 32 * i }
+{
+    c + SEGMENTS + i * 32
 }
 
 /// Segment::at(g) supplies vt and vq. The offset o is inside the segment.

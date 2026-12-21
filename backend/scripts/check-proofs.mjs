@@ -17,15 +17,20 @@ const read = path => readFileSync(new URL("../../" + path, import.meta.url), "ut
 const model = read("proofs/amounts.rt");
 const rattle = process.env.RATTLEC ? resolve(process.env.RATTLEC) : "rattlec";
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
-const helpers = ["bps_up", "bps_down"];
+const helpers = ["bps_up", "bps_down", "seg_at"];
 
 // Match the whole function including its signature and checked body.
 // Put the contract on the signature line to preserve source positions.
-function annotate(curve) {
+function annotate(curve, state) {
   const constant = "const BPS: u64 = 10_000;";
   assert.ok(model.includes(constant) && curve.includes("pub " + constant));
+  const offset = "const SEGMENTS: u64 = 344;";
+  assert.ok(model.includes(offset) && state.includes("pub " + offset));
+  assert.ok(state.includes("pub const MAX_SEGMENTS: u64 = 16;"));
+  assert.ok(state.includes("pub const CONFIG_SIZE: u64 = 856;"));
   for (const name of helpers) {
-    const signature = "fn " + name + "(amount: u64, bps: u64) -> u64";
+    const args = name === "seg_at" ? "(c: u64, i: u64)" : "(amount: u64, bps: u64)";
+    const signature = "fn " + name + args + " -> u64";
     const parts = model.split(signature + "\n");
     assert.equal(parts.length, 2, name + " needs exactly one contract");
     const [contract, body] = parts[1].split("\n{\n", 2);
@@ -109,29 +114,34 @@ async function verify(cwd) {
   const put = (name, data) => writeFileSync(join(cwd, name), data);
   for (const [name, source] of Object.entries(files)) put(name, source);
   run(cwd, rattle, ["build", "launchpad.rt", "-o", "original.so"]);
-  const annotated = annotate(files["curve.rt"]);
+  const annotated = annotate(files["curve.rt"], files["state.rt"]);
   const guarded = await compileProgram("launchpad.rt", { ...files, "curve.rt": annotated }, wasm);
   assert.ok(guarded.ok, guarded.error);
   assert.ok(bytes.launchpad.equals(guarded.so), "Contracts changed the release compiler's bytes");
   put("curve.rt", annotated);
-  const direct = checkSuite(cwd, "launchpad.rt", "fees", helpers.map(h => "curve::" + h), 10);
+  const direct = checkSuite(cwd, "launchpad.rt", "curve", helpers.map(h => "curve::" + h), 15);
   const plain = readFileSync(join(cwd, "original.so"));
-  assert.ok(plain.equals(readFileSync(join(cwd, "fees.so"))), "Contracts changed the proof compiler's bytes");
+  assert.ok(plain.equals(readFileSync(join(cwd, "curve.so"))), "Contracts changed the proof compiler's bytes");
   console.log("Frozen source, both release binaries and within-compiler byte comparisons passed");
 
   put("amounts.rt", model);
   const names = [...model.matchAll(/^fn (\w+)\(/gm)].map(m => m[1]).filter(n => n !== "entrypoint");
-  assert.equal(names.length, 39);
-  const amounts = checkSuite(cwd, "amounts.rt", "amounts", names, 159);
+  assert.equal(names.length, 40);
+  const amounts = checkSuite(cwd, "amounts.rt", "amounts", names, 164);
 
-  // Negative control on a temporary copy. A one-unit change must fail for
-  // the expected reason, without producing a program anyone could deploy.
-  put("curve.rt", annotated.replace(" + 9_999)", " + 9_998)"));
-  const result = spawnSync(rattle, ["build", "launchpad.rt", "--require-proofs", "-o", "changed.so"],
-    { cwd, encoding: "utf8", timeout: 60_000 });
-  assert.ok(!result.error && result.status > 0 && !existsSync(join(cwd, "changed.so")));
-  assert.match(result.stderr + result.stdout, /unproved curve::bps_up — ensures covers.*source counterexample:/s);
-  console.log("Negative control passed, incorrect fee rounding rejected before emitting a binary");
+  // Each deliberate error must fail for the expected reason and leave no binary.
+  for (const [from, to, failure] of [
+    ["bps as u128 + 9_999)", "bps as u128 + 9_998)", /unproved curve::bps_up — ensures covers.*source counterexample:/s],
+    ["c + SEGMENTS + i * 32", "c + SEGMENTS + i * 33", /unproved curve::seg_at — ensures end.*source counterexample:/s],
+  ]) {
+    assert.equal(annotated.split(from).length, 2);
+    put("curve.rt", annotated.replace(from, to));
+    const result = spawnSync(rattle, ["build", "launchpad.rt", "--require-proofs", "-o", "changed.so"],
+      { cwd, encoding: "utf8", timeout: 60_000 });
+    assert.ok(!result.error && result.status > 0 && !existsSync(join(cwd, "changed.so")));
+    assert.match(result.stderr + result.stdout, failure);
+  }
+  console.log("Negative controls passed, incorrect rounding and segment stride rejected before emitting binaries");
   console.log("Source arithmetic only. No proof of account handling, CPIs or compiled sBPF.");
   if (out) {
     const report = {
@@ -139,11 +149,11 @@ async function verify(cwd) {
       launchpadSha256: sha(bytes.launchpad), poolSha256: sha(bytes.pool), checkedExpressions: anchors,
       proofCompiler: run(cwd, rattle, ["--version"]), z3: run(cwd, "z3", ["-version"]),
       modelSha256: sha(model), annotatedCurveSha256: sha(annotated), direct, amounts,
-      roundingMutationRejected: true, contractsPreserveBytesWithinEachCompiler: true,
-      scope: "Direct fee helpers repeated in the scalar model. No proof of the projection, callers, CPIs or sBPF.",
+      roundingMutationRejected: true, strideMutationRejected: true, contractsPreserveBytesWithinEachCompiler: true,
+      scope: "Direct curve helpers repeated in the scalar model. No proof of the projection, callers, CPIs or sBPF.",
     };
     mkdirSync(out, { mode: 0o700 });
-    for (const file of ["fees.smt2", "amounts.smt2"]) writeFileSync(join(out, file), readFileSync(join(cwd, file)));
+    for (const file of ["curve.smt2", "amounts.smt2"]) writeFileSync(join(out, file), readFileSync(join(cwd, file)));
     writeFileSync(join(out, "curve.annotated.rt"), annotated);
     writeFileSync(join(out, "report.json"), JSON.stringify(report, null, 2) + "\n");
   }

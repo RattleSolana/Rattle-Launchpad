@@ -28,7 +28,7 @@ npm run verify:proofs -- --out "$EVIDENCE"
 The [runner](../backend/scripts/check-proofs.mjs) uses a temporary directory.
 It checks the six local program files against the frozen Git revision and
 rebuilds both binaries with the digest-checked release compiler. It then
-adds contracts to two unchanged function bodies in a temporary copy of
+adds contracts to three unchanged function bodies in a temporary copy of
 `curve.rt`. Both the release compiler and the newer proof compiler must
 emit identical launchpad bytes before and after the annotations **within
 each compiler**. The two compiler versions can produce different binaries.
@@ -37,15 +37,16 @@ Each proof run checks every annotated function with `rattlec prove`,
 replays each emitted SMT-LIB query with a separate Z3 process and requires
 `rattlec build --require-proofs` to pass with the same proof script digest.
 The runner rejects missing functions, empty coverage, solver timeouts,
-unknown answers and unexpected query results. As a negative control, it
-changes the ceiling adjustment from 9,999 to 9,998 in a temporary copy.
-The guarded build must return a counterexample for the fee coverage
-property and emit no binary. For example, one unit at one basis point
-must incur one unit of fee. The changed formula returns zero.
+unknown answers and unexpected query results. Two separate negative
+controls change one constant each in temporary copies. Reducing the
+ceiling adjustment from 9,999 to 9,998 would charge zero on one unit at
+one basis point. Raising the segment stride from 32 to 33 would put the
+last record past the end of the config. The guarded builds must each
+report the expected counterexample and emit no binary.
 
-The output contains `report.json`, `curve.annotated.rt`, `fees.smt2`
+The output contains `report.json`, `curve.annotated.rt`, `curve.smt2`
 and `amounts.smt2`. To inspect the scripts manually, run
-`z3 -smt2 "$EVIDENCE/fees.smt2"` or `z3 -smt2 "$EVIDENCE/amounts.smt2"`.
+`z3 -smt2 "$EVIDENCE/curve.smt2"` or `z3 -smt2 "$EVIDENCE/amounts.smt2"`.
 Each domain must have a witness (`sat`). Each negated safety condition or
 postcondition must be impossible (`unsat`). Replay uses the same solver
 and the same encoding. It does not independently validate that encoding.
@@ -54,16 +55,18 @@ and the same encoding. It does not independently validate that encoding.
 
 | Input | Functions | Domain witnesses | Arithmetic and call checks | Postconditions |
 |---|---:|---:|---:|---:|
-| Annotated frozen launchpad | 2 | 2 | 2 | 6 |
-| [Scalar model](../proofs/amounts.rt) | 39 | 39 | 39 | 81 |
+| Annotated frozen launchpad | 3 | 3 | 3 | 9 |
+| [Scalar model](../proofs/amounts.rt) | 40 | 40 | 40 | 84 |
 
-The ten checks of `bps_up` and `bps_down` also appear in the model's
-159 checks. They are counted once when describing the arithmetic scope.
+The 15 direct checks of `bps_up`, `bps_down` and `seg_at` also appear in the
+model's 164 checks. They are counted once when describing the scope.
 For every unsigned 64-bit amount and rate from 0 to 10,000 basis points,
-the helpers return the exact ceiling and floor respectively, remain
+the two fee helpers return the exact ceiling and floor respectively, remain
 within the amount and avoid arithmetic failure under Rattle's source
-semantics. The contracts apply to the helpers. Callers still have to
-provide valid rates.
+semantics. For an index from 0 to 15 and an address with room for 856
+bytes, `seg_at` computes the offset `344 + 32 × index` without overflow.
+Each 32-byte record fits entirely inside the config. Callers must still
+provide valid rates, a real config and an index within its active count.
 
 The remaining functions model program fields as scalar inputs. The
 runner matches selected arithmetic expressions to the source after
