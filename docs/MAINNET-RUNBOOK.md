@@ -36,14 +36,14 @@ These aren't done, and each one blocks a mainnet deploy:
    can't stand in. Mainnet's AmmConfig 0 has a creator fee of 500 per
    million (devnet's has 2,500). SPL Token, Token Metadata, Associated
    Token and the system program have the same ids on both clusters.
-3. *Done:* **a first-deploy tool.** [`app/scripts/deploy.mjs`](../app/scripts/deploy.mjs)
+3. *Done:* **a first-deploy tool.** [`backend/scripts/deploy.mjs`](../backend/scripts/deploy.mjs)
    writes a buffer, creates the program account and deploys it with a
    maximum length (`DeployWithMaxDataLen`) in one transaction, reads the
    bytes back, and can hand the upgrade authority to a multisig's vault
    (`--authority`), reading that back too. It prices every step from the
    cluster's rent first (`DRY_RUN=1` stops there). On mainnet it refuses
    without `--i-know-this-is-mainnet` and `CONFIRM=<program address>`.
-   [`app/test/deploy_local.sh`](../app/test/deploy_local.sh) tests it,
+   [`backend/test/deploy_local.sh`](../backend/test/deploy_local.sh) tests it,
    with `upgrade.mjs`, against a local `solana-test-validator` only. That
    validator must be Agave 4.x: these programs are sBPF v3, which 3.1's
    validator can't load ("sbpf_version ... not enabled"), even with
@@ -51,18 +51,13 @@ These aren't done, and each one blocks a mainnet deploy:
    active (no new deploys of sBPF v0 to v2; mainnet since epoch 1111, read
    on 2026-12-19), so v3 is what they deploy; devnet runs these programs.
    The tool has not been run against devnet or mainnet.
-4. *Done:* **compute limits and priority fees in the page.** Before a
-   wallet signs, each transaction is simulated for the compute it uses
-   (the limit is that plus 15% and 10,000, at most 1,400,000; a failed
-   simulation keeps the limit the transaction had), and priced from
-   `getRecentPrioritizationFees` for the accounts it writes. The header's
-   Priority control picks Off, Normal (the median recent non-zero fee) or
-   Fast (the 75th percentile), and the page remembers it. The fee is
-   capped at 0.001 SOL a transaction, and the confirmation shows what it
-   cost. [`app/test/priority_v3.mjs`](../app/test/priority_v3.mjs) tests
-   the rules offline (in CI) and, given a local validator, a real
-   simulation and fee query. Before mainnet, decide whether the cap and
-   the levels suit the RPC provider's own fee estimates.
+4. **Compute limits and priority fees.** The backend simulates each
+   operation before signing, allows 15% plus 10,000 extra compute units
+   and caps the limit at 1,400,000. The operator can select off, normal
+   (median) or fast (75th percentile) from the nonzero fees paid to
+   write the same accounts. The priority fee is capped at 0.001 SOL.
+   [Offline and local tests](../backend/test/priority_v3.mjs) check the
+   estimates. Confirm that these settings fit the intended RPC.
 5. **The platform's own keys** (see 3 below): created, held as described,
    and tried on devnet.
 
@@ -71,7 +66,7 @@ These aren't done, and each one blocks a mainnet deploy:
 ```console
 git checkout <audited mainnet commit>
 cd tests && ./fetch-fixtures.sh && cargo test --release --locked
-cargo run --release --locked --example build   # target/deploy/{launchpad,pool}-v3.so
+V3_CLUSTER=mainnet cargo run --release --locked --example build
 ```
 
 The build records the commit in each program (`source_hash()`) and the
@@ -90,13 +85,14 @@ in the release notes.
    `getMinimumBalanceForRentExemption` just before sending; the devnet
    upgrade script prints the same calculation.
 2. **Check the deployed bytes** of each against the build:
-   `rattle verify <program-id> --cluster <mainnet RPC> --so target/deploy/<name>-v3.so`,
-   and the page's "Verify this program" once a launch exists.
+   `rattle verify <program-id> --cluster <mainnet RPC> --so target/deploy/<name>-v3-mainnet.so`.
+   Check the recorded source hash again after launch.
 3. **Hand both upgrade authorities to the multisig** (section 3) before
    any config exists, and check them with `rattle authority show`.
 4. **Create the configs** (section 4).
-5. **Open the page** with a mainnet RPC (`v3.html?rpc=<url>`) and check
-   that it lists only the platform's configs before announcing anything.
+5. **Read the configs back** and compare every immutable field against
+   the operator's approved terms. The current launch CLI is restricted to
+   devnet and local validators.
 
 Make one small real launch on your own config first and take it all the
 way through graduation, with amounts you can afford to lose. Run devnet
@@ -132,7 +128,7 @@ be either:
 
 After the transfer, the deployer key can't change anything; retire it.
 
-The page's audit-trail links and this runbook should name the authority
+The deployment record and this runbook should name the authority
 (the vault address and its threshold and time lock) where users can see
 it.
 
@@ -157,8 +153,8 @@ config right means:
   model).
 - **Fees**: the schedule (fixed, linear or exponential decay), the
   dynamic fee, the creator's and the referrer's shares, the holder share,
-  and the migration fee, within the bounds in SPEC-v3 (Config). The page's
-  platform console previews them before sending.
+  and the migration fee, within the bounds in SPEC-v3 (Config). The operator can preview
+  the raw terms before sending.
 - **Graduation**: pool v3 (the pool fee is 1..=1,000 bps), or Raydium CPMM
   (the pool fee 0; CPMM's AmmConfig sets it), with the LP locked or
   burned. A CPMM launch that hasn't graduated 216,000 slots (about a day)
@@ -213,22 +209,20 @@ From Raydium's developer addresses page and the `raydium-cp-swap` source
 These are Raydium's accounts and Raydium's admin can change them. Read
 the chosen index again just before creating a config. A config names its
 index for good, and if that AmmConfig is disabled later, its launches
-fall back to pool v3 after the waiting period. Index 0 (0.25%) matches the
+can use a separate fallback instruction after the waiting period. Index 0 (0.25%) matches the
 fallback pool's fee and is the plain choice.
 
 ## 5. RPC
 
 - Not the public `api.mainnet-beta.solana.com`: it is rate-limited and
-  not for production. Use a paid provider, ideally two, for the page and
-  for the scripts.
-- The page needs `getProgramAccounts` with `dataSize` filters on the
+  not for production. Use a paid provider, ideally two, for the backend.
+- The client needs `getProgramAccounts` with `dataSize` filters on the
   launchpad (configs and curves), `getSignaturesForAddress` (a launch's
   trades), and ordinary account reads. Some providers restrict
   `getProgramAccounts`; check before choosing one, and plan an indexer
   once launches number in the thousands.
 - Confirm every transaction, and retry with a fresh blockhash, not the
-  same signed transaction forever. Keep API keys out of the repository and
-  out of the page where possible (a proxy in front).
+  same signed transaction forever. Keep API keys out of the repository and logs.
 
 ## 6. Monitoring
 
@@ -267,7 +261,7 @@ Be clear about this, to users and internally:
   that can halt trading, or a way to move users' funds. A config can't be
   edited or disabled once created, and a curve can't be stopped.
 - **The partner can only** allow or revoke referrers on its own configs.
-  The page can stop *showing* a config or a launch, but anyone can still
+  An operator can stop serving a config, but anyone can still
   trade it directly on chain.
 - **The only real lever is an upgrade**, through the multisig and its
   time lock. With a time lock of days, a fix lands days later; a time
@@ -293,10 +287,10 @@ Be clear about this, to users and internally:
     and stating all of it where users see it. It would be a program
     change, with its own spec, model, tests and review.
 - **If the programs are immutable**, nothing can be fixed in place. The
-  response is to warn users, take the configs off the page, and deploy new
+  response is to warn users, retire affected configs, and deploy new
   programs.
 - **When something is wrong**: confirm it on devnet or in the VM tests
-  first. Take the affected configs off the page. Tell users plainly what
+  first. Stop relying on the affected configs. Tell users plainly what
   is affected and what isn't. Prepare the fix with a failing test first,
   have it reviewed, upgrade through the multisig, and publish the commit
   and `rattle verify` output.
@@ -310,7 +304,7 @@ What may be said, and what may not, wherever the launchpad is described:
 
 **Say:**
 - "Built in Rattle, compiled with rattlec v0.4.0. The source is public and
-  every launch records the commit its programs were built from; the page
+  every launch records the commit its programs were built from. The verifier
   rebuilds that commit and compares the bytes with the deployed program."
 - "Reviewed internally (see AUDIT.md for the findings and fixes)." Once
   it is audited: "Audited by <firm> at commit <sha> (report link)", only

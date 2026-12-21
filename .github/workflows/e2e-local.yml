@@ -1,9 +1,7 @@
 name: e2e on a local validator
 
-# The whole v3 run (app/test/local_v3.sh, npm run e2e:local) through the
-# page in headless Chrome, against solana-test-validator: no devnet SOL
-# and no secrets. It takes a while (a release build, then the run), so it
-# runs on pushes to main and by hand, not on pull requests.
+# The whole v3 run (backend/test/local_v3.sh, npm run e2e:local) uses a temporary
+# validator, local signers and the real CPMM and Token Metadata fixtures.
 on:
   push:
     branches: [main]
@@ -23,7 +21,7 @@ env:
 
 jobs:
   e2e-local:
-    name: Every part of the page, on a local validator
+    name: SOL and SPL launches on a local validator
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
@@ -57,30 +55,9 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
           key: cargo-${{ hashFiles('tests/Cargo.lock') }}
-      - name: Install the page's test dependencies
-        working-directory: app
-        run: npm ci
-      - name: npm run e2e:local
-        working-directory: app
-        shell: bash # -o pipefail: the run's status, not tee's
-        env:
-          CHROME: /usr/bin/google-chrome
-          SHOTS: ${{ runner.temp }}/shots
-        run: |
-          mkdir -p "$SHOTS"
-          npm run -s e2e:local 2>&1 | tee "$SHOTS/e2e-local.log"
-      - name: Show the end of a failed run's log (as an annotation, readable without signing in)
-        if: failure()
-        shell: bash
-        run: |
-          # An annotation holds about 4 KB: the errors, then the last lines.
-          log="$RUNNER_TEMP/shots/e2e-local.log"
-          { grep -E "FAILED|page error|Error|error:" "$log" | cut -c1-300 | tail -n 12; echo "…"; tail -n 15 "$log" | cut -c1-200; } 2>/dev/null \
-            | python3 -c 'import sys; t = sys.stdin.read().replace("%", "%25").replace("\r", "").replace("\n", "%0A"); print("::error title=e2e:local::" + t)'
-      - name: Keep the log and screenshots of a failed run
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: e2e-local
-          path: ${{ runner.temp }}/shots
-          retention-days: 7
+      - name: Install backend dependencies
+        working-directory: backend
+        run: npm ci --ignore-scripts
+      - name: Exercise the launchpad, Raydium CPMM and the legacy pool
+        working-directory: backend
+        run: npm run -s e2e:local

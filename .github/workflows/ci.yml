@@ -15,22 +15,25 @@ jobs:
         run: |
           sh -c "$(curl -sSfL https://release.anza.xyz/v3.1.10/install)"
           echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
-      - name: Fetch the Token Metadata program from devnet
+      - name: Fetch the Token Metadata and Raydium fixtures
         run: tests/fetch-fixtures.sh
       - name: Run the tests
         working-directory: tests
         run: cargo test --release --locked
 
-  app:
-    name: App module loads
+  backend:
+    name: Launchpad operator and backend client
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - working-directory: app
-        run: npm ci && node -e 'import("./launchpad.js").then(m => console.log("ok", Object.keys(m).length, "exports"))'
-      - name: Compute limits and priority fees (offline)
-        working-directory: app
-        run: node test/priority_v3.mjs
+      - working-directory: backend
+        run: npm ci --ignore-scripts && npm test
+      - name: Check the backend distribution
+        run: |
+          if git ls-files | grep -Ei '^(app|frontend|web|site)/|\.(html?|css|jsx|tsx|vue|svelte)$'; then
+            echo "Keep presentation code outside this repository."
+            exit 1
+          fi

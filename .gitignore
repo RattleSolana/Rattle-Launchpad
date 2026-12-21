@@ -3,5 +3,7 @@ node_modules/
 *.so
 .DS_Store
 tests/fixtures/
-app/local_v3.json
-app/local_v3_t22.json
+backend/local_v3*.json
+backend/devnet_v3*.json
+.env
+*.keypair.json

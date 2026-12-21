@@ -1,0 +1,24 @@
+{
+  "name": "rattle-launchpad-backend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "devnet": "node test/devnet.mjs",
+    "devnet:v1": "node test/devnet_v1.mjs",
+    "devnet:v3": "node test/devnet_v3.mjs",
+    "devnet:v3:sol": "node test/devnet_v3_sol.mjs",
+    "devnet:v3:base": "node test/devnet_v3_base.mjs",
+    "devnet:v3:lp": "node test/devnet_v3_lp.mjs",
+    "e2e:local": "bash test/local_v3.sh",
+    "test": "node test/priority_v3.mjs && node --test test/*.test.mjs",
+    "devnet:check": "DRY_RUN=1 node scripts/devnet_v3_upgrade.mjs",
+    "launchpad": "node scripts/launchpad.mjs"
+  },
+  "dependencies": {
+    "@solana/web3.js": "1.99.0",
+    "bs58": "4.0.1"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

@@ -1,8 +1,9 @@
 # Rattle Launchpad v3: specification
 
-Two programs written in Rattle and compiled by rattlec: the **launchpad**
-(`programs/v3/launchpad.rt`) and the **pool** (`programs/v3/pool.rt`) that
-graduated launches move into. This document is the contract the programs,
+The **launchpad** (`programs/v3/launchpad.rt`) and **pool**
+(`programs/v3/pool.rt`) are written in Rattle and compiled by rattlec.
+The operator uses Raydium CPMM for graduation. Pool v3 supports older
+configs and the delayed fallback. This document is the contract the programs,
 the reference model (`tests/src/model.rs`) and the tests are checked
 against. v2 (`programs/launchpad.rt`, `programs/pool.rt`) stays deployed
 and documented as it is.
@@ -17,8 +18,8 @@ not machine-checked yet (the prover run awaits a Linux build machine).
   made under that config pay it platform fees. Configs never change once
   created: a launch's terms are fixed for its lifetime.
 * **Quote token.** Every config names an SPL Token mint that trading is
-  priced in: USDC, any SPL token, or wrapped SOL (the app wraps and unwraps
-  SOL in the same transaction). One code path for every quote token.
+  priced in, such as USDC or wrapped SOL. The operator handles SOL wrapping
+  in the transaction and keeps existing wrapped SOL accounts open.
 * **Fixed supply from the first second.** A launch mints its config's whole
   total supply into the launch's own vault and removes the mint authority
   in the same instruction. Nothing can ever mint again. The supply is split
@@ -44,15 +45,15 @@ not machine-checked yet (the prover run awaits a Linux build machine).
   the last tokens pays only what they cost, so there is never a surplus to
   share. Anyone may then graduate the launch: an optional migration fee
   goes to platform and creator, the rest of the quote and the pool's
-  allotment open a pool at the curve's closing price, and the pool's
-  liquidity is locked forever in two positions, the creator's and the
-  platform's, which keep earning the pool's trading fees.
+  allotment open a pool at the curve's closing price up to rounding.
+  Raydium LP is locked or burned according to the config. Pool v3 uses
+  two locked positions for the creator and platform.
 * **Vesting.** An optional creator allocation unlocks linearly after
   graduation, after an optional cliff.
-* **Proof badge.** Each launch records the source revision compiled into
+* **Source verification.** Each launch records the source revision compiled into
   the program: the git commit the build was made from (20 bytes, then 12
   zero bytes), which the build writes into `source_hash()` in
-  `programs/v3/ids.rt` (zero in the repository). The app shows it and can
+  `programs/v3/ids.rt` (zero in the repository). The backend verifier can
   rebuild the program from that commit's sources with the rattlec
   WebAssembly compiler, the same commit written in, and compare the bytes
   with the deployed program.
@@ -151,10 +152,9 @@ then zeros), and `source_sha256()`, the sha256 of the sources as they
 are in the repository: for each of `cpi.rt`, `curve.rt`, `ids.rt` (with
 both constants zero), `launchpad.rt`, `pool.rt`, `state.rt`, in that
 order, the file's name, a newline, its length in bytes in decimal, a
-newline, then its bytes. The page fetches those files at the recorded
-commit, hashes them the same way and shows a badge when the result is
-the recorded hash; "Verify this program" goes further and rebuilds the
-programs to compare their bytes with what is deployed. Launches before
+newline, then its bytes. The verifier fetches those files at the recorded
+commit, hashes them the same way and rebuilds the programs to compare
+their bytes with what is deployed. Launches before
 this field existed have it zero.
 
 The base vault and quote vault are SPL token accounts at the program
@@ -272,7 +272,9 @@ buyer nothing after the fee (one last token, its fee rounded up to it).
 
 ## Graduation
 
-Anyone may call `graduate` in state 1. With `T = threshold`:
+Anyone may call `graduate` in state 1 for a Pool v3 config. Raydium
+configs use `graduate_cpmm` or the delayed fallback described below.
+For a raise target `T = threshold`, the program computes
 
     migration_fee = ⌊T · migration_fee_bps / 10,000⌋
       creator part = ⌊migration_fee · migration_creator_bps / 10,000⌋, the rest to the platform
@@ -400,13 +402,12 @@ config has no pool fee. Whichever runs first wins; the other then
 refuses (ALREADY_GRADUATED). The trust assumption that remains: for a
 day after sell-out the launch depends on CPMM working as tested.
 
-Who pays: `graduate_cpmm`'s caller pays CPMM's create-pool fee (0.15 SOL
-on devnet's AmmConfig 0) and gets nothing back for it. If nobody pays
-within the day, the fallback gives the launch a pool v3 pool, its
-liquidity locked in positions (not burned, even with BURN_LP) and no
-CPMM creator fee. So the platform or the creator is the expected payer,
-and the page says so on the graduate button of a CPMM launch. Vesting
-starts at the slot graduation actually happens, either way. The
+The caller pays CPMM's creation fee (0.15 SOL on devnet's AmmConfig 0).
+After 216,000 slots anyone may invoke the separate fallback. That
+creates a Pool v3 pool with liquidity locked in
+positions, even with BURN_LP, and no CPMM creator fee. The operator
+only submits the Raydium route and quotes the caller's upfront funding.
+Vesting starts at the slot graduation actually happens, either way. The
 sweep-only mode of `claim_cpmm_fees` works for a launch that fell back
 (it books what the authority's accounts hold); collecting from CPMM
 then has no pool to collect from.
@@ -421,7 +422,7 @@ authority's quote account w, Associated Token program, creator fee share.
   locked or burned LP earns nothing claimable; its creator fee (0.25% on
   AmmConfig 0) belongs to the pool's creator, the curve authority.
 - The authority's associated accounts for both mints must already exist
-  (anyone can create them; the page does, idempotently), so CPMM creates
+  (the backend creates them idempotently), so CPMM creates
   nothing and the authority never pays. CPMM pays into them; the
   launchpad then moves everything they hold into the curve's vaults and
   books it as `creator_fees` / `platform_fees` and their base
@@ -778,8 +779,8 @@ share from then (review re-check, H-6). The lock (150 slots) outlasts the wait, 
 the time a stake can be unstaked it is active.
 
 Activation needs the owner to act once after the wait: a claim, a further
-stake or an unstake. A claim with nothing to pay activates and succeeds;
-the app offers it as "Start earning". Until then the tokens sit in the
+stake or an unstake. A claim with nothing to pay activates and succeeds.
+Until then the tokens sit in the
 holder vault, counted in `holder_inactive`, and dilute no one.
 
 **Instructions (launchpad).**
