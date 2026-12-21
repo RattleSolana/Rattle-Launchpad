@@ -1,0 +1,422 @@
+#![dialect(Rust)]
+//! Scalar proofs for the frozen v3 arithmetic. Field reads become arguments.
+//! The release check attaches the first two contracts to the program itself.
+//! See docs/VERIFICATION.md for the scope of the other properties.
+
+const BPS: u64 = 10_000;
+
+/// The two basis-point helpers have exactly the bodies in curve.rt.
+fn bps_up(amount: u64, bps: u64) -> u64
+    requires valid_rate { bps <= BPS }
+    ensures bounded { result <= amount }
+    ensures covers { result * BPS >= amount * bps }
+    ensures minimal { (result - 1) * BPS < amount * bps }
+{
+    ((amount as u128 * bps as u128 + 9_999) / 10_000) as u64
+}
+
+/// Rounded down for distributions, referrals and migration.
+fn bps_down(amount: u64, bps: u64) -> u64
+    requires valid_rate { bps <= BPS }
+    ensures bounded { result <= amount }
+    ensures affordable { result * BPS <= amount * bps }
+    ensures maximal { (result + 1) * BPS > amount * bps }
+{
+    (amount as u128 * bps as u128 / 10_000) as u64
+}
+
+/// Segment::at(g) supplies vt and vq. The offset o is inside the segment.
+fn segment(vq: u64, vt: u64, o: u64) -> u128
+    requires valid { 1 <= vq && vq <= 2 ^ 48 && o < vt && vt <= 2 ^ 60 }
+    ensures covers { result * (vt - o) >= vq * o }
+    ensures minimal { (result - 1) * (vt - o) < vq * o }
+    ensures origin { o == 0 → result == 0 }
+    ensures positive { o > 0 → result > 0 }
+{
+    let den = (vt - o) as u128;
+    (vq as u128 * o as u128 + den - 1) / den
+}
+
+/// Unclamped max_sold offset. The caller has already subtracted q0 from its budget.
+fn inverse(vq: u64, vt: u64, r: u64) -> u128
+    requires valid { 1 <= vq && vq <= 2 ^ 48 && 1 <= vt && vt <= 2 ^ 60 }
+    ensures bounded { result < vt }
+    ensures affordable { vq * result <= r * (vt - result) }
+    ensures maximal { vq * (result + 1) > r * (vt - result - 1) }
+{
+    let r = r as u128;
+    r * vt as u128 / (vq as u128 + r)
+}
+
+/// Quote available after reserving the fee on an exact-input buy.
+fn budget(a: u64, rate: u64) -> u128
+    requires valid { rate <= 7000 }
+    ensures bounded { result <= a }
+    ensures affordable { result * (BPS + rate) <= a * BPS }
+    ensures maximal { (result + 1) * (BPS + rate) > a * BPS }
+{
+    a as u128 * 10_000 / (10_000 + rate) as u128
+}
+
+/// Gross target for an exact-output sell or base-fee buy, before the reserve check.
+fn gross(a: u64, rate: u64) -> u128
+    requires valid { rate <= 7000 }
+    ensures funded { result >= a }
+    ensures covers { result * (BPS - rate) >= a * BPS }
+    ensures minimal { (result - 1) * (BPS - rate) < a * BPS }
+{
+    (a as u128 * 10_000 + (10_000 - rate) as u128 - 1) / (10_000 - rate) as u128
+}
+
+/// One constant-product step in Pool v3, before fees. The sell direction exchanges the reserve arguments.
+fn swap(base: u64, quote: u64, net: u64) -> u64
+    requires liquid { base > 0 && quote > 0 }
+    ensures bounded { result < base }
+    ensures invariant { (base - result) * (quote + net) >= base * quote }
+    ensures maximal { (base - result - 1) * (quote + net) < base * quote }
+{
+    (base as u128 * net as u128 / (quote as u128 + net as u128)) as u64
+}
+
+/// The linear schedule while e is strictly before the end of decay.
+fn linear(start: u64, end: u64, period: u64, e: u64) -> u64
+    requires valid { end <= start && start <= 5000 && e < period }
+    ensures bounded { end <= result && result <= start }
+    ensures covers { (result - end) * period >= (start - end) * (period - e) }
+    ensures minimal { (result - end - 1) * period < (start - end) * (period - e) }
+{
+    let span = (start - end) as u128;
+    end + ((span * (period - e) as u128 + period as u128 - 1) / period as u128) as u64
+}
+
+/// Linear vesting after the cliff, with t already capped at the duration.
+fn vested(vest_amount: u64, t: u64, vest_duration: u64) -> u64
+    requires valid { t <= vest_duration && vest_duration > 0 }
+    ensures bounded { result <= vest_amount }
+    ensures full { t == vest_duration → result == vest_amount }
+    ensures earned { result * vest_duration <= vest_amount * t }
+    ensures maximal { (result + 1) * vest_duration > vest_amount * t }
+{
+    (vest_amount as u128 * t as u128 / vest_duration as u128) as u64
+}
+
+/// The curve can round down the spendable budget and round the fee up without overspending.
+fn buy_charge(a: u64, rate: u64, quote: u64) -> u64
+    requires valid { rate <= 7000 && quote * (BPS + rate) <= a * BPS }
+    ensures affordable { result <= a }
+    ensures pays_quote { result >= quote }
+{
+    quote + bps_up(quote, rate)
+}
+
+/// An exact-output base-fee buy, when the gross token count fits the sale.
+fn buy_net(a: u64, rate: u64) -> u64
+    requires valid { rate <= 7000 && a < 2 ^ 63 && a * BPS <= u64::MAX * (BPS - rate) }
+    ensures exact { result == a }
+{
+    let tokens = gross(a, rate) as u64;
+    tokens - bps_up(tokens, rate)
+}
+
+/// Quote that remains after rounding up the fee on a sale.
+fn charge_sale(quote: u64, rate: u64) -> u64
+    requires valid { rate <= 7000 && quote < 2 ^ 63 }
+    ensures bounded { result <= quote }
+    ensures sold { result * BPS <= quote * (BPS - rate) }
+    ensures max { (result + 1) * BPS > quote * (BPS - rate) }
+{
+    quote - bps_up(quote, rate)
+}
+
+/// Set the holder or referral rate to zero when that participant is ineligible.
+fn distribute(fee: u64, holder_bps: u64, creator_bps: u64, referral_bps: u64) -> u64
+    requires valid { holder_bps <= 5000 && creator_bps <= BPS && referral_bps <= 5000 }
+    ensures paid { result == fee }
+{
+    let holder = bps_down(fee, holder_bps);
+    let rest = fee - holder;
+    let creator_part = bps_down(rest, creator_bps);
+    let referral = bps_down(rest - creator_part, referral_bps);
+    let platform_part = rest - creator_part - referral;
+    platform_part + creator_part + referral + holder
+}
+
+/// The pool and the two migration-fee recipients account for the raise.
+fn migrate(threshold: u64, migration_fee_bps: u64, migration_creator_bps: u64) -> u64
+    requires valid { threshold < 2 ^ 63 && migration_fee_bps <= 1000 && migration_creator_bps <= BPS }
+    ensures paid { result == threshold }
+{
+    let migration_fee = bps_down(threshold, migration_fee_bps);
+    let creator_part = bps_down(migration_fee, migration_creator_bps);
+    let pool_quote = threshold - migration_fee;
+    let platform = migration_fee - creator_part;
+    pool_quote + creator_part + platform
+}
+
+/// The config validator reserves sold, pool and vested supply before graduation.
+fn leftover(total_supply: u64, sale_amount: u64, pool_tokens: u64, vest_amount: u64) -> u64
+    requires valid { sale_amount + pool_tokens + vest_amount <= total_supply }
+    ensures supply { result + sale_amount + pool_tokens + vest_amount == total_supply }
+{
+    total_supply - sale_amount - pool_tokens - vest_amount
+}
+
+/// Apply independently to quote and base. The vault must have space for the incoming amount.
+fn split_cpmm(amount: u64, lp_creator_bps: u64, creator_fees: u64, platform_fees: u64) -> u64
+    requires valid { lp_creator_bps <= BPS && creator_fees + platform_fees + amount <= u64::MAX }
+    ensures accounted { result == creator_fees + platform_fees + amount }
+{
+    let creator_amount = bps_down(amount, lp_creator_bps);
+    let next_creator = creator_fees + creator_amount;
+    let next_platform = platform_fees + amount - creator_amount;
+    next_creator + next_platform
+}
+
+/// Successive linear fees never rise.
+fn linear_next(start: u64, end: u64, period: u64, e: u64) -> bool
+    requires valid { end <= start && start <= 5000 && e + 1 < period }
+    ensures decreasing { result }
+{
+    linear(start, end, period, e + 1) <= linear(start, end, period, e)
+}
+
+/// One exponential step before clamping at the end rate. keep = BPS minus reduction.
+fn exponential_step(rate: u64, keep: u128) -> u64
+    requires valid { rate <= 5000 && keep < BPS && keep > 0 }
+    ensures bounded { result <= rate }
+    ensures covers { result * BPS >= rate * keep }
+    ensures minimal { (result - 1) * BPS < rate * keep }
+{
+    ((rate as u128 * keep + 9_999) / 10_000) as u64
+}
+
+/// The two floors opening the pool at the closing price. rest = vt minus the last segment length.
+fn pool_allocation(pool_quote: u64, rest: u64, vt: u64, vq: u64) -> u128
+    requires segment_ok { 0 < rest && rest <= vt && vt <= 2 ^ 60 && vq > 0 && vq <= 2 ^ 48 && pool_quote < 2 ^ 63 }
+    ensures closing_price { result * vt * vq <= pool_quote * rest * rest }
+    ensures rounding { (result + 1) * vt * vq + rest * vt > pool_quote * rest * rest }
+{
+    let pool_quote = pool_quote as u128;
+    let rest = rest as u128;
+    let a = pool_quote * rest / vt as u128;
+    let pool_tokens = a * rest / vq as u128;
+    pool_tokens
+}
+
+/// The quote never decreases as the sold offset increases inside one segment.
+fn segment_monotone(vq: u64, vt: u64, o: u64, d: u64) -> bool
+    requires valid { 1 <= vq && vq <= 2 ^ 48 && o + d < vt && vt <= 2 ^ 60 }
+    ensures nondecreasing { result }
+{
+    segment(vq, vt, o) <= segment(vq, vt, o + d)
+}
+
+/// vol is the decayed volatility. The configured cap limits its contribution.
+fn dynamic_rate(base: u64, vol: u64, dyn_factor: u64, dyn_max_bps: u64) -> u64
+    requires valid { base <= 5000 && vol <= 1000000 && dyn_factor <= 100000 && dyn_max_bps <= 2000 }
+    ensures bounded { base <= result && result <= base + dyn_max_bps && result <= 7000 }
+    ensures disabled { dyn_max_bps == 0 → result == base }
+{
+    let dynamic = vol as u128 * dyn_factor as u128 / 10_000;
+    let capped = if dynamic > dyn_max_bps as u128 { dyn_max_bps as u128 } else { dynamic };
+    base + capped as u64
+}
+
+/// Clamp the affordable offset to the remaining segment length.
+fn max_offset(vq: u64, vt: u64, len: u64, r: u64) -> u64
+    requires valid { 1 <= vq && vq <= 2 ^ 48 && 0 < len && len < vt && vt <= 2 ^ 60 }
+    ensures bounded { result <= len }
+    ensures affordable { result * vq <= (vt - result) * r }
+    ensures maximal { result == len || (result + 1) * vq > (vt - result - 1) * r }
+{
+    let o = inverse(vq, vt, r);
+    if o >= len as u128 { len } else { o as u64 }
+}
+
+/// Compose the actual rounded quote and the clamped inverse.
+fn quote_at_limit(vq: u64, vt: u64, len: u64, r: u64) -> u128
+    requires valid { 1 <= vq && vq <= 2 ^ 48 && 0 < len && len < vt && vt <= 2 ^ 60 }
+    ensures affordable { result <= r }
+{
+    let o = max_offset(vq, vt, len, r);
+    segment(vq, vt, o)
+}
+
+/// For a fixed amount, increasing the fee rate cannot reduce the charge.
+fn fee_rise(amount: u64, rate: u64, d: u64) -> bool
+    requires valid { rate + d <= BPS }
+    ensures monotone { result }
+{
+    bps_up(amount, rate) <= bps_up(amount, rate + d)
+}
+
+/// Model a 64-bit right shift by division and the low limb by remainder.
+fn hold_due(delta: u128, shares: u64) -> u64
+    requires live { delta * shares < 2 ^ 128 }
+    ensures whole { result * 2 ^ 64 <= delta * shares }
+    ensures maximal { (result + 1) * 2 ^ 64 > delta * shares }
+{
+    let hi = delta / 18_446_744_073_709_551_616;
+    let lo = delta % 18_446_744_073_709_551_616;
+    let v = hi * shares as u128 + ((lo * shares as u128) / 18_446_744_073_709_551_616);
+    if v > u64::MAX as u128 {
+        sol::abort();
+    }
+    v as u64
+}
+
+/// Subtract the previously claimed amount only when it does not exceed the vested amount.
+fn withdrawal(vest_amount: u64, elapsed: u64, duration: u64, claimed: u64) -> u64
+    requires valid { elapsed <= duration && duration > 0 && claimed * duration <= vest_amount * elapsed }
+    ensures bounded { claimed + result <= vest_amount }
+    ensures full { elapsed == duration → claimed + result == vest_amount }
+    ensures no_double { (claimed + result + 1) * duration > vest_amount * elapsed }
+{
+    let unlocked = vested(vest_amount, elapsed, duration);
+    unlocked - claimed
+}
+
+/// At the budget limit, any unspent quote due to rounding is at most one unit.
+fn buying_power(a: u64, rate: u64) -> u64
+    requires valid { rate <= 7000 }
+    ensures affordable { result <= a }
+    ensures tight { a - result <= 1 }
+{
+    let quote = budget(a, rate) as u64;
+    buy_charge(a, rate, quote)
+}
+
+/// A zero duration unlocks at the cliff. Compute elapsed time before testing duration.
+fn accrued(vest_amount: u64, vest_cliff: u64, vest_duration: u64, e: u64) -> u64
+    ensures bounded { result <= vest_amount }
+    ensures too_early { e < vest_cliff → result == 0 }
+    ensures complete { e >= vest_cliff + vest_duration → result == vest_amount }
+{
+    if e < vest_cliff {
+        0
+    } else {
+        let t = e - vest_cliff;
+        if t >= vest_duration {
+            vest_amount
+        } else {
+            vested(vest_amount, t, vest_duration)
+        }
+    }
+}
+
+/// Marginal price scaled by 65,536, capped at the largest u64.
+fn marginal(vq: u64, vt: u64, o: u64) -> u64
+    requires valid { 1 <= vq && vq <= 2 ^ 48 && o < vt && vt <= 2 ^ 60 }
+    ensures floor { result * (vt - o) * (vt - o) <= vq * vt * 65536 }
+    ensures saturation { result == u64::MAX || (result + 1) * (vt - o) * (vt - o) > vq * vt * 65536 }
+{
+    let left = (vt - o) as u128;
+    let p = vq as u128 * vt as u128 * 65_536 / (left * left);
+    if p > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        p as u64
+    }
+}
+
+/// Active and waiting launches keep all unsold supply plus retained base fees.
+fn trading_base(total_supply: u64, sold: u64, creator_base_fees: u64, platform_base_fees: u64) -> u64
+    requires backed { creator_base_fees + platform_base_fees <= sold && sold <= total_supply }
+    ensures accounted { result + sold == total_supply + creator_base_fees + platform_base_fees }
+    ensures bounded { result <= total_supply }
+{
+    let books = (total_supply - sold) as u128;
+    let fees = creator_base_fees as u128 + platform_base_fees as u128;
+    (books + fees) as u64
+}
+
+/// Once the pool opens, only unclaimed vesting and base fees remain due.
+fn graduated_base(vest_amount: u64, vest_claimed: u64, creator_base_fees: u64, platform_base_fees: u64) -> u64
+    requires backed { vest_claimed <= vest_amount && vest_amount - vest_claimed + creator_base_fees + platform_base_fees <= u64::MAX }
+    ensures accounted { result + vest_claimed == vest_amount + creator_base_fees + platform_base_fees }
+{
+    let books = (vest_amount - vest_claimed) as u128;
+    let fees = creator_base_fees as u128 + platform_base_fees as u128;
+    (books + fees) as u64
+}
+
+/// The reserve and all three fee pots are liabilities. Extra quote is surplus.
+fn surplus(held: u64, reserve: u64, creator_fees: u64, platform_fees: u64, holder_fees: u64) -> u64
+    requires covered { reserve + creator_fees + platform_fees + holder_fees <= held }
+    ensures accounted { result + reserve + creator_fees + platform_fees + holder_fees == held }
+{
+    let owed = reserve as u128 + creator_fees as u128 + platform_fees as u128 + holder_fees as u128;
+    (held as u128 - owed) as u64
+}
+
+/// Paying an outstanding creator liability leaves unrelated funds in place.
+fn claim_surplus(held: u64, reserve: u64, creator_fees: u64, platform_fees: u64, holder_fees: u64) -> bool
+    requires covered { reserve + creator_fees + platform_fees + holder_fees <= held }
+    ensures preserved { result }
+{
+    let before = surplus(held, reserve, creator_fees, platform_fees, holder_fees);
+    let after = surplus(held - creator_fees, reserve, 0, platform_fees, holder_fees);
+    before == after
+}
+
+/// max(2^20, floor(sale_amount / 1000)), the threshold for holder rewards.
+fn min_staked(sale_amount: u64) -> u64
+    ensures floor { result >= 1048576 }
+    ensures enough { (result + 1) * 1000 > sale_amount }
+    ensures tight { result == 1048576 || result * 1000 <= sale_amount }
+{
+    let m = bps_down(sale_amount, 10);
+    if m > 1_048_576 { m } else { 1_048_576 }
+}
+
+/// A single reward increment in Q64.64. The stake must be nonzero.
+fn reward_increment(holder: u64, holder_staked: u64) -> u128
+    requires eligible { holder_staked >= 1048576 }
+    ensures covered { result * holder_staked <= holder * 2 ^ 64 }
+    ensures maximal { (result + 1) * holder_staked > holder * 2 ^ 64 }
+{
+    holder as u128 * 18_446_744_073_709_551_616 / holder_staked as u128
+}
+
+/// Two disjoint stakes can never receive more than this increment paid in.
+fn reward_split(holder: u64, staked: u64, a: u64, b: u64) -> u64
+    requires eligible { staked >= 1048576 && a + b <= staked }
+    ensures funded { result <= holder }
+{
+    let delta = reward_increment(holder, staked);
+    hold_due(delta, a) + hold_due(delta, b)
+}
+
+/// Simultaneous base and quote conservation for a completed launch.
+fn graduation(total: u64, sold: u64, pool: u64, vest: u64, reserve: u64, fee: u64, share: u64) -> bool
+    requires valid { sold + pool + vest <= total && reserve < 2 ^ 63 && fee <= 1000 && share <= BPS }
+    ensures accounted { result }
+{
+    let rest = leftover(total, sold, pool, vest);
+    let paid = migrate(reserve, fee, share);
+    sold + pool + vest + rest == total && paid == reserve
+}
+
+/// Changing the rate between a buy and the reverse sell at the same two
+/// curve positions cannot create quote for the trader. Both fees are in quote.
+fn round_trip(quote: u64, buy_rate: u64, sell_rate: u64) -> u64
+    requires valid { quote < 2 ^ 63 && buy_rate <= 7000 && sell_rate <= 7000 }
+    ensures positive_cost { quote > 0 && buy_rate + sell_rate > 0 → result > 0 }
+    ensures fees_paid { result * BPS >= quote * (buy_rate + sell_rate) }
+    ensures rounding { result * BPS < quote * (buy_rate + sell_rate) + 2 * BPS }
+{
+    let paid = quote + bps_up(quote, buy_rate);
+    let received = charge_sale(quote, sell_rate);
+    paid - received
+}
+
+/// After the cliff, later withdrawals cannot reduce what has accrued.
+fn vest_progress(vest_amount: u64, duration: u64, from: u64, to: u64) -> bool
+    requires valid { 0 < duration && from <= to && to <= duration }
+    ensures nondecreasing { result }
+{
+    vested(vest_amount, from, duration) <= vested(vest_amount, to, duration)
+}
+
+/// This is a proof harness. Its empty entrypoint is never deployed.
+fn entrypoint(input: u64) -> u64 { 0 }

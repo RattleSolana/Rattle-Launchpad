@@ -110,6 +110,14 @@ const compilers = {};
  * `programId`: { same, why, size }.
  */
 export async function verify(conn, programId, root, files, wasm) {
+  const result = await compileProgram(root, files, wasm);
+  if (!result.ok) return { same: false, why: `the source doesn't compile: ${result.error}` };
+  const deployed = await fetchProgramBytes(conn, programId);
+  return { ...sameProgram(deployed, result.so), size: result.so.length };
+}
+
+/** Rebuild the program from source without needing a network connection. */
+export async function compileProgram(root, files, wasm) {
   let bytes = wasm;
   if (typeof wasm === "string") {
     const known = Object.values(COMPILERS).find((c) => c.file === wasm);
@@ -119,8 +127,5 @@ export async function verify(conn, programId, root, files, wasm) {
   }
   const key = await sha256(bytes);
   compilers[key] ??= await loadCompiler(bytes);
-  const r = compilers[key].compileFiles(root, files);
-  if (!r.ok) return { same: false, why: `the source doesn't compile: ${r.error}` };
-  const deployed = await fetchProgramBytes(conn, programId);
-  return { ...sameProgram(deployed, r.so), size: r.so.length };
+  return compilers[key].compileFiles(root, files);
 }
