@@ -1,6 +1,6 @@
 name: e2e on a local validator
 
-# The whole v3 run (backend/test/local_v3.sh, npm run e2e:local) uses a temporary
+# The whole v3 run (backend/test/local_v3.sh, npm run e2e:release) uses a temporary
 # validator, local signers and the real CPMM and Token Metadata fixtures.
 on:
   push:
@@ -44,7 +44,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: tests/fixtures
-          key: fixtures-${{ hashFiles('tests/fetch-fixtures.sh') }}
+          key: fixtures-${{ hashFiles('tests/fetch-fixtures.sh', 'backend/fixtures.js') }}
       - name: Fetch the fixtures if the cache had none
         run: '[ -f tests/fixtures/raydium_cpmm.so ] || tests/fetch-fixtures.sh'
       - name: Cache cargo's registry
@@ -58,6 +58,6 @@ jobs:
       - name: Install backend dependencies
         working-directory: backend
         run: npm ci --ignore-scripts
-      - name: Exercise the launchpad, Raydium CPMM and the legacy pool
+      - name: Rehearse first deployment, upgrade, launch, graduation and settlement
         working-directory: backend
-        run: npm run -s e2e:local
+        run: npm run -s e2e:release

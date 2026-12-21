@@ -1,9 +1,12 @@
 # Rattle Launchpad
 
 Solana programs, a Node.js client and a command-line operator for launching
-fixed-supply SPL tokens on a dynamic bonding curve. The operator creates
-**Raydium CPMM tier 0** pools and trades directly against the pool recorded
-by each launch. There is no web interface or hosted service in this package.
+fixed-supply SPL tokens on a dynamic bonding curve. Create a token and
+make its first purchase in one transaction. At sell-out, anyone can
+fund graduation to **Raydium CPMM tier 0**. The same operator then
+quotes and trades against the recorded pool. Verify balances at a
+confirmed slot and reconcile the graduation deposits and LP burn or lock
+against the transaction signature. This repository is backend-only.
 
 **Deployment status** — The full flow runs on a local validator. Public
 devnet still runs `76564a4`, which predates Raydium graduation. The CLI
@@ -29,7 +32,11 @@ npm run e2e:local
 Set `SOLANA_TEST_VALIDATOR` to the Agave 4.x validator binary if needed.
 Keep `solana` on PATH for fixture downloads. The local test covers
 a test SPL quote mint, SOL, first purchases, trades, sell-out, graduation,
-locked and burned LP, both swap directions and separate fee recipients.
+locked and burned LP, both swap directions, referral payments, staking,
+vesting and separate fee recipients. Run `npm run e2e:release` for the
+full rehearsal including the upgrade from `76564a4` and first deployment
+at fresh local addresses. See [what is verified](docs/VERIFICATION.md)
+for the Rattle source proofs and their limits.
 
 ## Plan a launch
 
@@ -91,6 +98,9 @@ node scripts/launchpad.mjs trade --payer "$TRADER" --curve "$CURVE" \
   quote's `out` and your slippage tolerance to choose a positive
   `MIN_OUT` in output units. A final curve buy charges only the amount
   needed to sell out. Pre-existing wrapped SOL accounts remain open.
+  On a base-fee launch, the last unit can go entirely to fees. The
+  optional [finish command](docs/SETTLEMENT.md#finish-a-sale-with-no-net-output)
+  handles that case with a separate spending limit.
 - While sold out, trading stops. **Graduation needs a separate transaction.**
   Anyone may pay. Use `ready` to list sold-out curves for one config, then
   choose either a specific curve or its oldest ready launch.
@@ -117,7 +127,11 @@ creator fees to the curve. Each recipient claims its own share.
 node scripts/launchpad.mjs collect --payer "$PARTNER" --curve "$CURVE"
 node scripts/launchpad.mjs claim --payer "$CREATOR" --curve "$CURVE" --role creator
 node scripts/launchpad.mjs claim --payer "$FEE_RECIPIENT" --curve "$CURVE" --role platform
+node scripts/launchpad.mjs vest --payer "$CREATOR" --curve "$CURVE"
 ```
+
+The [settlement guide](docs/SETTLEMENT.md) covers vesting, holder
+rewards, referral accounts and the final unit of a sale.
 
 The frozen program also permits a separate instruction to graduate to the
 original Pool v3 after 216,000 sold-out slots. The operator never initiates
@@ -126,11 +140,24 @@ Raydium swaps and fee collection are unavailable for that launch.
 
 ## Integrate and verify
 
+```sh
+node scripts/launchpad.mjs verify --curve "$CURVE"
+node scripts/launchpad.mjs verify --curve "$CURVE" --graduation-signature "$GRADUATION_TX"
+node scripts/launchpad.mjs receipt --signature "$SIGNATURE"
+```
+
+- [Verify a launch](docs/VERIFY-LAUNCH.md) explains the JSON report.
+  Check both the exit code and `ok`. With a graduation signature the
+  verifier checks the historical transfers as well as current custody.
+  `receipt` reports actual balance changes and the execution slot.
+- [Verification scope](docs/VERIFICATION.md) distinguishes machine-checked
+  fee rounding, segment offsets and arithmetic models from VM and
+  validator tests.
 - [Operations](backend/operations.js) builds unsigned plans.
   [Transactions](backend/transactions.js) prepares and submits them.
   [Raydium](backend/raydium.js) reads reserves and computes exact-input swaps.
-- [The v3 client](backend/launchpad_v3.js) also exposes exact-output trades,
-  referrers, holder rewards, creator vesting and older Pool v3 operations.
+- [The v3 client](backend/launchpad_v3.js) also exposes exact-output trades
+  and older Pool v3 operations.
 - [Maintainer handoff](docs/HANDOFF.md) covers builds, checks, branch
   scope and the devnet upgrade. [Deployment records](docs/LEGACY.md)
   preserve earlier program addresses and transaction links.

@@ -29,9 +29,8 @@ const CURVE_POOL: usize = 248;
 const BURN_LP_BIT: u64 = 128;
 /// Frozen program revision 2136b11cad4d3ff0cde154f1d192ac9608285dd9, padded to 32 bytes.
 const SOURCE_HASH: [u8; 32] = [
-    0x21, 0x36, 0xb1, 0x1c, 0xad, 0x4d, 0x3f, 0xf0, 0xcd, 0xe1,
-    0x54, 0xf1, 0xd1, 0x92, 0xac, 0x96, 0x08, 0x28, 0x5d, 0xd9,
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0x21, 0x36, 0xb1, 0x1c, 0xad, 0x4d, 0x3f, 0xf0, 0xcd, 0xe1, 0x54, 0xf1, 0xd1, 0x92, 0xac, 0x96,
+    0x08, 0x28, 0x5d, 0xd9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
 // Error codes (programs/v3/cpi.rt).
@@ -875,7 +874,10 @@ fn random_launches_match_the_model() {
 #[test]
 fn pool_buy_with_insufficient_quote_keeps_balances_unchanged() {
     let refused = random_launches(false, 0x6fc2_a6de_d46f_8647, 1);
-    assert!(refused > 0, "the regression must exercise a short quote balance");
+    assert!(
+        refused > 0,
+        "the regression must exercise a short quote balance"
+    );
 }
 
 /// Regression: at V3_VM_CASES=400 this seed drains the liquidity
@@ -3153,19 +3155,28 @@ fn random_cpmm_graduations_match_the_model() {
             }
         };
         params.pool_fee_bps = 0;
-        params.cpmm = Some(model::Cpmm { amm_config_index: 0, burn_lp });
+        params.cpmm = Some(model::Cpmm {
+            amm_config_index: 0,
+            burn_lp,
+        });
         let config = env.config(&params);
         let creator = env.user();
         let launch = env.launch(&config, &creator, params.metadata_policy);
         let c = Config::new(params).unwrap();
         let trader = env.trader(&launch, 1 << 62);
         let mut expected = env.curve(&launch);
-        let trade = expected.trade(&c, Kind::BuyExactIn, 1 << 62, 0, env.slot(), false).unwrap();
-        env.trade(&launch, Kind::BuyExactIn, &trader, 1 << 62, 0, None).unwrap();
+        let trade = expected
+            .trade(&c, Kind::BuyExactIn, 1 << 62, 0, env.slot(), false)
+            .unwrap();
+        env.trade(&launch, Kind::BuyExactIn, &trader, 1 << 62, 0, None)
+            .unwrap();
         assert_eq!(expected.state, 1);
         assert_eq!(env.curve(&launch), expected, "sell-out seed {seed:x}");
         assert_eq!(env.amount(&trader.base), trade.trader_buy_gets());
-        assert_eq!(env.amount(&trader.quote), (1 << 62) - trade.trader_buy_pays());
+        assert_eq!(
+            env.amount(&trader.quote),
+            (1 << 62) - trade.trader_buy_pays()
+        );
 
         let keys = cpmm_keys(&launch, &env.quote_mint, 0);
         let leftover = env.token_account(&launch.mint, &env.leftover.pubkey(), 0);
@@ -3184,10 +3195,22 @@ fn random_cpmm_graduations_match_the_model() {
         assert_eq!(env.amount(&quote), g.pool_quote);
         assert_eq!(env.amount(&leftover), g.leftover);
         let held = env.amount(&launch.base_vault);
-        assert_eq!(held, c.p.vest_amount + expected.creator_base_fees + expected.platform_base_fees);
-        assert_eq!(held + g.pool_tokens + g.leftover + trade.trader_buy_gets(), c.p.total_supply);
-        assert_eq!(env.amount(&launch.quote_vault) as u128, expected.quote_owed());
-        assert_eq!(expected.quote_owed() + g.pool_quote as u128, trade.trader_buy_pays() as u128);
+        assert_eq!(
+            held,
+            c.p.vest_amount + expected.creator_base_fees + expected.platform_base_fees
+        );
+        assert_eq!(
+            held + g.pool_tokens + g.leftover + trade.trader_buy_gets(),
+            c.p.total_supply
+        );
+        assert_eq!(
+            env.amount(&launch.quote_vault) as u128,
+            expected.quote_owed()
+        );
+        assert_eq!(
+            expected.quote_owed() + g.pool_quote as u128,
+            trade.trader_buy_pays() as u128
+        );
         let lp = if burn_lp {
             0
         } else {

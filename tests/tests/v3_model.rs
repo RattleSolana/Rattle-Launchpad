@@ -719,11 +719,18 @@ fn a_one_unit_fill_can_be_staked_on_a_three_unit_sale() {
     assert_eq!(c.sale_amount, 3);
     let mut curve = Curve::launch(0);
     let mut position = Holder::default();
-    let t = curve.trade(&c, Kind::BuyExactIn, c.threshold / 20 + 1, 0, 2, false).unwrap();
+    let t = curve
+        .trade(&c, Kind::BuyExactIn, c.threshold / 20 + 1, 0, 2, false)
+        .unwrap();
     assert_eq!(t.trader_buy_gets(), 1);
-    curve.holder_stake(&c, &mut position, rng.wide(t.trader_buy_gets()), 2).unwrap();
+    curve
+        .holder_stake(&c, &mut position, rng.wide(t.trader_buy_gets()), 2)
+        .unwrap();
     assert_eq!(position.inactive, 1);
-    assert_eq!(curve.holder_claim(&mut position, 2 + HOLDER_ACTIVATION_SLOTS), Ok(0));
+    assert_eq!(
+        curve.holder_claim(&mut position, 2 + HOLDER_ACTIVATION_SLOTS),
+        Ok(0)
+    );
     assert_eq!(curve.holder_staked, 1);
     assert!(curve.holder_staked < min_staked(&c));
 }

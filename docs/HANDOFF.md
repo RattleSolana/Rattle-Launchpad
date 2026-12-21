@@ -24,7 +24,9 @@ The program scope stays frozen pending independent review. Confirm with
 `git diff --exit-code 2136b11 main -- programs/`. Record newly reviewed
 program changes with their tests in [AUDIT.md](AUDIT.md). Reviews so far
 were internal or AI-assisted. No third party has audited these programs.
-The Rattle contracts have yet to be machine-checked.
+Rattle checks two fee helpers and the segment address calculation
+directly. It also checks a separate arithmetic model.
+See [verification scope](VERIFICATION.md) before making any release claim.
 
 ## Build and test
 
@@ -37,7 +39,8 @@ tests/fetch-fixtures.sh
 (cd tests && cargo test --release --locked)
 (cd tests && cargo run --release --locked --example build)
 (cd backend && npm ci --ignore-scripts && npm test)
-(cd backend && npm run e2e:local)
+(cd backend && npm run verify:fixtures -- --live)
+(cd backend && npm run e2e:release)
 ```
 
 The fixture script reads Token Metadata, Raydium CPMM and its tier 0
@@ -46,7 +49,19 @@ It sends no transactions. The local test reuses the fixtures in
 `tests/fixtures/`. Its temporary worktree builds the exact frozen revision.
 Keep its Cargo target directory separate from the working copy's build.
 Use `PORT` for a different local RPC port. All test signers and the ledger
-are temporary.
+are temporary. `verify:fixtures` checks program digests, account
+addresses and owners, tier 0 data and the fee receiver layouts. It
+ignores changing token amounts in the two fee receivers. `--live` reads
+the public clusters and checks them against the same recorded digests.
+Review third-party changes before replacing a digest.
+
+Use `npm run e2e:local` to start with the candidate installed,
+`npm run e2e:upgrade` to rehearse the upgrade from the older pair,
+and `npm run e2e:release` to include first deployment and individual
+buffer recovery. `npm run e2e:legacy` tests a validator without automatic
+loader resizing. Each run uses local funds and produces no public writes.
+See [the proof instructions](VERIFICATION.md#reproduce-the-source-proofs)
+for `npm run verify:proofs`.
 
 The build writes to `target/deploy/`. The v3 binaries embed both the source
 commit and the source digest. Identical program files at a later commit can
@@ -58,11 +73,12 @@ upgradeable loader's deployed program data.
 For longer model and VM checks, run these from `tests/`.
 
 ```sh
-V3_CASES=100000 cargo test --release --locked --test v3_model
-V3_VM_CASES=400 cargo test --release --locked --test v3_vm
+V3_CASES=1000000 cargo test --release --locked --test v3_model
+V3_VM_CASES=10000 cargo test --release --locked --test v3_vm
 ```
 
-CI checks the Rust and Node suites on main and pull requests. The
+CI checks Clippy, the Rust and Node suites and Rattle proofs on main
+and pull requests. The
 [validator workflow](../.github/workflows/e2e-local.yml) runs on main
 and on manual dispatch. It exercises the backend and CLI with local wallets.
 
@@ -75,9 +91,12 @@ node scripts/launchpad.mjs status
 npm run devnet:check
 ```
 
-The first command identifies the two deployed binaries and checks whether
-tier 0 pool creation is enabled. The second fetches the main branch, builds
-the frozen release in a disposable worktree and estimates devnet funding.
+The first command identifies both installed binaries and checks the
+availability of Token Metadata and Raydium's tier 0 creation accounts.
+The second fetches the main branch, builds the frozen release in a
+disposable worktree and checks the build against the independent compiler,
+the live devnet dependencies against the reviewed fixtures, and the
+loader features before estimating devnet funding.
 It reads both upgrade authorities from chain, includes the peak buffer
 cost, allows 0.30 SOL for the Raydium test and 0.10 SOL for the original
 pool test, and reserves 0.40 SOL. A shortfall exits nonzero. Use current
@@ -85,12 +104,31 @@ RPC values for the decision.
 
 An upgrade requires separate owner approval, sufficient devnet funding
 and the dedicated upgrade authority. The [upgrade tool](../backend/scripts/devnet_v3_upgrade.mjs)
-without `DRY_RUN=1` uses `KEYPAIR` and sends transactions. It checks
-the devnet genesis hash and main-branch ancestry, upgrades the launchpad
-and pool, checks both deployed builds independently and exercises the two
-routes. If interrupted, inspect the current deployed bytes and any
-funded buffers before retrying. Record successful upgrades and test
-receipts alongside the [historical deployments](LEGACY.md).
+defaults to a dry run. `DRY_RUN=1` also prevents a submission with
+`--execute` present. Only after approval and a funded dry run, set
+`KEYPAIR` to the dedicated signer file outside the repository and run
+the following from `backend/`.
+
+```sh
+node scripts/devnet_v3_upgrade.mjs --execute 2136b11cad4d3ff0cde154f1d192ac9608285dd9
+node scripts/launchpad.mjs status
+node scripts/launchpad.mjs verify --curve "$CURVE" --graduation-signature "$GRADUATION_TX"
+```
+
+Execution checks devnet genesis, local and public ancestry, binary
+identity and both upgrade authorities. It upgrades one program at a
+time, reads back both images and exercises the Raydium and original
+pool routes. Only a matching pair enables the operator. Archive the
+transaction signatures, payer balance change, release digests and
+verification reports alongside [historical deployments](LEGACY.md).
+
+If interrupted, inspect the balances, transaction signatures and installed
+images before retrying. A repeated upgrade skips a matching image. A
+new execution can still launch new test tokens. The low-level loader
+commands also default to dry runs. For an interrupted upload, use
+`node scripts/upgrade.mjs --close-buffer "$BUFFER"` to inspect only that
+address. After checking the buffer is disposable, the authorized signer
+can add `--execute` to reclaim its lamports. Leave unrelated buffers alone.
 
 ## Operations
 
@@ -107,9 +145,12 @@ receipts alongside the [historical deployments](LEGACY.md).
 - A sold-out launch can still enter the original Pool v3 by an explicit
   fallback instruction after 216,000 slots. The Raydium operator does
   not invoke that instruction. The program has no pause switch.
-- If submission returns an ambiguous result, check the reported
-  signature and curve state before retrying. A new launch request
-  generates a new mint and curve.
+- If submission returns an ambiguous result, run
+  `node scripts/launchpad.mjs receipt --signature "$SIGNATURE"` and
+  [verify the curve](VERIFY-LAUNCH.md) before retrying. Missing RPC
+  history is inconclusive. A new launch request generates a new mint
+  and curve. The older integration scripts also require `--execute`
+  on public devnet.
 
 Use local validators and devnet only. The [mainnet runbook](MAINNET-RUNBOOK.md)
 records the outstanding audit, program IDs, authority, platform keys,

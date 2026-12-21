@@ -8,8 +8,10 @@ the reference model (`tests/src/model.rs`) and the tests are checked
 against. v2 (`programs/launchpad.rt`, `programs/pool.rt`) stays deployed
 and documented as it is.
 
-Status: devnet only, not audited by a third party; the Rattle contracts are
-not machine-checked yet (the prover run awaits a Linux build machine).
+The frozen candidate is tested locally. Public devnet still runs the
+earlier pair. The [verification record](VERIFICATION.md) covers two
+fee helpers and a scalar arithmetic model. An independent audit and
+mainnet release are outstanding.
 
 ## Design in one page
 
@@ -143,7 +145,6 @@ The config is 344 + 16 × 32 = 856 bytes.
 | 360 | holder_vault_bump |
 | 368 | holder_inactive: tokens staked, not yet active |
 | 376 | sold_out_slot: the slot the sale sold out in (0 before; set by the trade that sells out) |
-| 376..384 | reserved, zero |
 
 **Source hash.** The build writes two constants into `programs/v3/ids.rt`
 in place of their 32 zero bytes, and every launch records both:

@@ -1,10 +1,9 @@
 # Rattle Launchpad: invariants, trust model, limitations
 
-This is a map for reviewers, not an audit. Nobody has audited these
-programs, and the contracts written in the source have not been checked by
-Rattle's prover. Everything below is checked by tests in Solana's VM
-(litesvm with mainnet features, the real SPL Token, associated token
-account and Token Metadata programs), not proved.
+This is an internal review record. An independent audit is outstanding.
+The first sections cover the older programs. The [v3 verification
+record](VERIFICATION.md) describes current Rattle source proofs and
+execution tests separately.
 
 Programs:
 
@@ -183,9 +182,9 @@ v3 is two new programs, [`programs/v3/launchpad.rt`](../programs/v3/launchpad.rt
 and [`programs/v3/pool.rt`](../programs/v3/pool.rt), specified in
 [`docs/SPEC-v3.md`](SPEC-v3.md), built with rattlec v0.4.0 (`f8f0eee`; before
 the v0.4.0 move, and in the reviews below, `3805811`). v2 above is
-unchanged and stays deployed. The same caveat holds: **nobody has audited
-v3**, it runs on devnet only, and its contracts are not machine-checked.
-The review below is the author's own, not an independent one.
+unchanged and stays deployed. The review below was internal. The frozen
+v3 release candidate is covered by [source checks and execution
+tests](VERIFICATION.md). Full-program correctness remains unproved.
 
 Tests: [`tests/tests/v3_model.rs`](../tests/tests/v3_model.rs) checks the
 reference model ([`tests/src/model.rs`](../tests/src/model.rs)) over random
@@ -496,5 +495,5 @@ made to show a false ✓. Its findings, all in the page's verify:
 * **LP burned outside the pool** is gone: its share of the reserves
   passes to every other LP.
 * **Token-2022** mints are refused, for quote and base.
-* Not audited by a third party; devnet only; the contracts are not
-  machine-checked yet (the prover run waits on a Linux build machine).
+* The release still needs an independent audit. Current Rattle proofs
+  cover fee rounding and an arithmetic model under stated assumptions.

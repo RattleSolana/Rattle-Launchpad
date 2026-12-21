@@ -1,10 +1,9 @@
 # Mainnet runbook: launchpad v3 and pool v3
 
-What going to mainnet would take, in order. **Nothing here has been done
-on mainnet.** The programs run on devnet only. They have had internal
-reviews, no third-party audit, and their contracts are not machine-checked.
-This runbook is the plan for when that changes. It is not a statement
-that they are ready.
+**Mainnet deployment is pending.** The public devnet deployment predates
+Raydium graduation. The frozen release has local execution tests and
+[limited Rattle source proofs](VERIFICATION.md). The programs still
+need an independent audit.
 
 The freeze candidate is `main` at `2136b11` (the program sources there are
 the ones reviewed). Token-2022 launch tokens are on the `token-2022`
@@ -41,7 +40,8 @@ These aren't done, and each one blocks a mainnet deploy:
    maximum length (`DeployWithMaxDataLen`) in one transaction, reads the
    bytes back, and can hand the upgrade authority to a multisig's vault
    (`--authority`), reading that back too. It prices every step from the
-   cluster's rent first (`DRY_RUN=1` stops there). On mainnet it refuses
+   cluster's rent first and defaults to a dry run. Writing requires
+   `--execute`. On mainnet it also refuses
    without `--i-know-this-is-mainnet` and `CONFIRM=<program address>`.
    [`backend/test/deploy_local.sh`](../backend/test/deploy_local.sh) tests it,
    with `upgrade.mjs`, against a local `solana-test-validator` only. That
@@ -80,10 +80,10 @@ in the release notes.
    holds only what the deploy costs. Read on mainnet on 2026-12-19, rent
    was about 2.58 SOL per 1,000,000 bytes: 0.471 SOL for the launchpad's
    data account at its current size (182,824 bytes) and 0.281 SOL for the
-   pool's (108,840). The deploy buffer costs as much again for a moment
-   and is refunded. Reserve some room for upgrades, and price it all from
-   `getMinimumBalanceForRentExemption` just before sending; the devnet
-   upgrade script prints the same calculation.
+   pool's (108,840). The loader returns the buffer balance before
+   funding the program data. Price a first deploy with the deployment
+   tool just before sending. It checks current rent and the loader's
+   feature accounts. An upgrade has a different funding schedule.
 2. **Check the deployed bytes** of each against the build:
    `rattle verify <program-id> --cluster <mainnet RPC> --so target/deploy/<name>-v3-mainnet.so`.
    Check the recorded source hash again after launch.
@@ -316,7 +316,8 @@ What may be said, and what may not, wherever the launchpad is described:
 
 **Don't say:**
 - "Audited", "secure" or "safe" without an audit of the deployed commit.
-- "Formally verified" or "proven": the contracts aren't machine-checked.
+- A claim of full formal verification. The [Rattle checks](VERIFICATION.md)
+  cover fee rounding and an arithmetic model, with explicit assumptions.
 - "Decentralized" or "trustless" while an upgrade authority exists.
 - "Can be paused" or "funds are protected": there is no pause, and no
   one can return lost funds.

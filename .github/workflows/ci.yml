@@ -5,7 +5,47 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
+  proofs:
+    name: Rattle source proofs and independent replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: RattleSolana/rattlec
+          ref: eee9c6df9c64ac21383cff5d95dbcc9b195991e5
+          path: .proof-compiler
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the proof compiler and install the pinned solver
+        run: |
+          cargo build --release --locked --manifest-path .proof-compiler/Cargo.toml --bin rattlec
+          python3 -m venv "$RUNNER_TEMP/solver"
+          echo "z3-solver==5.1.0.0 --hash=sha256:dfad9e309d7010b1ff6bdb33f21570a1603ef4727373221c7117a74448f0cfef" > "$RUNNER_TEMP/solver.txt"
+          "$RUNNER_TEMP/solver/bin/pip" install --no-deps --only-binary=:all: --require-hashes -r "$RUNNER_TEMP/solver.txt"
+          echo "$RUNNER_TEMP/solver/bin" >> "$GITHUB_PATH"
+          echo "RATTLEC=$GITHUB_WORKSPACE/.proof-compiler/target/release/rattlec" >> "$GITHUB_ENV"
+      - name: Check frozen sources, prove, replay and reject incorrect rounding and offsets
+        working-directory: backend
+        run: |
+          npm ci --ignore-scripts
+          npm run verify:proofs -- --out "$RUNNER_TEMP/proofs"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: source-proofs
+          path: ${{ runner.temp }}/proofs
+          if-no-files-found: error
+
   vm:
     name: Launchpad and pool in Solana's VM
     runs-on: ubuntu-latest
@@ -17,8 +57,14 @@ jobs:
           echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
       - name: Fetch the Token Metadata and Raydium fixtures
         run: tests/fetch-fixtures.sh
+      - name: Check the reference model and VM harness
+        working-directory: tests
+        run: cargo clippy --release --locked --all-targets --all-features -- -D warnings
       - name: Run the tests
         working-directory: tests
+        env:
+          V3_CASES: "100000"
+          V3_VM_CASES: "400"
         run: cargo test --release --locked
 
   backend:
@@ -26,6 +72,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # Verify the release using the recorded source revision.
       - uses: actions/setup-node@v4
         with:
           node-version: 22

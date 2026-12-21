@@ -10,6 +10,11 @@
     "devnet:v3:base": "node test/devnet_v3_base.mjs",
     "devnet:v3:lp": "node test/devnet_v3_lp.mjs",
     "e2e:local": "bash test/local_v3.sh",
+    "e2e:upgrade": "REHEARSE_UPGRADE=1 bash test/local_v3.sh",
+    "e2e:legacy": "REHEARSE_UPGRADE=1 LEGACY_LOADER=1 bash test/local_v3.sh",
+    "e2e:release": "REHEARSE_DEPLOY=1 REHEARSE_UPGRADE=1 bash test/local_v3.sh",
+    "verify:proofs": "node scripts/check-proofs.mjs",
+    "verify:fixtures": "node scripts/check-fixtures.mjs",
     "test": "node test/priority_v3.mjs && node --test test/*.test.mjs",
     "devnet:check": "DRY_RUN=1 node scripts/devnet_v3_upgrade.mjs",
     "launchpad": "node scripts/launchpad.mjs"
