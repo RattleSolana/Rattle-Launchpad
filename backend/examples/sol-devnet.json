@@ -1,0 +1,29 @@
+{
+  "quoteMint": "So11111111111111111111111111111111111111112",
+  "tokenDecimals": "6",
+  "totalSupply": "1000000000000000",
+  "segments": [
+    ["750000000000000", "15000000", "1125000000000000"]
+  ],
+  "feeMode": "1",
+  "feeStartBps": "500",
+  "feeEndBps": "100",
+  "feePeriod": "1500",
+  "feeReductionBps": "0",
+  "dynMaxBps": "0",
+  "dynFactor": "0",
+  "dynHalfLife": "0",
+  "creatorShareBps": "3000",
+  "referralShareBps": "0",
+  "holderShareBps": "0",
+  "baseFees": false,
+  "referrerAllowlist": false,
+  "migrationFeeBps": "0",
+  "migrationCreatorBps": "0",
+  "lpCreatorBps": "5000",
+  "metadataPolicy": "0",
+  "vestAmount": "0",
+  "vestCliff": "0",
+  "vestDuration": "0",
+  "burnLp": false
+}

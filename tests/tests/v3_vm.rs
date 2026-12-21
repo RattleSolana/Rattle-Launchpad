@@ -1694,7 +1694,7 @@ fn unknown_and_malformed_instructions_fail() {
 }
 
 /// The heaviest instructions fit Solana's limits with room to spare (the
-/// app asks for these budgets).
+/// client asks for these budgets).
 #[test]
 fn compute_budgets() {
     let mut env = Env::new();
@@ -2259,25 +2259,25 @@ fn lp_instructions_refuse_every_substitution() {
     matrix(&mut env, &ix, &alt, &[&h.t.kp], &[4], "unstake");
 }
 
-/// The page computes the sources' sha256 (app/source_hash.js) exactly as the
+/// The client computes the source sha256 (backend/source_hash.js) exactly as the
 /// build does (src/lib.rs): run it in Node over the same files.
 #[test]
-fn the_page_hashes_the_sources_as_the_build_does() {
-    let app = concat!(env!("CARGO_MANIFEST_DIR"), "/../app");
+fn the_client_hashes_the_sources_as_the_build_does() {
+    let backend = concat!(env!("CARGO_MANIFEST_DIR"), "/../backend");
     let script = r#"
 import { readFileSync } from "node:fs";
 import { sourceSha256, HASHED } from "./source_hash.js";
 const files = Object.fromEntries(HASHED.map((f) => [f, readFileSync(`../programs/v3/${f}`, "utf8")]));
 console.log(await sourceSha256(files));
 "#;
-    let out = match std::process::Command::new("node").args(["--no-deprecation", "--input-type=module", "-e", script]).current_dir(app).output() {
+    let out = match std::process::Command::new("node").args(["--no-deprecation", "--input-type=module", "-e", script]).current_dir(backend).output() {
         Ok(o) => o,
         Err(_) => return eprintln!("node not found: skipped"),
     };
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let page = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    let client = String::from_utf8(out.stdout).unwrap().trim().to_string();
     let build: String = rattle_launchpad_tests::source_sha256().iter().map(|b| format!("{b:02x}")).collect();
-    assert_eq!(page, build);
+    assert_eq!(client, build);
     assert_eq!(rattle_launchpad_tests::V3_FILES, ["cpi.rt", "curve.rt", "ids.rt", "launchpad.rt", "pool.rt", "state.rt"]);
 }
 
