@@ -5,14 +5,14 @@ use crate::model::*;
 /// A small seeded generator (xorshift), so failures reproduce.
 pub struct Rng(pub u64);
 impl Rng {
-    pub fn next(&mut self) -> u64 {
+    fn next_u64(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0
     }
     pub fn below(&mut self, n: u64) -> u64 {
-        if n == 0 { 0 } else { self.next() % n }
+        if n == 0 { 0 } else { self.next_u64() % n }
     }
     pub fn range(&mut self, lo: u64, hi: u64) -> u64 {
         lo + self.below(hi - lo + 1)
@@ -20,7 +20,7 @@ impl Rng {
     /// A number spread over orders of magnitude, in `1..=max`.
     pub fn wide(&mut self, max: u64) -> u64 {
         let bits = self.range(0, 63 - max.leading_zeros() as u64);
-        (self.next() >> (63 - bits)).clamp(1, max)
+        (self.next_u64() >> (63 - bits)).clamp(1, max)
     }
 }
 

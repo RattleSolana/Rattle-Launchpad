@@ -27,7 +27,12 @@ const CURVE_SIZE: usize = 384;
 /// The curve's pool address, once graduated.
 const CURVE_POOL: usize = 248;
 const BURN_LP_BIT: u64 = 128;
-const SOURCE_HASH: [u8; 32] = *b"0123456789abcdef0123456789abcdef";
+/// Frozen program revision 2136b11cad4d3ff0cde154f1d192ac9608285dd9, padded to 32 bytes.
+const SOURCE_HASH: [u8; 32] = [
+    0x21, 0x36, 0xb1, 0x1c, 0xad, 0x4d, 0x3f, 0xf0, 0xcd, 0xe1,
+    0x54, 0xf1, 0xd1, 0x92, 0xac, 0x96, 0x08, 0x28, 0x5d, 0xd9,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
 
 // Error codes (programs/v3/cpi.rt).
 const WRONG_ACCOUNT_COUNT: u32 = 2;
@@ -107,6 +112,24 @@ fn programs() -> &'static (Vec<u8>, Vec<u8>) {
         Cluster::Devnet => DEVNET.get_or_init(build),
         Cluster::Mainnet => MAINNET.get_or_init(build),
     }
+}
+
+/// All devnet VM tests run the byte-for-byte release pair. Changing the
+/// program revision requires reviewing the new digests with the operator.
+#[test]
+fn devnet_vm_uses_the_frozen_release() {
+    use sha2::{Digest, Sha256};
+    let (launchpad, pool) = programs();
+    assert_eq!(launchpad.len(), 182_824);
+    assert_eq!(pool.len(), 108_840);
+    assert_eq!(
+        format!("{:x}", Sha256::digest(launchpad)),
+        "113ea8e265fe0d80f0823093dd032f28661f8b5b0822a5e9ad3a48b10015e62e"
+    );
+    assert_eq!(
+        format!("{:x}", Sha256::digest(pool)),
+        "1f5130c3601490b32499f23a021632fc4294bd43512b94835659ec4786cfd0fd"
+    );
 }
 
 // -------------------------------------------------------------- addresses
@@ -558,7 +581,7 @@ impl Env {
 
     fn swap_ix(&self, l: &Launch, t: &Trader, side: u64, amount: u64, min_out: u64) -> Instruction {
         let p = l.pool();
-        let lp_on = self.svm.get_account(&p.pool).map_or(false, |a| a.data.len() > 249 && a.data[249] != 0);
+        let lp_on = self.svm.get_account(&p.pool).is_some_and(|a| a.data.len() > 249 && a.data[249] != 0);
         let mut i = self.swap_ix_without_lp(l, t, side, amount, min_out);
         if lp_on {
             i.accounts.push(AccountMeta::new(pda(&[b"lp-state", p.pool.as_ref()], &pool_id()), false));
@@ -735,7 +758,7 @@ fn config_creation_is_guarded() {
     let tx = transfer(&mallory.pubkey(), &key, 1_000_000);
     env.send(&[tx], &[&mallory]).unwrap();
     let ix = env.config_ix(&partner.pubkey(), 3, &p, &env.quote_mint.clone());
-    env.send(&[ix.clone()], &[&partner]).unwrap();
+    env.send(std::slice::from_ref(&ix), &[&partner]).unwrap();
     expect_code(env.send(&[ix], &[&partner]), ALREADY_INITIALIZED, "a second create_config");
     // The quote mint must be an SPL Token mint: not Token-2022, not a fake.
     let t22 = Address::new_unique();
@@ -769,7 +792,7 @@ fn launch_mints_the_fixed_supply_and_records_the_source() {
         let ixs: Vec<_> = [l.mint, l.base_vault, l.quote_vault, metadata_address(&l.mint)].iter().map(|k| transfer(&grief.pubkey(), k, 1_000_000)).collect();
         env.send(&ixs, &[&grief]).unwrap();
         let ix = env.launch_ix(&l, policy);
-        env.send(&[ix.clone()], &[&creator, &curve]).unwrap();
+        env.send(std::slice::from_ref(&ix), &[&creator, &curve]).unwrap();
 
         let mint = env.data(&l.mint);
         assert_eq!(&mint[0..4], &[0, 0, 0, 0], "no mint authority");
@@ -844,23 +867,31 @@ fn launch_is_guarded() {
 /// and the pool, all checked step by step.
 #[test]
 fn random_launches_match_the_model() {
-    random_launches(false, 0x7633_0002);
+    random_launches(false, 0x7633_0002, cases());
+}
+
+/// Case 2083 of the SPL run spends more quote than the buyer still has.
+/// The pricing model can quote it, but the token transfer must roll back.
+#[test]
+fn pool_buy_with_insufficient_quote_keeps_balances_unchanged() {
+    let refused = random_launches(false, 0x6fc2_a6de_d46f_8647, 1);
+    assert!(refused > 0, "the regression must exercise a short quote balance");
 }
 
 /// Regression: at V3_VM_CASES=400 this seed drains the liquidity
 /// provider's base, after which the model accepted an add the provider
 /// couldn't pay for and the harness expected it to succeed (the program
-/// correctly refused it). The harness now skips such adds.
+/// correctly refused it). The harness checks for a refused add.
 #[test]
 fn random_launches_with_a_drained_provider_match_the_model() {
-    random_launches(false, 0x7633_2022);
+    random_launches(false, 0x7633_2022, cases());
 }
 
 /// The same, quoted in wrapped SOL: SPL Token's native accounts move
 /// lamports with every transfer.
 #[test]
 fn random_wrapped_sol_launches_match_the_model() {
-    random_launches(true, 0x7633_5017);
+    random_launches(true, 0x7633_5017, cases());
 }
 
 /// The exact product of `factors` as a 256-bit number, most significant
@@ -908,9 +939,11 @@ fn mul256_multiplies() {
     assert!(mul256(&[u128::MAX, u128::MAX]) > mul256(&[u128::MAX, u128::MAX - 1]));
 }
 
-fn random_launches(native: bool, seed: u64) {
+fn random_launches(native: bool, seed: u64, count: u64) -> u64 {
     let mut rng = Rng(seed);
-    for case in 0..cases() {
+    let mut short_buys = 0;
+    for case in 0..count {
+        let case_seed = rng.0;
         let mut env = if native { Env::native() } else { Env::new() };
         let c = loop {
             let c = random_config(&mut rng);
@@ -1036,7 +1069,7 @@ fn random_launches(native: bool, seed: u64) {
         let leftover_account = env.token_account(&l.mint, &env.leftover.pubkey(), 0);
         let ix = env.graduate_ix(&l, &payer.pubkey(), &leftover_account);
         if m.state == 0 {
-            expect_code(env.send(&[ix.clone()], &[&payer]), NOT_SOLD_OUT, "graduating early");
+            expect_code(env.send(std::slice::from_ref(&ix), &[&payer]), NOT_SOLD_OUT, "graduating early");
             // Buy out the rest.
             let t = &traders[0];
             let have = env.amount(&t.base);
@@ -1162,13 +1195,23 @@ fn random_launches(native: bool, seed: u64) {
                     if side == 1 && amount > held[who] {
                         continue;
                     }
+                    let balances = (env.amount(&t.quote), env.amount(&t.base));
                     let r = env.send(&[env.swap_ix(&l, t, side, amount, 0)], &[&t.kp]);
                     match res {
+                        Ok(_) if side == 0 && amount > balances.0 => {
+                            expect_code(r, 1, "SPL Token insufficient funds");
+                            assert_eq!((env.amount(&t.quote), env.amount(&t.base)), balances);
+                            short_buys += 1;
+                        }
                         Ok(out) => {
-                            r.unwrap();
+                            r.unwrap_or_else(|e| panic!("case {case} seed {case_seed:x} side {side} amount {amount} balances {balances:?}: {e}"));
                             if side == 0 {
+                                assert_eq!(env.amount(&t.quote), balances.0 - amount);
+                                assert_eq!(env.amount(&t.base), balances.1 + out);
                                 held[who] += out;
                             } else {
+                                assert_eq!(env.amount(&t.quote), balances.0 + out);
+                                assert_eq!(env.amount(&t.base), balances.1 - amount);
                                 held[who] -= amount;
                             }
                             pool = want;
@@ -1178,8 +1221,8 @@ fn random_launches(native: bool, seed: u64) {
                 }
                 2 => {
                     let mut want = pool.clone();
-                    let mut pos = lp_pos.clone();
-                    let (mq, mb) = (rng.wide(lp_quote.min(pool.quote)), rng.wide(lp_base.max(1)));
+                    let mut pos = lp_pos;
+                    let (mq, mb) = (rng.wide(lp_quote.min(pool.quote).max(1)), rng.wide(lp_base.max(1)));
                     let res = want.add(&mut pos, mq, mb, 0);
                     let r = env.send(&[env.add_ix(&l, &lp, mq, mb, 0)], &[&lp.kp]);
                     match res {
@@ -1202,7 +1245,7 @@ fn random_launches(native: bool, seed: u64) {
                 3 if lp_pos.shares > 0 => {
                     let shares = rng.range(1, lp_pos.shares);
                     let mut want = pool.clone();
-                    let mut pos = lp_pos.clone();
+                    let mut pos = lp_pos;
                     let (q, b) = want.remove(&mut pos, shares, 0, 0).unwrap();
                     let position = position_address(&keys.pool, &lp.kp.pubkey());
                     env.send(&[env.remove_ix(&l, &position, &lp, shares, 0, 0)], &[&lp.kp]).unwrap();
@@ -1246,6 +1289,7 @@ fn random_launches(native: bool, seed: u64) {
             assert!(r.is_err());
         }
     }
+    short_buys
 }
 
 // ------------------------------------------------------------- attacks
@@ -1312,7 +1356,7 @@ fn matrix(env: &mut Env, ix: &Instruction, alt: &Instruction, signers: &[&Keypai
         }
         assert!(env.send(&[bad], signers).is_err(), "{what}: account {i} duplicated");
     }
-    env.send(&[ix.clone()], signers).unwrap_or_else(|e| panic!("{what}: the real instruction: {e}"));
+    env.send(std::slice::from_ref(ix), signers).unwrap_or_else(|e| panic!("{what}: the real instruction: {e}"));
 }
 
 /// Two launches on the same config, with fees to claim on both.
@@ -2134,7 +2178,7 @@ fn lp_tokens_match_the_model() {
                         let to = env.token_account(&env.quote_mint.clone(), &creator.pubkey(), 0);
                         (want, env.send(&[env.pool_claim_ix(&l, &p.creator_position, &creator.pubkey(), &to)], &[&creator]))
                     } else {
-                        if env.svm.get_account(&positions[i]).map_or(true, |a| a.data.is_empty()) {
+                        if env.svm.get_account(&positions[i]).is_none_or(|a| a.data.is_empty()) {
                             continue;
                         }
                         let want = pool.claim(&mut pos[i]).map(|_| ());
@@ -2386,7 +2430,7 @@ fn only_allowed_referrers_are_paid() {
     let rent = env.svm.get_account(&entry).unwrap().lamports;
     let had = env.svm.get_account(&partner.pubkey()).unwrap().lamports;
     env.send(&[revoke_ix(&config, &partner.pubkey(), &friend.pubkey())], &[&partner]).unwrap();
-    assert!(env.svm.get_account(&entry).map_or(true, |a| a.lamports == 0), "the entry is closed");
+    assert!(env.svm.get_account(&entry).is_none_or(|a| a.lamports == 0), "the entry is closed");
     assert!(env.svm.get_account(&partner.pubkey()).unwrap().lamports >= had + rent - 10_000, "its rent goes back to the partner");
     env.svm.expire_blockhash();
     expect_code(env.send(&[with_entry(buy(&env, Some(friend_quote)), &entry)], &[&t.kp]), REFERRER_NOT_ALLOWED, "a revoked referrer");
@@ -3091,6 +3135,74 @@ fn cpmm_graduation_matches_the_model() {
     assert!(orders[0] > 0 && orders[1] > 0, "both mint orders: {orders:?}");
 }
 
+/// Run the full range of curve schedules, sale sizes and vesting terms
+/// through tier 0. Alternate both quote assets and LP policies.
+#[test]
+fn random_cpmm_graduations_match_the_model() {
+    let mut rng = Rng(0x6370_6d6d_0000_0001);
+    for case in 0..cases() {
+        let seed = rng.0;
+        let native = case % 2 == 1;
+        let burn_lp = case % 4 >= 2;
+        let mut env = if native { Env::native() } else { Env::new() };
+        let mut params = loop {
+            let c = random_config(&mut rng);
+            // A single buyer with 2^62 quote can fund the entire raise.
+            if c.threshold < 1 << 61 {
+                break c.p;
+            }
+        };
+        params.pool_fee_bps = 0;
+        params.cpmm = Some(model::Cpmm { amm_config_index: 0, burn_lp });
+        let config = env.config(&params);
+        let creator = env.user();
+        let launch = env.launch(&config, &creator, params.metadata_policy);
+        let c = Config::new(params).unwrap();
+        let trader = env.trader(&launch, 1 << 62);
+        let mut expected = env.curve(&launch);
+        let trade = expected.trade(&c, Kind::BuyExactIn, 1 << 62, 0, env.slot(), false).unwrap();
+        env.trade(&launch, Kind::BuyExactIn, &trader, 1 << 62, 0, None).unwrap();
+        assert_eq!(expected.state, 1);
+        assert_eq!(env.curve(&launch), expected, "sell-out seed {seed:x}");
+        assert_eq!(env.amount(&trader.base), trade.trader_buy_gets());
+        assert_eq!(env.amount(&trader.quote), (1 << 62) - trade.trader_buy_pays());
+
+        let keys = cpmm_keys(&launch, &env.quote_mint, 0);
+        let leftover = env.token_account(&launch.mint, &env.leftover.pubkey(), 0);
+        let payer = env.user();
+        let g = expected.graduate_cpmm(&c, env.slot()).unwrap();
+        let ix = env.graduate_cpmm_ix(&launch, &payer.pubkey(), &leftover, &keys);
+        env.send(&[ix], &[&payer])
+            .unwrap_or_else(|e| panic!("graduation case {case} seed {seed:x}: {e}"));
+        let (base, quote) = if keys.mint0 == launch.mint {
+            (keys.vault0, keys.vault1)
+        } else {
+            (keys.vault1, keys.vault0)
+        };
+        assert_eq!(env.curve(&launch), expected, "graduation seed {seed:x}");
+        assert_eq!(env.amount(&base), g.pool_tokens);
+        assert_eq!(env.amount(&quote), g.pool_quote);
+        assert_eq!(env.amount(&leftover), g.leftover);
+        let held = env.amount(&launch.base_vault);
+        assert_eq!(held, c.p.vest_amount + expected.creator_base_fees + expected.platform_base_fees);
+        assert_eq!(held + g.pool_tokens + g.leftover + trade.trader_buy_gets(), c.p.total_supply);
+        assert_eq!(env.amount(&launch.quote_vault) as u128, expected.quote_owed());
+        assert_eq!(expected.quote_owed() + g.pool_quote as u128, trade.trader_buy_pays() as u128);
+        let lp = if burn_lp {
+            0
+        } else {
+            model::isqrt(g.pool_tokens as u128 * g.pool_quote as u128) as u64 - 100
+        };
+        assert_eq!(mint_supply(&env, &keys.lp_mint), lp);
+        assert_eq!(env.amount(&keys.lp_account), lp);
+    }
+}
+
+#[test]
+fn mainnet_random_cpmm_graduations_match_the_model() {
+    on_mainnet(random_cpmm_graduations_match_the_model);
+}
+
 #[test]
 fn cpmm_graduation_can_burn_the_lp() {
     let mut env = Env::new();
@@ -3144,8 +3256,7 @@ fn cpmm_and_own_pool_paths_do_not_mix() {
     let k3 = cpmm_keys(&l3, &q, 0);
     let left3 = env.token_account(&l3.mint, &env.leftover.pubkey(), 0);
     expect_code(env.send(&[env.graduate_cpmm_ix(&l3, &payer.pubkey(), &left3, &k3)], &[&payer]), NOT_SOLD_OUT, "graduate before sell-out");
-    let mut want = model::Curve::default();
-    want.state = 1;
+    let mut want = model::Curve { state: 1, ..model::Curve::default() };
     assert_eq!(want.graduate(&Config::new(cpmm_params(0, false)).unwrap(), 0).unwrap_err(), model::Error::WrongConfig);
     // The model and the program agree; the CPMM launch still graduates.
     let ix = env.graduate_cpmm_ix(&l, &payer.pubkey(), &left, &k);

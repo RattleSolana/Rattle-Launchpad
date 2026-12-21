@@ -274,7 +274,7 @@ impl Config {
         let pool_tokens = a * rest / last.vq as u128;
         // Both roundings stay below one part in 2^20, so the pool opens
         // within about 2e-6 of the curve's closing price.
-        if a < 1 << 20 || pool_tokens < 1 << 20 || pool_tokens >= 1 << 63 {
+        if a < 1 << 20 || !(1 << 20..1 << 63).contains(&pool_tokens) {
             return Err(B);
         }
         let pool_tokens = pool_tokens as u64;
@@ -542,7 +542,10 @@ impl Curve {
         if c.p.dyn_max_bps > 0 {
             let before = c.price(self.sold) as u128;
             let after = c.price(new_sold) as u128;
-            let moved = if before == 0 { 0 } else { (before.abs_diff(after) * BPS as u128 / before).min(1_000_000) as u64 };
+            let moved = (before.abs_diff(after) * BPS as u128)
+                .checked_div(before)
+                .unwrap_or(0)
+                .min(1_000_000) as u64;
             self.vol = (self.decayed_vol(c, now) + moved).min(1_000_000);
             self.vol_slot = now;
         }
@@ -833,7 +836,7 @@ impl Pool {
     /// Claims a position's fees. Like every instruction, a failed claim
     /// changes nothing (not even the position's snapshot).
     pub fn claim(&mut self, p: &mut Position) -> Result<u64> {
-        let mut settled = p.clone();
+        let mut settled = *p;
         self.settle(&mut settled);
         let paid = settled.pending;
         if paid == 0 {

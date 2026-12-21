@@ -268,7 +268,7 @@ fn the_pool_keeps_k_and_pays_no_more_fees_than_it_took() {
         let q = rng.wide(1 << 50) + 1_000_000;
         let b = rng.wide(1 << 55) + 1_000_000;
         let (mut pool, creator, platform) = Pool::open(q, b, rng.range(1, 1_000), rng.range(0, 10_000));
-        let mut positions = vec![
+        let mut positions = [
             Position { shares: creator, locked: true, ..Default::default() },
             Position { shares: platform, locked: true, ..Default::default() },
             Position::default(),
@@ -710,6 +710,24 @@ fn holder_rewards_are_proportional_and_start_at_the_stake() {
     assert!(checked.iter().all(|&n| n > cases() / 4), "both checks ran often: {checked:?}");
 }
 
+/// A valid curve can sell fewer than four raw units. Use the actual fill
+/// as the upper bound for the stake even when a quarter of the sale is zero.
+#[test]
+fn a_one_unit_fill_can_be_staked_on_a_three_unit_sale() {
+    let mut rng = Rng(0x3678_9f32_4239_c0cf);
+    let c = holder_config(&mut rng);
+    assert_eq!(c.sale_amount, 3);
+    let mut curve = Curve::launch(0);
+    let mut position = Holder::default();
+    let t = curve.trade(&c, Kind::BuyExactIn, c.threshold / 20 + 1, 0, 2, false).unwrap();
+    assert_eq!(t.trader_buy_gets(), 1);
+    curve.holder_stake(&c, &mut position, rng.wide(t.trader_buy_gets()), 2).unwrap();
+    assert_eq!(position.inactive, 1);
+    assert_eq!(curve.holder_claim(&mut position, 2 + HOLDER_ACTIVATION_SLOTS), Ok(0));
+    assert_eq!(curve.holder_staked, 1);
+    assert!(curve.holder_staked < min_staked(&c));
+}
+
 /// Review H-1: staking just before a large trade and claiming right after,
 /// in one slot (one transaction or bundle), earns nothing from that trade;
 /// the stake earns only once active, and from then on.
@@ -727,7 +745,8 @@ fn a_stake_earns_nothing_before_it_is_active() {
         // The passive staker activates (by a claim of nothing).
         assert_eq!(curve.holder_claim(&mut passive, s), Ok(0));
         let Ok(t) = curve.trade(&c, Kind::BuyExactIn, c.threshold / 20 + 1, 0, s, false) else { continue };
-        let Ok(_) = curve.holder_stake(&c, &mut jit, 1 + rng.wide(c.sale_amount / 4), s) else { continue };
+        let amount = rng.wide(t.trader_buy_gets());
+        let Ok(_) = curve.holder_stake(&c, &mut jit, amount, s) else { continue };
         let Ok(t2) = curve.trade(&c, Kind::BuyExactIn, c.threshold / 3, 0, s, false) else { continue };
         for later in [s, s + HOLDER_ACTIVATION_SLOTS - 1] {
             let mut j = jit;
@@ -761,7 +780,7 @@ fn cpmm_graduation_moves_the_own_pool_amounts() {
         assert_eq!((cpmm.sale_amount, cpmm.threshold, cpmm.pool_tokens), (own.sale_amount, own.threshold, own.pool_tokens));
         let mut a = Curve::launch(0);
         a.state = 1;
-        let mut b = a.clone();
+        let mut b = a;
         assert_eq!(a.clone().graduate(&cpmm, 5).unwrap_err(), Error::WrongConfig);
         assert_eq!(b.clone().graduate_cpmm(&own, 5).unwrap_err(), Error::WrongConfig);
         assert_eq!(a.graduate(&own, 5).unwrap(), b.graduate_cpmm(&cpmm, 5).unwrap());
@@ -785,7 +804,7 @@ fn cpmm_fees_are_booked_whole() {
         curve.state = 1;
         curve.graduate_cpmm(&c, 0).unwrap();
         assert_eq!(curve.book_cpmm_fees(&c, 0, 0).unwrap_err(), Error::NothingToClaim);
-        let before = curve.clone();
+        let before = curve;
         let (base, quote) = (rng.wide(1 << 60), rng.wide(1 << 60));
         curve.book_cpmm_fees(&c, base, quote).unwrap();
         let (cq, pq) = (curve.creator_fees - before.creator_fees, curve.platform_fees - before.platform_fees);

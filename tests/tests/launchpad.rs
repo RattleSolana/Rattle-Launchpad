@@ -1492,7 +1492,7 @@ fn graduation_attacks_are_refused() {
         ],
         data: words(0, &[SOL]),
     };
-    assert_eq!(code(env.send(&[create.clone()], &[&attacker, &squat])), NOT_MINT_AUTHORITY, "pool for a mint the caller doesn't control");
+    assert_eq!(code(env.send(std::slice::from_ref(&create), &[&attacker, &squat])), NOT_MINT_AUTHORITY, "pool for a mint the caller doesn't control");
     let mut unsigned = create;
     unsigned.accounts[3] = AccountMeta::new_readonly(env.authority(&other), false);
     assert_eq!(code(env.send(&[unsigned], &[&attacker, &squat])), NOT_MINT_AUTHORITY, "the mint authority, unsigned");
