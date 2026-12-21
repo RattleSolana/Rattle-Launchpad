@@ -123,7 +123,9 @@ if [ "${REHEARSE_UPGRADE:-0}" = 1 ]; then
   cmp "$work/before.json" "$work/still-old.json"
   # Rent depends on the validator's active feature set.
   fund_local 3000000000
+  node test/upgrade_state_local.mjs before "$work/prior-state.json"
   node scripts/devnet_v3_upgrade.mjs --local --execute "$commit"
+  node test/upgrade_state_local.mjs after "$work/prior-state.json"
   node scripts/devnet_v3_upgrade.mjs --local "$commit" > "$work/after.log"
   [ "$(grep -c 'already deployed' "$work/after.log")" = 2 ] || { cat "$work/after.log" >&2; exit 1; }
   echo "✓ local upgrade, independent rebuild, post-upgrade launches and dry-run repeat"

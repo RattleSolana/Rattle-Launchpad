@@ -34,8 +34,10 @@ Keep `solana` on PATH for fixture downloads. The local test covers
 a test SPL quote mint, SOL, first purchases, trades, sell-out, graduation,
 locked and burned LP, both swap directions, referral payments, staking,
 vesting and separate fee recipients. Run `npm run e2e:release` for the
-full rehearsal including the upgrade from `76564a4` and first deployment
-at fresh local addresses. See [what is verified](docs/VERIFICATION.md)
+full rehearsal including the upgrade from `76564a4`. The test carries
+live positions across the upgrade, checks that they still work and
+rehearses first deployment at fresh local addresses.
+See [what is verified](docs/VERIFICATION.md)
 for the Rattle source proofs and their limits.
 
 ## Plan a launch

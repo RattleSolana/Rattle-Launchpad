@@ -138,6 +138,17 @@ SOL and SPL transfers through graduation and settlement. It also exercises
 first deployment and authority transfer at fresh addresses. Use
 `npm run e2e:legacy` for the older loader with a separate extension.
 
+The [upgrade test](../backend/test/upgrade_state_local.mjs) also opens
+three launches on `76564a4` before changing either program. One is
+trading with an active stake and unpaid rewards, one has sold out,
+and one has already graduated to Pool v3. It checks that the owner,
+lamports and data digest of every tracked account remain unchanged.
+After the upgrade it claims the accrued reward, withdraws the stake,
+trades the curve, claims both fee shares, graduates the sold-out launch
+to its original pool type and swaps against the existing pool. It checks
+the amounts received and confirms the older launches keep their recorded
+revision. These are local launches, independent of public accounts.
+
 For a deployed launch, see [Verify a launch](VERIFY-LAUNCH.md).
 The optional graduation signature ties the current snapshot to historical
 pool transfers, LP issuance and the configured custody or burn instruction.

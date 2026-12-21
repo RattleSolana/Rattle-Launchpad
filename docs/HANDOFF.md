@@ -59,7 +59,9 @@ Review third-party changes before replacing a digest.
 Use `npm run e2e:local` to start with the candidate installed,
 `npm run e2e:upgrade` to rehearse the upgrade from the older pair,
 and `npm run e2e:release` to include first deployment and individual
-buffer recovery. `npm run e2e:legacy` tests a validator without automatic
+buffer recovery. Upgrade rehearsals check old positions before and after
+changing the programs. Existing configs retain their original pool route.
+`npm run e2e:legacy` tests a validator without automatic
 loader resizing. Each run uses local funds and produces no public writes.
 See [the proof instructions](VERIFICATION.md#reproduce-the-source-proofs)
 for `npm run verify:proofs`.
