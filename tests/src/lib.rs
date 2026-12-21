@@ -30,9 +30,8 @@ pub fn source_sha256() -> [u8; 32] {
 /// Compiles the v3 program whose root file is `root` (`launchpad.rt` or
 /// `pool.rt`) with rattlec v0.4.0, writing `revision` into
 /// `source_hash()` in `ids.rt` in place of its 32 zero bytes, and the
-/// sources' sha256 into `source_sha256()`. This is the
-/// whole build: the app's "verify this program" does the same in the
-/// browser with the same commit's sources.
+/// sources' sha256 into `source_sha256()`. The backend verifier repeats this
+/// build with the same compiler and sources.
 pub fn compile_v3(root: &str, revision: &[u8; 32]) -> Vec<u8> {
     compile_v3_for(root, revision, Cluster::Devnet)
 }
