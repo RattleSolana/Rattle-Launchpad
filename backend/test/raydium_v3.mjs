@@ -5,17 +5,18 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { setTimeout as pause } from "node:timers/promises";
 import { Connection, Keypair, PublicKey } from "@solana/web3.js";
-import { DEVNET_RPC } from "../network.js";
+import { DEVNET_RPC, checkTestNetwork } from "../network.js";
 import { deployment } from "../deployment.js";
 import * as lp from "../launchpad_v3.js";
 import * as op from "../operations.js";
 import * as ray from "../raydium.js";
 import { execute, prepare } from "../transactions.js";
+import { verifyLaunch } from "../verify_launch.js";
 
 const conn = new Connection(process.env.RPC ?? DEVNET_RPC, "confirmed");
 const chain = await deployment(conn);
 assert(chain.cpmm, chain.reason);
-if (chain.network === "devnet" && !process.argv.includes("--execute")) throw new Error("Devnet requires --execute.");
+assert.equal(await checkTestNetwork(conn), chain.network);
 const payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(process.env.KEYPAIR))));
 const me = payer.publicKey;
 const initial = await conn.getBalance(me, "confirmed");
@@ -74,7 +75,7 @@ await assert.rejects(op.tradeQuote(conn, state, "buy", 1n), /sold out/);
 
 const graduation = await op.graduationPlan(conn, me, state);
 const before = await conn.getBalance(me);
-await send("graduate to Raydium CPMM", graduation);
+const graduationTx = await send("graduate to Raydium CPMM", graduation);
 const paid = BigInt(before - await conn.getBalance(me));
 assert(paid >= graduation.summary.creationFee && paid <= graduation.summary.fundingBeforeNetworkFee + lp.PRIORITY_CAP_LAMPORTS + 5000n);
 state = await load();
@@ -128,5 +129,11 @@ for (const platform of [false, true]) {
 }
 const final = (await load()).curve;
 assert.equal(final.creatorFees + final.platformFees + final.creatorBaseFees + final.platformBaseFees, 0n);
+const verified = await verifyLaunch(conn, curve, { graduationSignature: graduationTx.signature });
+assert(verified.ok, verified.reason);
+assert.equal(verified.graduationReceipt.lockedLp, verified.graduationReceipt.mintedLp);
+assert.equal(verified.graduationReceipt.burnedLp, 0n);
+assert.equal(verified.vaults.base.owed + verified.vaults.quote.owed, 0n);
+console.log(`✓ Accounting at slot ${verified.slot} and graduation at ${verified.graduationReceipt.slot} verified`);
 assert.equal(!!await conn.getAccountInfo(native), !!wrapped, "wrapped SOL account lifecycle");
 console.log(`ok: SOL launch ${curve} · mint ${mint} · Raydium CPMM ${pool.keys.pool} · ${initial - await conn.getBalance(me)} lamports net cost`);

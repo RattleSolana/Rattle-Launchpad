@@ -4,6 +4,7 @@ import { PublicKey, Transaction } from "@solana/web3.js";
 import bs58 from "bs58";
 import * as lp from "./launchpad_v3.js";
 import { ammTerms } from "./deployment.js";
+import { referralEntry } from "./rewards.js";
 import * as cpmm from "./raydium.js";
 
 export function integer(text, name, { positive = false } = {}) {
@@ -117,35 +118,74 @@ export async function launchPlan(conn, creator, config, metadata, firstBuy = 0n)
   } };
 }
 
-export async function tradeQuote(conn, launch, side, amount) {
+export async function tradeQuote(conn, launch, side, amount, referrer = null) {
   const { curve, config } = launch;
   requireRaydium(config);
   if (side !== "buy" && side !== "sell") throw new Error("Expected buy or sell.");
   if (amount <= 0n || amount > lp.MAX_U64) throw new Error("Invalid trade amount.");
   if (curve.state === 1) throw new Error("The curve is sold out. Graduate it before trading resumes.");
   if (curve.state === 2) {
+    if (referrer) throw new Error("Referrals apply only to curve trades.");
     const pool = await cpmm.readPool(conn, config, curve);
     return { pool, summary: { route: "raydium", pool: curve.pool, side, amount, spend: amount,
       feeMint: side === "buy" ? config.quoteMint : curve.mint, openTime: pool.openTime, ...cpmm.quoteSwap(pool, side, amount) } };
   }
+  if (referrer && !config.referralShareBps) throw new Error("Referral fees are disabled for this config.");
+  let entry = null;
+  if (referrer && config.referrerAllowlist) {
+    entry = await referralEntry(conn, config, referrer);
+    if (!entry) throw new Error("The referrer is absent from the list.");
+  }
   const slot = BigInt(await conn.getSlot("confirmed"));
   const kind = side === "buy" ? lp.KIND.buyExactIn : lp.KIND.sellExactIn;
-  const q = lp.quoteTrade(config, curve, kind, amount, 0n, slot, false);
+  const q = lp.quoteTrade(config, curve, kind, amount, 0n, slot, !!referrer);
   if (q.error) throw new Error(lp.ERRORS[q.error] ?? "No quote available.");
   const out = side === "buy" ? q.receives : q.gets;
-  if (out === 0n) throw new Error("This trade gives no output after fees.");
-  return { kind, summary: {
+  if (out === 0n) {
+    if (q.feeInBase && q.newSold === config.saleAmount) {
+      throw new Error("The last base units all go to fees. Use finish with an explicit --max-in to complete the sale.");
+    }
+    throw new Error("This trade gives no output after fees.");
+  }
+  const feeMint = q.feeInBase ? curve.mint : config.quoteMint;
+  return { kind, entry, summary: {
     route: "curve", side, amount, spend: q.pays ?? amount, out, fee: q.fee,
-    feeMint: q.feeInBase ? curve.mint : config.quoteMint, slot, soldOut: q.newSold === config.saleAmount,
+    feeMint, slot, soldOut: q.newSold === config.saleAmount,
+    fees: { creator: q.creator, platform: q.platform, holder: q.holder, referral: q.referral },
+    ...(referrer && { referrer, referralAccount: lp.ata(referrer, feeMint) }),
   } };
 }
 
-export async function tradePlan(conn, trader, launch, side, amount, minOut) {
-  const { pool, kind, summary } = await tradeQuote(conn, launch, side, amount);
+export async function tradePlan(conn, trader, launch, side, amount, minOut, referrer = null) {
+  if (referrer?.equals(trader)) throw new Error("Use a distinct referrer.");
+  const { pool, kind, summary, entry } = await tradeQuote(conn, launch, side, amount, referrer);
   if (minOut <= 0n || minOut > summary.out) throw new Error("Minimum output is outside the current quote.");
   const tx = pool ? cpmm.swapTx(pool, trader, side, amount, minOut)
-    : lp.tradeTx(launch.keys, launch.config.quoteMint, trader, kind, summary.spend, minOut);
+    : lp.tradeTx(launch.keys, launch.config.quoteMint, trader, kind, summary.spend, minOut, summary.referralAccount, entry);
+  if (referrer) tx.instructions.unshift(lp.createAtaIx(trader, referrer, summary.feeMint));
   return { tx, summary: { ...summary, minOut, curve: launch.curve.address, mint: launch.keys.mint } };
+}
+
+// The final unit can be entirely consumed by the rounded base fee. Keep
+// ordinary minimum-output rules strict and require an explicit donation.
+export async function finishPlan(conn, payer, { config, curve, keys }, maxIn) {
+  requireRaydium(config);
+  if (typeof maxIn !== "bigint" || maxIn < 0n || maxIn > lp.MAX_U64) throw new Error("Invalid --max-in.");
+  if (curve.state !== 0 || !config.baseFees || curve.sold >= config.saleAmount || curve.reserve > config.threshold) {
+    throw new Error("Expected an unfinished curve with fees in base.");
+  }
+  const slot = BigInt(await conn.getSlot("confirmed"));
+  const cost = config.threshold - curve.reserve;
+  const q = lp.quoteTrade(config, curve, lp.KIND.buyExactIn, cost, 0n, slot, false);
+  if (q.error || q.newSold !== config.saleAmount || q.receives !== 0n || q.pays !== cost) {
+    throw new Error("Use a regular trade with a positive minimum output.");
+  }
+  if (cost > maxIn) throw new Error("The remaining quote exceeds --max-in.");
+  return {
+    tx: lp.tradeTx(keys, config.quoteMint, payer, lp.KIND.buyExactIn, cost, 0n),
+    summary: { curve: keys.curve, mint: keys.mint, quoteMint: config.quoteMint, slot,
+      spend: cost, maxIn, feeInBase: q.fee, out: 0n, donation: true },
+  };
 }
 
 export async function graduationPlan(conn, payer, { config, curve, keys }) {

@@ -1,66 +1,30 @@
 // Drive the CLI as independent partner, creator and trader accounts.
 // Every signer and state file stays inside the local validator's temporary tree.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { setTimeout as pause } from "node:timers/promises";
-import { Connection, Keypair, PublicKey } from "@solana/web3.js";
-import { checkNetwork } from "../network.js";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { PublicKey } from "@solana/web3.js";
+import * as lp from "../launchpad_v3.js";
+import { cli, conn, send, waitForPool, waitForSlot, wallet, work } from "./local_operator.mjs";
 
-const conn = new Connection(process.env.RPC, "confirmed");
-assert.equal(await checkNetwork(conn), "local");
-const work = mkdtempSync(join(dirname(process.env.STATE), "cli-"));
-
-async function wallet(role) {
-  const kp = Keypair.generate();
-  const path = join(work, role + ".json");
-  writeFileSync(path, JSON.stringify(Array.from(kp.secretKey)), { mode: 0o600 });
-  const signature = await conn.requestAirdrop(kp.publicKey, 2_000_000_000);
-  await conn.confirmTransaction(signature, "confirmed");
-  return { key: kp.publicKey.toBase58(), path };
-}
-
-function cli(command, flags = {}, signer, failure) {
-  const args = ["scripts/launchpad.mjs", command];
-  for (const [name, value] of Object.entries(flags)) {
-    args.push("--" + name);
-    if (value !== true) args.push(value);
-  }
-  const run = spawnSync(process.execPath, args, {
-    env: { ...process.env, KEYPAIR: signer?.path ?? "" }, encoding: "utf8", timeout: 60_000,
-  });
-  if (run.error) throw run.error;
-  if (failure) {
-    assert.equal(run.status, 1, command);
-    assert.match(run.stderr, failure);
-    return;
-  }
-  assert.equal(run.status, 0, command + " " + run.stderr);
-  const result = JSON.parse(run.stdout);
-  if (result.submitted) {
-    assert.equal(result.network, "local");
-    assert(result.signature && result.slot > 0);
-  }
-  return result;
-}
-
-const send = (signer, command, flags) => {
-  const receipt = cli(command, { ...flags, payer: signer.key, execute: true }, signer);
-  assert.equal(receipt.submitted, true);
-  return receipt;
-};
 try {
   const partner = await wallet("partner");
   const creator = await wallet("creator");
   const trader = await wallet("trader");
   const terms = join(work, "terms.json");
   const example = JSON.parse(readFileSync("examples/sol-devnet.json"));
-  writeFileSync(terms, JSON.stringify({ ...example, burnLp: true }));
+  writeFileSync(terms, JSON.stringify({
+    ...example, burnLp: true, holderShareBps: "2500", referralShareBps: "2000", referrerAllowlist: true,
+    feeMode: "0", feeEndBps: example.feeStartBps,
+  }));
   const args = { terms, id: "0", payer: partner.key };
   const { config } = cli("preview", args);
   const status = cli("status");
   assert.equal(status.network, "local");
+  const frozen = status.release?.commit === "2136b11cad4d3ff0cde154f1d192ac9608285dd9";
+  const variant = status.release?.commit === "c8e73122faea9227c0fe4f396824511de3b3b128" &&
+    status.release.token2022 && status.release.localOnly;
+  assert(frozen || variant, "Unexpected local program release");
   assert(status.cpmm);
   const preview = cli("config", args);
   assert.equal(preview.config, config);
@@ -81,20 +45,72 @@ try {
   const simulated = cli("launch", { ...launch, payer: creator.key });
   assert.equal(simulated.submitted, false);
   assert.equal(await conn.getAccountInfo(new PublicKey(simulated.mint)), null);
-  const { curve, mint } = send(creator, "launch", launch);
+  const { curve, mint, signature: launchSignature, firstBuy } = send(creator, "launch", launch);
+  const launchReceipt = cli("receipt", { signature: launchSignature });
+  assert(launchReceipt.ok && launchReceipt.payer === creator.key);
+  assert.equal(launchReceipt.calls.length, 2);
+  const credit = launchReceipt.tokenChanges.find(row => row.mint === mint && row.owner === creator.key);
+  assert.equal(credit.delta, firstBuy.receives);
   const show = () => cli("show", { curve });
+  const verify = (state) => {
+    const report = cli("verify", { curve });
+    assert.equal(report.status, "verified");
+    assert.equal(report.ok, true);
+    assert.equal(report.state, state);
+    assert.equal(report.mint.address, mint);
+    assert.equal(report.config, config);
+    return report;
+  };
+  if (frozen) assert.equal(verify("trading").vaults.base.surplus, "0");
   assert.equal(show().creator, creator.key);
   assert.equal(show().state, "trading");
   assert.deepEqual(cli("ready", { config }), []);
   assert.equal(cli("graduate-ready", { config, payer: trader.key }).ready, 0);
-  const fill = { curve, side: "buy", amount: "40000000" };
+  const owner = creator.key;
+  const position = () => cli("holder", { curve, owner });
+  const baseBalance = () => lp.fetchBalance(conn, new PublicKey(owner), new PublicKey(mint));
+  const stake = { curve, amount: (1n << 40n).toString() };
+  const initialBase = await baseBalance();
+  assert.equal(position().active, "0");
+  const staked = send(creator, "stake", stake);
+  assert.equal(staked.lockSlots, String(lp.HOLDER_LOCK_SLOTS));
+  const waiting = position();
+  assert.equal(waiting.inactive, stake.amount);
+  assert.equal(initialBase - await baseBalance(), BigInt(stake.amount));
+  if (frozen) assert.equal(verify("trading").stake.inactive, stake.amount);
+  cli("unstake", { ...stake, payer: owner }, null, /locked until/);
+  await waitForSlot(waiting.activateSlot);
+  assert.equal(position().activation, "due");
+  assert.equal(send(creator, "rewards", { curve }).activate, true);
+  assert.equal(position().active, stake.amount);
+  assert.equal(position().sharingFees, true);
+  if (frozen) assert.equal(verify("trading").stake.active, stake.amount);
+  cli("rewards", { curve, payer: owner }, null, /No holder rewards/);
+  console.log("✓ Active holder position, lock and two-slot activation before fees accrue");
+
+  const fill = { curve, side: "buy", amount: "40000000", referrer: partner.key };
+  const entry = { config, owner: partner.key };
+  cli("quote", fill, null, /absent/);
+  cli("allow-referrer", { ...entry, payer: owner }, null, /partner/);
+  send(partner, "allow-referrer", entry);
+  cli("allow-referrer", { ...entry, payer: partner.key }, null, /already allowed/);
+  send(partner, "revoke-referrer", entry);
+  cli("quote", fill, null, /absent/);
+  send(partner, "allow-referrer", entry);
   const quote = cli("quote", fill);
   assert(quote.soldOut && quote.route === "curve");
+  assert(BigInt(quote.fees.referral) > 0n && BigInt(quote.fees.holder) > 0n);
+  assert.equal(Object.values(quote.fees).reduce((n, v) => n + BigInt(v), 0n), BigInt(quote.fee));
   cli("trade", { ...fill, payer: trader.key, "min-out": "0" }, null, /positive/);
   cli("trade", { ...fill, payer: trader.key, "min-out": (BigInt(quote.out) + 1n).toString() }, null, /Minimum output/);
   send(trader, "trade", { ...fill, "min-out": quote.out });
+  const referralBalance = () => lp.fetchBalance(conn, new PublicKey(partner.key), lp.NATIVE_MINT);
+  assert.equal(await referralBalance(), BigInt(quote.fees.referral));
+  assert.equal(position().claimable, quote.fees.holder);
+  cli("stake", { ...stake, payer: owner }, null, /trading curve/);
   assert.equal(show().state, "sold out");
   assert.equal(show().reserve, actual.threshold);
+  if (frozen) assert.equal(verify("sold out").reserve, actual.threshold);
   cli("quote", fill, null, /sold out/);
   assert.deepEqual(cli("ready", { config }).map((entry) => entry.curve), [curve]);
   console.log("✓ CLI first buy, quote, output limits, sell-out and ready list");
@@ -110,6 +126,21 @@ try {
   assert.equal(result.pool, estimate.pool);
   assert.equal(show().pool, estimate.pool);
   assert.equal(show().route, "raydium");
+  const graduated = () => verify("graduated");
+  if (frozen) {
+    const initial = graduated();
+    assert.equal(initial.pool.address, result.pool);
+    assert.equal(initial.pool.lp.policy, "burn");
+    assert.equal(initial.pool.lp.supply, "0");
+    assert.equal(initial.reserve, "0");
+    const { graduationReceipt } = cli("verify", { curve, "graduation-signature": result.signature });
+    assert.equal(graduationReceipt.mintedLp, graduationReceipt.burnedLp);
+    assert(BigInt(graduationReceipt.burnedLp) > 0n);
+    assert.equal(graduationReceipt.lockedLp, "0");
+    assert.equal(String(graduationReceipt.slot), initial.graduationSlot);
+    cli("verify", { curve, "graduation-signature": launchSignature }, null, /graduation slot|one Raydium graduation/);
+    console.log("✓ Confirmed receipt matches the launch, both deposits and the full LP burn");
+  }
   assert.equal((await conn.getTokenSupply(new PublicKey(result.lpMint))).value.amount, "0");
   assert.deepEqual(cli("ready", { config }), []);
   assert.equal(cli("graduate-ready", { ...ready, "max-funding": estimate.funding }, trader).submitted, false);
@@ -117,30 +148,58 @@ try {
 
   const buy = { curve, side: "buy", amount: "1000001" };
   const dex = cli("quote", buy);
+  cli("quote", { ...buy, referrer: partner.key }, null, /only to curve trades/);
   assert.equal(dex.route, "raydium");
   assert.equal(dex.pool, estimate.pool);
-  const clock = new PublicKey("SysvarC1ock11111111111111111111111111111111");
-  for (let i = 0; i < 45; i++) {
-    if ((await conn.getAccountInfo(clock)).data.readBigInt64LE(32) >= BigInt(dex.openTime)) break;
-    if (i === 44) throw new Error("Raydium pool did not open.");
-    await pause(500);
-  }
+  await waitForPool(dex.openTime);
   send(trader, "trade", { ...buy, "min-out": dex.out });
   const sell = { curve, side: "sell", amount: "1000000000001" };
   const sellQuote = cli("quote", sell);
   assert.equal(sellQuote.feeMint, mint);
   send(trader, "trade", { ...sell, "min-out": sellQuote.out });
+  const beforeCollection = frozen && graduated();
   const collected = send(trader, "collect", { curve });
+  if (frozen) {
+    const afterCollection = graduated();
+    for (const side of ["base", "quote"]) {
+      const accrued = beforeCollection.pool[side].creatorFees;
+      assert.equal(accrued, collected[side + "Fees"]);
+      assert.equal(afterCollection.pool[side].creatorFees, "0");
+      assert.equal(BigInt(afterCollection.vaults[side].owed) - BigInt(beforeCollection.vaults[side].owed), BigInt(accrued));
+    }
+  }
   assert(BigInt(collected.quoteFees) > 0n && BigInt(collected.baseFees) > 0n);
   for (const [role, owner, other] of [["creator", creator, partner], ["platform", partner, creator]]) {
     cli("claim", { curve, role, payer: other.key }, null, /recipient/);
     const receipt = send(owner, "claim", { curve, role });
     assert(BigInt(receipt.quote) > 0n && BigInt(receipt.base) > 0n);
+    if (role === "platform") {
+      assert(receipt.keptWrappedSOL);
+      assert.equal(await referralBalance(), BigInt(quote.fees.referral) + BigInt(receipt.quote));
+    }
     cli("claim", { curve, role, payer: owner.key }, null, /No claimable fees/);
   }
   const state = show();
   for (const field of ["creatorFees", "creatorBaseFees", "platformFees", "platformBaseFees"]) assert.equal(state[field], "0");
   console.log("✓ CLI Raydium swaps and both fee claims by separate signers");
+  const solBalance = async () => BigInt(await conn.getBalance(new PublicKey(creator.key)));
+  const beforeRewards = await solBalance();
+  const paid = send(creator, "rewards", { curve });
+  assert.equal(await solBalance() - beforeRewards + BigInt(paid.networkFee), BigInt(quote.fees.holder));
+  assert.equal(position().claimable, "0");
+  await waitForSlot(waiting.unlockSlot);
+  const beforeUnlock = await baseBalance();
+  send(creator, "unstake", stake);
+  assert.equal(await baseBalance() - beforeUnlock, BigInt(stake.amount));
+  assert.equal(position().active, "0");
+  console.log("✓ Allowlisted referral, existing wrapped SOL, holder payout and full stake return after graduation");
+  if (frozen) {
+    const afterClaims = graduated();
+    assert.equal(afterClaims.vaults.base.owed, "0");
+    assert.equal(afterClaims.vaults.quote.owed, "0");
+    assert.equal(afterClaims.vaults.holder.amount, "0");
+    console.log("✓ Verified accounting snapshots from the first purchase to final claims");
+  }
 } finally {
   rmSync(work, { recursive: true, force: true });
 }

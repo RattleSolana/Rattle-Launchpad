@@ -7,7 +7,10 @@ import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import * as lp from "../launchpad_v3.js";
 import { DEVNET_RPC } from "../network.js";
 import { deployment } from "../deployment.js";
+import { verifyLaunch } from "../verify_launch.js";
+import { receipt } from "../receipts.js";
 import * as op from "../operations.js";
+import { holderPlan, holderState, referrerPlan, vestingAt, vestingPlan } from "../rewards.js";
 import { execute, prepare } from "../transactions.js";
 
 const help = `Rattle Launchpad · Solana devnet and local validators
@@ -18,13 +21,23 @@ Usage: node scripts/launchpad.mjs <command> [options]
   terms       --config <pubkey>
   launch      --config <pubkey> --name <name> --symbol <ticker> [--uri <link>] [--first-buy <amount>]
   show        --curve <pubkey>
-  quote       --curve <pubkey> --side buy|sell --amount <amount>
-  trade       --curve <pubkey> --side buy|sell --amount <amount> --min-out <amount>
+  verify      --curve <pubkey> [--graduation-signature <signature>]  (read-only)
+  receipt     --signature <signature>  (execution slot, fees and token changes)
+  quote       --curve <pubkey> --side buy|sell --amount <amount> [--referrer <owner>]
+  trade       --curve <pubkey> --side buy|sell --amount <amount> --min-out <amount> [--referrer <owner>]
+  finish      --curve <pubkey> --max-in <amount>  (donate the last base units to fees, zero output)
   ready       --config <pubkey>
   graduate    --curve <pubkey> [--max-funding <lamports>]
   graduate-ready --config <pubkey> [--max-funding <lamports>]  (oldest only)
   collect     --curve <pubkey>
   claim       --curve <pubkey> --role creator|platform
+  vest        --curve <pubkey>  (claim unlocked creator tokens)
+  holder      --curve <pubkey> --owner <pubkey>  (read-only position)
+  stake       --curve <pubkey> --amount <amount>  (resets the entire position lock)
+  rewards     --curve <pubkey>  (activate stake and claim holder fees)
+  unstake     --curve <pubkey> --amount <amount>
+  allow-referrer  --config <pubkey> --owner <pubkey>
+  revoke-referrer --config <pubkey> --owner <pubkey>
 
 All amounts are unsigned base units. SOL amounts are lamports.
 Transaction commands require --payer <pubkey> and simulate by default.
@@ -35,12 +48,17 @@ Optional --priority off|normal|fast. RPC defaults to Solana devnet.`;
 const specs = {
   status: [], preview: ["terms", "id", "payer"], config: ["terms", "id"],
   terms: ["config"], launch: ["config", "name", "symbol", "uri", "first-buy"],
-  show: ["curve"], quote: ["curve", "side", "amount"], trade: ["curve", "side", "amount", "min-out"],
+  verify: ["curve", "graduation-signature"], receipt: ["signature"],
+  show: ["curve"], quote: ["curve", "side", "amount", "referrer"],
+  trade: ["curve", "side", "amount", "min-out", "referrer"], finish: ["curve", "max-in"],
   ready: ["config"], "graduate-ready": ["config", "max-funding"],
   graduate: ["curve", "max-funding"], collect: ["curve"], claim: ["curve", "role"],
+  vest: ["curve"], holder: ["curve", "owner"], stake: ["curve", "amount"], rewards: ["curve"],
+  unstake: ["curve", "amount"], "allow-referrer": ["config", "owner"], "revoke-referrer": ["config", "owner"],
 };
 const graduations = new Set(["graduate", "graduate-ready"]);
-const transactions = new Set(["config", "launch", "trade", ...graduations, "collect", "claim"]);
+const transactions = new Set(["config", "launch", "trade", "finish", ...graduations, "collect", "claim",
+  "vest", "stake", "rewards", "unstake", "allow-referrer", "revoke-referrer"]);
 const print = (data) => console.log(JSON.stringify(data, (_, v) => typeof v === "bigint" ? v.toString() : v, 2));
 const read = (path) => JSON.parse(readFileSync(path, "utf8"));
 
@@ -54,19 +72,32 @@ async function main([command, ...args]) {
   const a = parsed.values;
   if (parsed.tokens.length !== Object.keys(a).length) throw new Error("Specify each flag only once.");
   for (const key of fields) {
-    if (!["priority", "execute", "uri", "first-buy", "max-funding"].includes(key) && !a[key]) {
+    if (!["priority", "execute", "uri", "first-buy", "max-funding", "referrer", "graduation-signature"].includes(key) && !a[key]) {
       throw new Error(`Missing --${key}.`);
     }
   }
   const amount = (field) => op.integer(a[field], field, { positive: true });
   const payer = a.payer && new PublicKey(a.payer);
+  const owner = a.owner && new PublicKey(a.owner);
+  const referrer = a.referrer === undefined ? null : new PublicKey(a.referrer);
   const maxFunding = a["max-funding"] === undefined ? null : amount("max-funding");
   if (graduations.has(command) && a.execute && !maxFunding) throw new Error("Set --max-funding in lamports for graduation.");
   const configPlan = () => op.configPlan(read(a.terms), payer, op.integer(a.id, "id"));
   if (command === "preview") return print(configPlan().summary);
   const conn = new Connection(process.env.RPC ?? DEVNET_RPC, "confirmed");
+  if (command === "receipt") {
+    const report = await receipt(conn, a.signature);
+    if (!report.ok) process.exitCode = 1;
+    return print(report);
+  }
+  if (command === "verify") {
+    const report = await verifyLaunch(conn, a.curve, { graduationSignature: a["graduation-signature"] });
+    if (!report.ok) process.exitCode = 1;
+    return print(report);
+  }
   const status = await deployment(conn);
   if (command === "status") return print(status);
+  if (command === "launch" && !status.metadata) throw new Error("Token Metadata is unavailable.");
   if (!status.release?.cpmm || ((graduations.has(command) || ["config", "launch"].includes(command)) && !status.cpmm)) {
     throw new Error(status.reason);
   }
@@ -93,10 +124,13 @@ async function main([command, ...args]) {
       soldOutSlot: curve.soldOutSlot, graduationSlot: curve.graduationSlot,
       creatorFees: curve.creatorFees, creatorBaseFees: curve.creatorBaseFees,
       platformFees: curve.platformFees, platformBaseFees: curve.platformBaseFees,
+      vesting: vestingAt(launch, BigInt(await conn.getSlot("confirmed"))),
+      holderFees: curve.holderFees, activeStake: curve.holderStaked, inactiveStake: curve.holderInactive,
       lp: config.burnLp ? "burn" : "lock", source: lp.sourceCommit(curve), sourceHash: lp.sourceSha256(curve),
     });
   }
-  if (command === "quote") return print((await op.tradeQuote(conn, launch, a.side, amount("amount"))).summary);
+  if (command === "quote") return print((await op.tradeQuote(conn, launch, a.side, amount("amount"), referrer)).summary);
+  if (command === "holder") return print(await holderState(conn, owner, launch));
 
   let plan;
   switch (command) {
@@ -109,7 +143,22 @@ async function main([command, ...args]) {
         op.integer(a["first-buy"] ?? "0", "first-buy"));
       break;
     case "trade":
-      plan = await op.tradePlan(conn, payer, launch, a.side, amount("amount"), amount("min-out"));
+      plan = await op.tradePlan(conn, payer, launch, a.side, amount("amount"), amount("min-out"), referrer);
+      break;
+    case "finish":
+      plan = await op.finishPlan(conn, payer, launch, op.integer(a["max-in"], "max-in"));
+      break;
+    case "vest":
+      plan = await vestingPlan(conn, payer, launch);
+      break;
+    case "stake":
+    case "unstake":
+    case "rewards":
+      plan = await holderPlan(conn, payer, launch, command, command === "rewards" ? undefined : amount("amount"));
+      break;
+    case "allow-referrer":
+    case "revoke-referrer":
+      plan = await referrerPlan(conn, payer, config, owner, command === "allow-referrer");
       break;
     case "graduate-ready":
     case "graduate":
@@ -143,7 +192,7 @@ async function main([command, ...args]) {
       throw new Error(`Estimated upfront funding of ${summary.funding} lamports exceeds --max-funding.`);
     }
   }
-  if (!a.execute) return print({ ...summary, simulated: true, submitted: false });
+  if (!a.execute || process.env.DRY_RUN === "1") return print({ ...summary, simulated: true, submitted: false });
   if (!process.env.KEYPAIR) throw new Error("Set KEYPAIR to a dedicated project keypair file.");
   let signer;
   try {
