@@ -6,11 +6,11 @@
 // fees and the creator's vesting. After every trade the balances must move
 // exactly as launchpad_v3.js (the model) says they will at that slot.
 //
-//   KEYPAIR=devnet-payer.json node test/devnet_v3.mjs
+//   KEYPAIR=devnet-payer.json node test/devnet_v3.mjs --execute
 //
 // Writes the token and config it made to devnet_v3.json.
 
-import { checkNetwork } from "../network.js";
+import { checkTestNetwork } from "../network.js";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
@@ -33,7 +33,7 @@ async function retryingFetch(url, init) {
   }
 }
 const conn = new Connection(process.env.RPC ?? "https://api.devnet.solana.com", { commitment: "confirmed", fetch: retryingFetch });
-await checkNetwork(conn);
+await checkTestNetwork(conn);
 const link = (sig) => (process.env.RPC ? sig : `https://explorer.solana.com/tx/${sig}?cluster=devnet`);
 const links = [];
 

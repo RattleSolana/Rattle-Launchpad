@@ -4,55 +4,52 @@
 // deployed bytes back, and, if asked, hands the upgrade authority on.
 //
 //   KEYPAIR=payer.json PROGRAM_KEYPAIR=program.json \
-//     node scripts/deploy.mjs <program.so> [--max-len <bytes>] [--authority <address>]
+//     node scripts/deploy.mjs <program.so> [--max-len <bytes>] [--authority <address>] [--execute]
 //
-// --max-len   room for later upgrades (default: the program's size + 25%);
-//             a later upgrade can still extend it, at the cost of rent.
+// --max-len   room for later upgrades (default: program size for loaders
+//             that resize during Upgrade, otherwise program size + 25%).
 // --authority the upgrade authority to hand on to once the bytes are
 //             checked (a multisig's vault address); without it the payer
 //             stays the authority. The new authority doesn't sign, so
 //             check the address in the multisig's own app first.
 //
-// DRY_RUN=1 prints every step and its cost, and sends nothing. RPC sets the
+// Dry by default. DRY_RUN=1 prevents execution even with --execute. RPC sets the
 // endpoint (default http://127.0.0.1:8899, a local solana-test-validator).
 // On mainnet (by genesis hash) it refuses unless given
 // --i-know-this-is-mainnet and CONFIRM=<the program's address>.
 // If a run stops after the buffer is made, `scripts/upgrade.mjs
-// --close-buffers` returns the SOL the buffer holds.
+// --close-buffer <address> --execute` returns the SOL the buffer holds on devnet.
 
 import { readFileSync } from "node:fs";
+import { parseArgs } from "node:util";
+import { loaderFeatures, BUFFER_HEADER, PROGRAMDATA_HEADER, CHUNK, MAX_PROGRAM_BYTES } from "../loader.js";
+import { checkNetwork, MAINNET_GENESIS } from "../network.js";
 import {
   Connection, Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction,
   SYSVAR_RENT_PUBKEY, SYSVAR_CLOCK_PUBKEY, sendAndConfirmTransaction,
 } from "@solana/web3.js";
 
 export const LOADER = new PublicKey("BPFLoaderUpgradeab1e11111111111111111111111");
-const MAINNET_GENESIS = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
-const BUFFER_HEADER = 37; // tag, Option<authority>
-const PROGRAMDATA_HEADER = 45; // tag, slot, Option<authority>
 const PROGRAM_SIZE = 36; // tag, programdata address
-const CHUNK = 900;
 const SIG_FEE = 5000;
 
-const args = process.argv.slice(2);
-const opt = (name) => {
-  const i = args.indexOf(name);
-  return i < 0 ? undefined : args[i + 1];
-};
-const soPath = args.find((a, i) => !a.startsWith("--") && (i === 0 || !args[i - 1].startsWith("--max-len") && !args[i - 1].startsWith("--authority")));
-if (!soPath || !process.env.KEYPAIR || !process.env.PROGRAM_KEYPAIR) {
-  console.error("usage: KEYPAIR=payer.json PROGRAM_KEYPAIR=program.json node scripts/deploy.mjs <program.so> [--max-len <bytes>] [--authority <address>]");
+const { values: args, positionals, tokens } = parseArgs({
+  options: { "max-len": { type: "string" }, authority: { type: "string" }, execute: { type: "boolean" },
+    "i-know-this-is-mainnet": { type: "boolean" } }, allowPositionals: true, tokens: true,
+});
+const [soPath] = positionals;
+if (positionals.length !== 1 || tokens.length !== 1 + Object.keys(args).length || !process.env.KEYPAIR || !process.env.PROGRAM_KEYPAIR) {
+  console.error("usage: KEYPAIR=payer.json PROGRAM_KEYPAIR=program.json node scripts/deploy.mjs <program.so> [--max-len <bytes>] [--authority <address>] [--execute]");
   process.exit(2);
 }
-const dry = process.env.DRY_RUN === "1";
+const dry = !args.execute || process.env.DRY_RUN === "1";
 const rpc = process.env.RPC ?? "http://127.0.0.1:8899";
 const conn = new Connection(rpc, "confirmed");
 const load = (p) => Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(p, "utf8"))));
 const payer = load(process.env.KEYPAIR);
 const program = load(process.env.PROGRAM_KEYPAIR);
 const so = readFileSync(soPath);
-const maxLen = Number(opt("--max-len") ?? Math.ceil(so.length * 1.25));
-const newAuthority = opt("--authority") ? new PublicKey(opt("--authority")) : null;
+const newAuthority = args.authority === undefined ? null : new PublicKey(args.authority);
 const [programData] = PublicKey.findProgramAddressSync([program.publicKey.toBytes()], LOADER);
 const sol = (l) => `${(Number(l) / 1e9).toFixed(6)} SOL`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -70,7 +67,8 @@ async function retry(f) {
 }
 const send = (ixs, signers = []) => retry(() => sendAndConfirmTransaction(conn, new Transaction().add(...ixs), [payer, ...signers]));
 
-if (!Number.isInteger(maxLen) || maxLen < so.length) throw new Error(`--max-len must be at least the program's ${so.length} bytes`);
+if (payer.publicKey.equals(program.publicKey)) throw new Error("Use a new program address distinct from the payer.");
+if (so.length < 64 || so.length > MAX_PROGRAM_BYTES || so.readUInt32LE() !== 0x464c457f) throw new Error("Expected an ELF program.");
 if (newAuthority && [program.publicKey, programData, LOADER, SystemProgram.programId].some((k) => k.equals(newAuthority))) {
   throw new Error(`${newAuthority.toBase58()} can never sign: refusing to hand the authority to it`);
 }
@@ -78,11 +76,20 @@ if (newAuthority && [program.publicKey, programData, LOADER, SystemProgram.progr
 // 1. Where, and whether it's free.
 const genesis = await retry(() => conn.getGenesisHash());
 if (genesis === MAINNET_GENESIS) {
-  if (!args.includes("--i-know-this-is-mainnet") || process.env.CONFIRM !== program.publicKey.toBase58()) {
-    throw new Error(`refusing: ${rpc} is mainnet. Add --i-know-this-is-mainnet and CONFIRM=${program.publicKey.toBase58()}`);
+  if (!args["i-know-this-is-mainnet"] || process.env.CONFIRM !== program.publicKey.toBase58()) {
+    throw new Error(`Refusing mainnet. Add --i-know-this-is-mainnet and CONFIRM=${program.publicKey.toBase58()}`);
   }
+} else {
+  await checkNetwork(conn);
+  if (args["i-know-this-is-mainnet"]) throw new Error("Expected mainnet, check the selected RPC.");
 }
-console.log(`cluster ${rpc} (genesis ${genesis})`);
+const features = await loaderFeatures(conn);
+const defaultLen = features.resize ? so.length : Math.min(MAX_PROGRAM_BYTES, Math.ceil(so.length * 1.25));
+const maxLen = args["max-len"] === undefined ? defaultLen : Number(args["max-len"]);
+if (!Number.isInteger(maxLen) || maxLen < so.length || maxLen > MAX_PROGRAM_BYTES) {
+  throw new Error(`--max-len must be at least the program's ${so.length} bytes and at most ${MAX_PROGRAM_BYTES}`);
+}
+console.log(`cluster genesis ${genesis}`);
 console.log(`payer ${payer.publicKey.toBase58()}, program ${program.publicKey.toBase58()}, program data ${programData.toBase58()}`);
 if (await retry(() => conn.getAccountInfo(program.publicKey))) throw new Error(`${program.publicKey.toBase58()} already exists: use scripts/upgrade.mjs`);
 
@@ -94,7 +101,9 @@ const dataRent = await rent(PROGRAMDATA_HEADER + maxLen);
 const writes = Math.ceil(so.length / CHUNK);
 const fees = BigInt((2 + writes + 2 + (newAuthority ? 1 : 0)) * SIG_FEE);
 const balance = BigInt(await retry(() => conn.getBalance(payer.publicKey)));
-const peak = bufferRent + programRent + dataRent + fees; // the buffer's rent moves into the program data at the deploy
+// The loader refunds the buffer before paying for program data. Allow
+// the payer to keep the minimum balance of a system account as well.
+const peak = programRent + (dataRent > bufferRent ? dataRent : bufferRent) + fees + await rent(0);
 console.log(`program ${so.length} bytes, room for ${maxLen}`);
 console.log(`  1. buffer of ${BUFFER_HEADER + so.length} bytes: ${sol(bufferRent)} (refunded at the deploy, less what the program data needs)`);
 console.log(`  2. ${writes} writes of ${CHUNK} bytes`);
@@ -156,7 +165,11 @@ console.log("deployed:", sig);
 async function check(authority) {
   const pd = await retry(() => conn.getAccountInfo(programData, "confirmed"));
   const prog = await retry(() => conn.getAccountInfo(program.publicKey, "confirmed"));
-  if (!prog?.executable || !prog.owner.equals(LOADER)) throw new Error("the program account isn't an executable of the loader");
+  if (!prog?.executable || !prog.owner.equals(LOADER) || prog.data.length !== PROGRAM_SIZE ||
+      prog.data.readUInt32LE() !== 2 || !prog.data.subarray(4).equals(programData.toBuffer()) ||
+      !pd?.owner.equals(LOADER) || pd.executable || pd.data.length < PROGRAMDATA_HEADER || pd.data.readUInt32LE() !== 3) {
+    throw new Error("Unexpected program or loader data account.");
+  }
   const d = pd.data.subarray(PROGRAMDATA_HEADER);
   if (d.length !== maxLen || !d.subarray(0, so.length).equals(so) || d.subarray(so.length).some((b) => b !== 0)) {
     throw new Error("the deployed bytes don't match the file");

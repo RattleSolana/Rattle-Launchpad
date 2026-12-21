@@ -3,32 +3,38 @@
 // account if the new program is bigger, then upgrades. The program keeps its
 // address; the buffer's rent comes back to the payer.
 //
-//   KEYPAIR=payer.json node scripts/upgrade.mjs <program-id> <program.so>
-//   KEYPAIR=payer.json node scripts/upgrade.mjs --close-buffers
+//   KEYPAIR=payer.json node scripts/upgrade.mjs <program-id> <program.so> [--execute]
+//   KEYPAIR=payer.json node scripts/upgrade.mjs --close-buffer <address> [--execute]
 //
-// The payer must be the program's upgrade authority. Devnet only. Calls are
-// retried when the public RPC rate-limits; if a run still stops halfway, its
-// buffer holds SOL until `--close-buffers` closes it.
+// The payer must be the program's upgrade authority. Devnet and local
+// validators only. If a run stops halfway, inspect its buffer address
+// before closing that specific buffer. Both commands are dry by default.
 
 import { checkNetwork } from "../network.js";
+import { BUFFER_HEADER, CHUNK, loaderFeatures, planUpgrade, PROGRAMDATA_HEADER } from "../loader.js";
 import { readFileSync } from "node:fs";
+import { parseArgs } from "node:util";
 import {
   Connection, Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction,
   SYSVAR_RENT_PUBKEY, SYSVAR_CLOCK_PUBKEY, sendAndConfirmTransaction,
 } from "@solana/web3.js";
 
 const LOADER = new PublicKey("BPFLoaderUpgradeab1e11111111111111111111111");
-const BUFFER_HEADER = 37; // tag, Option<authority>
-const PROGRAMDATA_HEADER = 45; // tag, slot, Option<authority>
-const CHUNK = 900;
 
-const [programArg, soPath] = process.argv.slice(2);
-if (!programArg || (!soPath && programArg !== "--close-buffers") || !process.env.KEYPAIR) {
-  console.error("usage: KEYPAIR=payer.json node scripts/upgrade.mjs <program-id> <program.so>");
+const { values, positionals, tokens } = parseArgs({
+  options: { "close-buffer": { type: "string" }, execute: { type: "boolean" } },
+  allowPositionals: true, tokens: true,
+});
+const [programArg, soPath] = positionals;
+const close = values["close-buffer"];
+const dry = !values.execute || process.env.DRY_RUN === "1";
+if (tokens.length !== positionals.length + Object.keys(values).length ||
+    positionals.length !== (close === undefined ? 2 : 0) || !process.env.KEYPAIR) {
+  console.error("usage: KEYPAIR=payer.json node scripts/upgrade.mjs (<program-id> <program.so> | --close-buffer <address>) [--execute]");
   process.exit(2);
 }
 const conn = new Connection(process.env.RPC ?? "https://api.devnet.solana.com", "confirmed");
-await checkNetwork(conn);
+const network = await checkNetwork(conn);
 const payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(process.env.KEYPAIR, "utf8"))));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -52,14 +58,17 @@ function u32(n) {
 
 const send = (ixs, signers = []) => retry(() => sendAndConfirmTransaction(conn, new Transaction().add(...ixs), [payer, ...signers]));
 
-if (programArg === "--close-buffers") {
-  // Buffers (tag 1) whose authority (bytes 5..37) is the payer.
-  const buffers = await retry(() => conn.getProgramAccounts(LOADER, {
-    filters: [{ memcmp: { offset: 0, bytes: "2UzHM" } }, { memcmp: { offset: 5, bytes: payer.publicKey.toBase58() } }],
-    dataSlice: { offset: 0, length: 0 },
-  }));
-  for (const { pubkey, account } of buffers) {
-    await send([new TransactionInstruction({
+if (close !== undefined) {
+  const pubkey = new PublicKey(close);
+  const account = await retry(() => conn.getAccountInfo(pubkey, "confirmed"));
+  if (!account?.owner.equals(LOADER) || account.executable || account.data.length < BUFFER_HEADER ||
+      account.data.readUInt32LE(0) !== 1 || account.data[4] !== 1 ||
+      !payer.publicKey.toBuffer().equals(account.data.subarray(5, BUFFER_HEADER))) {
+    throw new Error("Expected an open loader buffer belonging to this signer.");
+  }
+  console.log(`buffer ${pubkey.toBase58()}, ${account.lamports} lamports`);
+  if (!dry) {
+    const signature = await send([new TransactionInstruction({
       programId: LOADER,
       keys: [
         { pubkey, isSigner: false, isWritable: true },
@@ -68,24 +77,40 @@ if (programArg === "--close-buffers") {
       ],
       data: u32(5), // Close
     })]);
-    console.log(`closed buffer ${pubkey.toBase58()}, ${account.lamports / 1e9} SOL back`);
-  }
-  console.log(`${buffers.length} buffer(s) closed`);
+    if (await retry(() => conn.getAccountInfo(pubkey, "confirmed"))) throw new Error("Buffer still open after close.");
+    console.log("closed buffer", pubkey.toBase58(), signature);
+  } else console.log("DRY_RUN: nothing sent");
   process.exit(0);
 }
 
 const program = new PublicKey(programArg);
 const so = readFileSync(soPath);
+if (so.length < 64 || so.readUInt32LE() !== 0x464c457f) throw new Error("Expected an ELF program.");
 const [programData] = PublicKey.findProgramAddressSync([program.toBytes()], LOADER);
 
 // Check the upgrade authority before spending anything.
 const pd = await retry(() => conn.getAccountInfo(programData));
-if (!pd) throw new Error(`no program data account for ${program.toBase58()}`);
+if (!pd?.owner.equals(LOADER) || pd.data.length <= PROGRAMDATA_HEADER || pd.data.readUInt32LE(0) !== 3) {
+  throw new Error(`no valid program data account for ${program.toBase58()}`);
+}
 if (pd.data[12] !== 1 || !new PublicKey(pd.data.subarray(13, 45)).equals(payer.publicKey)) {
   throw new Error("the payer is not this program's upgrade authority");
 }
 const room = pd.data.length - PROGRAMDATA_HEADER;
+const plan = await planUpgrade({
+  features: await retry(() => loaderFeatures(conn)), size: so.length, room, currentRent: BigInt(pd.lamports),
+  rent: async (n) => BigInt(await retry(() => conn.getMinimumBalanceForRentExemption(n))),
+});
+if (BigInt(await retry(() => conn.getBalance(payer.publicKey))) < plan.upfront) {
+  throw new Error("Insufficient funds for the buffer, rent and transaction fees.");
+}
 console.log(`program ${program.toBase58()}: ${room} bytes of room, new program ${so.length} bytes`);
+
+console.log(`required up front ${plan.upfront} lamports, net cost ${plan.net} lamports`);
+if (dry) {
+  console.log("DRY_RUN: nothing sent");
+  process.exit(0);
+}
 
 // 1. The buffer.
 const buffer = Keypair.generate();
@@ -93,7 +118,7 @@ const size = BUFFER_HEADER + so.length;
 await send([
   SystemProgram.createAccount({
     fromPubkey: payer.publicKey, newAccountPubkey: buffer.publicKey,
-    lamports: await retry(() => conn.getMinimumBalanceForRentExemption(size)), space: size, programId: LOADER,
+    lamports: Number(plan.buffer), space: size, programId: LOADER,
   }),
   new TransactionInstruction({
     programId: LOADER,
@@ -114,14 +139,13 @@ for (let at = 0; at < so.length; at += CHUNK) {
     data: Buffer.concat([u32(1), u32(at), len, bytes]), // Write { offset, bytes }
   })]);
   process.stdout.write(`\rwrote ${Math.min(at + CHUNK, so.length)} / ${so.length}`);
-  await sleep(600);
+  if (network === "devnet") await sleep(600);
 }
 console.log();
 
 // 3. Room for a bigger program.
-if (so.length > room) {
-  // The loader extends by at least 10 KiB at a time.
-  const extend = Math.max(so.length - room, 10240);
+if (plan.extend) {
+  const { extend } = plan;
   await send([new TransactionInstruction({
     programId: LOADER,
     keys: [
@@ -150,11 +174,15 @@ const sig = await send([new TransactionInstruction({
   ],
   data: u32(3), // Upgrade
 })]);
-console.log(`upgraded: https://explorer.solana.com/tx/${sig}?cluster=devnet`);
+console.log(network === "local" ? `upgraded locally: ${sig}` : `upgraded: https://explorer.solana.com/tx/${sig}?cluster=devnet`);
 
 // 5. The deployed bytes are the file's.
 const after = await retry(() => conn.getAccountInfo(programData, "confirmed"));
+if (after?.data.length !== PROGRAMDATA_HEADER + plan.capacity || after.data[12] !== 1 ||
+    !new PublicKey(after.data.subarray(13, 45)).equals(payer.publicKey)) {
+  throw new Error("Unexpected program data capacity or authority following upgrade.");
+}
 const deployed = after.data.subarray(PROGRAMDATA_HEADER, PROGRAMDATA_HEADER + so.length);
 const rest = after.data.subarray(PROGRAMDATA_HEADER + so.length);
 if (!deployed.equals(so) || rest.some((b) => b !== 0)) throw new Error("the deployed bytes don't match the file");
-console.log(`deployed bytes match ${soPath} (${so.length} bytes)`);
+console.log(`deployed bytes match the input (${so.length} bytes)`);

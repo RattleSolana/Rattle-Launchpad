@@ -5,16 +5,16 @@
 // swaps both ways there, checking each step against the client's quotes, the
 // token accounts and the books.
 //
-//   KEYPAIR=payer.json npm run devnet
+//   KEYPAIR=payer.json npm run devnet -- --execute
 
-import { checkNetwork } from "../network.js";
+import { checkTestNetwork } from "../network.js";
 import { readFileSync } from "node:fs";
 import { Connection, Keypair, SystemProgram, Transaction, TransactionInstruction, sendAndConfirmTransaction } from "@solana/web3.js";
 import { Buffer } from "buffer";
 import * as lp from "../launchpad.js";
 
 const conn = new Connection(process.env.RPC ?? "https://api.devnet.solana.com", "confirmed");
-await checkNetwork(conn);
+await checkTestNetwork(conn);
 const load = (path) => Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(path, "utf8"))));
 const payer = load(process.env.KEYPAIR);
 const send = async ({ tx, signers }, extra = []) => sendAndConfirmTransaction(conn, tx, [payer, ...extra, ...signers]);

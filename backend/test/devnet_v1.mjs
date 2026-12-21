@@ -2,15 +2,15 @@
 // the config if it's missing, launches two tokens, buys, sells, and claims
 // both fee balances, checking each step against the client's quotes.
 //
-//   KEYPAIR=payer.json CONFIG_KEYPAIR=config.json npm run devnet:v1
+//   KEYPAIR=payer.json CONFIG_KEYPAIR=config.json npm run devnet:v1 -- --execute
 
-import { checkNetwork } from "../network.js";
+import { checkTestNetwork } from "../network.js";
 import { readFileSync } from "node:fs";
 import { Connection, Keypair, sendAndConfirmTransaction } from "@solana/web3.js";
 import * as lp from "../launchpad_v1.js";
 
 const conn = new Connection(process.env.RPC ?? "https://api.devnet.solana.com", "confirmed");
-await checkNetwork(conn);
+await checkTestNetwork(conn);
 const load = (path) => Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(path, "utf8"))));
 const payer = load(process.env.KEYPAIR);
 const send = async ({ tx, signers }) => sendAndConfirmTransaction(conn, tx, [payer, ...signers]);

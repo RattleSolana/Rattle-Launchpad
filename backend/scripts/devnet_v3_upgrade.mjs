@@ -3,11 +3,12 @@
 // verification, a SOL launch graduating on Raydium and a legacy pool run.
 //
 //   DRY_RUN=1 node scripts/devnet_v3_upgrade.mjs [commit]
-//   KEYPAIR=payer.json node scripts/devnet_v3_upgrade.mjs [commit]
+//   KEYPAIR=payer.json node scripts/devnet_v3_upgrade.mjs --execute [commit]
+//   npm run e2e:upgrade  (isolated local rehearsal, no public transactions)
 //
 // The commit defaults to the freeze candidate below. Before anything is
 // sent it (a dry run uses only the public upgrade authority):
-//   1. refuses any cluster but devnet (by genesis hash);
+//   1. requires devnet by genesis hash, or a local validator with --local;
 //   2. refuses a commit that isn't on origin/main;
 //   3. builds both programs at that commit in a throwaway git worktree (the
 //      build records the commit, so it must be the commit checked out);
@@ -36,23 +37,35 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey } from "@solana/web3.js";
 import * as v3 from "../launchpad_v3.js";
+import { checkNetwork, DEVNET_RPC } from "../network.js";
+import { checkBinary, gitSources, rebuildRelease, releaseByCommit } from "../release.js";
+import { deployment, matches, RELEASES } from "../deployment.js";
+import { verifyDependencies } from "../fixtures.js";
+import { onMain, verify } from "../verify_v3.js";
+import { BUFFER_HEADER, PROGRAMDATA_HEADER, loaderFeatures, planUpgrade, funding } from "../loader.js";
 
 const FREEZE_CANDIDATE = "2136b11cad4d3ff0cde154f1d192ac9608285dd9";
-const DEVNET_GENESIS = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
 const LOADER = new PublicKey("BPFLoaderUpgradeab1e11111111111111111111111");
-const BUFFER_HEADER = 37;
-const PROGRAMDATA_HEADER = 45;
-const CHUNK = 900; // as scripts/upgrade.mjs writes
-const MIN_EXTEND = 10240; // as scripts/upgrade.mjs extends
-const SIG_FEE = 5000;
 
 const backendDir = join(dirname(fileURLToPath(import.meta.url)), "..");
 const repo = join(backendDir, "..");
-const dry = process.env.DRY_RUN === "1";
-const sol = (l) => `${(Number(l) / LAMPORTS_PER_SOL).toFixed(6)} SOL`;
-const toLamports = (s, d) => BigInt(Math.round(Number(process.env[s] ?? d) * LAMPORTS_PER_SOL));
+const { values: args, positionals } = parseArgs({
+  options: { execute: { type: "boolean" }, local: { type: "boolean" } }, allowPositionals: true,
+});
+if (positionals.length > 1 || (positionals[0] && !/^[0-9a-f]{7,40}$/.test(positionals[0]))) {
+  throw new Error("Expected a single release commit.");
+}
+const dry = !args.execute || process.env.DRY_RUN === "1";
+const sol = (l) => `${(Number(l) / LAMPORTS_PER_SOL).toFixed(9)} SOL`;
+function toLamports(name, fallback) {
+  const value = process.env[name] ?? String(fallback);
+  if (!/^(0|[1-9]\d*)(\.\d{1,9})?$/.test(value)) throw new Error(`Expected ${name} in non-negative SOL with at most nine decimal places.`);
+  const [whole, part = ""] = value.split(".");
+  return BigInt(whole) * BigInt(LAMPORTS_PER_SOL) + BigInt(part.padEnd(9, "0"));
+}
 const FLOOR = toLamports("FLOOR_SOL", 0.4);
 const E2E = process.env.SKIP_E2E === "1" ? [] : [
   { name: "SOL to Raydium CPMM", script: "test/raydium_v3.mjs", allow: toLamports("E2E_CPMM_SOL", 0.30) },
@@ -62,10 +75,10 @@ const git = (...a) => execFileSync("git", a, { cwd: repo, encoding: "utf8" }).tr
 const step = (s) => console.log(`\n== ${s}`);
 
 if (!dry && !process.env.KEYPAIR) {
-  console.error("usage: [DRY_RUN=1] KEYPAIR=payer.json node scripts/devnet_v3_upgrade.mjs [commit]");
+  console.error("usage: KEYPAIR=payer.json node scripts/devnet_v3_upgrade.mjs --execute [commit]");
   process.exit(2);
 }
-const rpc = process.env.RPC ?? "https://api.devnet.solana.com";
+const rpc = process.env.RPC ?? DEVNET_RPC;
 // Every RPC call retried with backoff while the endpoint rate-limits or drops the connection.
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const conn = new Proxy(new Connection(rpc, "confirmed"), {
@@ -84,45 +97,86 @@ const conn = new Proxy(new Connection(rpc, "confirmed"), {
     };
   },
 });
+step("1. cluster");
+const network = await checkNetwork(conn);
+const expected = args.local ? "local" : "devnet";
+if (network !== expected) throw new Error(`Expected ${expected}, received ${network}.`);
+console.log(network);
 let payer = dry ? null : Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(process.env.KEYPAIR, "utf8")))).publicKey;
 
-step("1. cluster");
-const genesis = await conn.getGenesisHash();
-if (genesis !== DEVNET_GENESIS) throw new Error(`refusing: ${rpc} is not devnet (genesis ${genesis})`);
-console.log(`devnet (${genesis})`);
-
 step("2. commit");
-const commit = git("rev-parse", process.argv[2] ?? FREEZE_CANDIDATE);
-git("fetch", "-q", "origin", "main");
+const commit = git("rev-parse", "--verify", (positionals[0] ?? FREEZE_CANDIDATE) + "^{commit}");
+const release = releaseByCommit(commit);
+if (!release.cpmm || release.localOnly) throw new Error("Expected a reviewed SPL release with Raydium graduation.");
+if (!args.local) git("fetch", "-q", "origin", "main");
+const lineage = args.local ? "HEAD" : "origin/main";
 try {
-  git("merge-base", "--is-ancestor", commit, "origin/main");
+  git("merge-base", "--is-ancestor", commit, lineage);
 } catch {
-  throw new Error(`refusing: ${commit} is not on origin/main`);
+  throw new Error(`refusing: ${commit} is not on ${lineage}`);
 }
-console.log(`${commit} (${git("log", "-1", "--format=%s", commit).slice(0, 80)}) is on origin/main`);
+console.log(`${commit} is on ${lineage}`);
 
 step("3. build at that commit");
-const work = mkdtempSync(join(tmpdir(), "v3-build-"));
-const built = {};
-try {
-  git("worktree", "add", "-q", "--detach", work, commit);
-  const r = spawnSync("cargo", ["run", "--release", "--locked", "--example", "build"], { cwd: join(work, "tests"), stdio: ["ignore", "pipe", "inherit"], encoding: "utf8" });
-  if (r.status !== 0) throw new Error("the build failed");
-  process.stdout.write(r.stdout.split("\n").filter((l) => /v3|sha256/.test(l)).map((l) => `  ${l}\n`).join(""));
-  for (const name of ["launchpad-v3", "pool-v3"]) built[name] = readFileSync(join(work, "target", "deploy", `${name}.so`));
-} finally {
-  // Leave unexpected changes in place for inspection.
-  git("worktree", "remove", work);
+function nativeBuild() {
+  const readPair = (dir) => Object.fromEntries(["launchpad-v3", "pool-v3"].map(name =>
+    [name, readFileSync(join(dir, name + ".so"))]));
+  // The local integration test compiles once in its own disposable
+  // worktree. Each run still verifies both hashes and independent builds.
+  if (args.local && process.env.LOCAL_RELEASE_BUILD) return readPair(process.env.LOCAL_RELEASE_BUILD);
+  const work = mkdtempSync(join(tmpdir(), "v3-build-"));
+  try {
+    git("worktree", "add", "-q", "--detach", work, commit);
+    // The example embeds its manifest directory. Keep it isolated even
+    // when the caller normally shares Cargo outputs across worktrees.
+    const r = spawnSync("cargo", ["run", "--release", "--locked", "--target-dir", join(work, "target"), "--example", "build"], {
+      cwd: join(work, "tests"), stdio: ["ignore", "pipe", "inherit"], encoding: "utf8",
+      env: { ...process.env, V3_CLUSTER: "devnet" },
+    });
+    if (r.status !== 0) throw new Error("the build failed");
+    process.stdout.write(r.stdout.split("\n").filter((l) => /v3|sha256/.test(l)).map((l) => "  " + l + "\n").join(""));
+    return readPair(join(work, "target", "deploy"));
+  } finally {
+    // Leave unexpected changes in place for inspection.
+    git("worktree", "remove", work);
+  }
 }
+const built = nativeBuild();
 const programs = [
   { name: "launchpad", id: v3.PROGRAM_ID, so: built["launchpad-v3"], root: "launchpad.rt" },
   { name: "pool", id: v3.POOL_PROGRAM_ID, so: built["pool-v3"], root: "pool.rt" },
 ];
+// Cross-check both independent builds before funding either upgrade.
+const publicExecution = !args.local && !dry;
+if (publicExecution && !(await onMain(commit))) throw new Error("GitHub doesn't show the release on main");
+const independent = await rebuildRelease(commit, publicExecution ? (async (url) => {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error("Public release source unavailable: " + r.status);
+  return r.text();
+}) : gitSources(commit));
 for (const p of programs) {
+  await checkBinary(release, p.name, p.so);
+  if (!independent.bytes[p.name].equals(p.so)) throw new Error(p.name + ": the native and WebAssembly builds disagree");
   if (!p.so.includes(Buffer.from(commit.slice(0, 40), "hex"))) throw new Error(`${p.name}: the build doesn't carry the commit`);
+  console.log(`${p.name}: native and WebAssembly builds match the release digest`);
 }
 
 step("4. the programs on chain");
+if (!args.local) {
+  const external = await verifyDependencies(conn, "devnet");
+  console.log(`Token Metadata, CPMM and tier 0 accounts match the tested fixtures at slot ${external.slot}.`);
+}
+const status = await deployment(conn);
+if (status.network !== expected) throw new Error("The RPC changed network during the build.");
+if (!status.metadata || !status.amm?.enabled) {
+  throw new Error("Check Token Metadata, the Raydium program, tier 0 and its creation fee account before upgrading.");
+}
+console.log(`Raydium tier 0 enabled, creation fee ${sol(status.amm.fee)}. Token Metadata available.`);
+if (E2E.length && E2E[0].allow < status.amm.fee + v3.CPMM_RENT_ALLOWANCE) {
+  throw new Error("The Raydium allowance cannot cover the current creation fee and rent allowance.");
+}
+const features = await loaderFeatures(conn);
+console.log(features.resize ? "Loader resizes during Upgrade (SIMD-0433)" : "Loader keeps pre-allocated capacity");
 const rent = async (n) => BigInt(await conn.getMinimumBalanceForRentExemption(n));
 for (const p of programs) {
   const [pdKey] = PublicKey.findProgramAddressSync([p.id.toBytes()], LOADER);
@@ -138,41 +192,37 @@ for (const p of programs) {
   }
   const room = pd.data.length - PROGRAMDATA_HEADER;
   const current = pd.data.subarray(PROGRAMDATA_HEADER);
-  const deployedLen = current.length - [...current].reverse().findIndex((b) => b !== 0);
   p.same = current.subarray(0, p.so.length).equals(p.so) && current.subarray(p.so.length).every((b) => b === 0);
-  p.extend = p.so.length > room ? Math.max(p.so.length - room, MIN_EXTEND) : 0;
-  p.extendCost = p.extend ? (await rent(pd.data.length + p.extend)) - BigInt(pd.lamports) : 0n;
-  if (p.extendCost < 0n) p.extendCost = 0n;
-  p.buffer = await rent(BUFFER_HEADER + p.so.length);
-  p.writes = Math.ceil(p.so.length / CHUNK);
-  p.fees = BigInt(2 * SIG_FEE + p.writes * SIG_FEE + (p.extend ? SIG_FEE : 0) + SIG_FEE);
-  console.log(`${p.name} ${p.id.toBase58()}: ${room} bytes of room, about ${deployedLen} in use; the build is ${p.so.length} bytes${p.same ? " (already deployed)" : ""}`);
+  if (!p.same) {
+    const known = RELEASES.filter((r) => !r.localOnly);
+    const checks = await Promise.all(known.map((r) => matches(current, r[p.name])));
+    if (!checks.some(Boolean)) throw new Error(`${p.name}: unexpected installed bytes, inspect the current deployment first`);
+  }
+  if (!p.same) Object.assign(p, await planUpgrade({ features, size: p.so.length, room, currentRent: BigInt(pd.lamports), rent }));
+  console.log(`${p.name} ${p.id.toBase58()}: ${room} bytes of room, the build is ${p.so.length} bytes${p.same ? " (already deployed)" : ""}`);
 }
 
 console.log(`Payer ${payer.toBase58()}`);
 step("5. cost");
-let held = 0n; // spent for good so far
-let peak = 0n;
-for (const p of programs.filter((p) => !p.same)) {
+const changes = programs.filter(p => !p.same);
+for (const p of changes) {
   console.log(`${p.name}:`);
-  console.log(`  buffer ${BUFFER_HEADER + p.so.length} bytes, rent ${sol(p.buffer)} (refunded at the upgrade)`);
-  console.log(`  ${p.writes} writes of ${CHUNK} bytes, ${p.writes + 2 + (p.extend ? 1 : 0)} transactions, fees ${sol(p.fees)}`);
-  console.log(p.extend ? `  extend the program data by ${p.extend} bytes: rent ${sol(p.extendCost)} (kept)` : "  no extension needed");
-  peak = [peak, held + p.buffer + p.extendCost + p.fees].reduce((a, b) => (a > b ? a : b));
-  held += p.extendCost + p.fees;
+  console.log(`  buffer ${BUFFER_HEADER + p.so.length} bytes, upfront buffer funding ${sol(p.buffer)}`);
+  console.log(`  ${p.writes} writes, ${p.writes + 2 + (p.extend ? 1 : 0)} transactions, fees ${sol(p.fees)}`);
+  console.log(`  separate extension ${p.extend} bytes, final capacity ${p.capacity} bytes, rent change ${sol(p.rentDelta)}`);
 }
 const e2eAllow = E2E.reduce((a, e) => a + e.allow, 0n);
 for (const e of E2E) console.log(`${e.name}: allowance ${sol(e.allow)} (an estimate; the run's actual spend is printed)`);
-const need = [peak, held + e2eAllow].reduce((a, b) => (a > b ? a : b)) + FLOOR;
+const { held, peak, need } = funding(changes, e2eAllow, FLOOR);
 const balance = BigInt(await conn.getBalance(payer));
-console.log(`upgrades: ${sol(held)} spent for good, ${sol(peak)} needed at the peak`);
+console.log(`upgrades: ${sol(held)} net, ${sol(peak)} needed at the peak`);
 console.log(`needed with the e2e allowance and the ${sol(FLOOR)} floor: ${sol(need)}; balance ${sol(balance)}`);
 if (balance < need) {
   console.log(`refusing: ${sol(need - balance)} short`);
   process.exit(1);
 }
 if (dry) {
-  console.log("\nDRY_RUN: nothing sent. Without DRY_RUN the steps above run in this order.");
+  console.log("\nDRY_RUN: nothing sent. Execution requires --execute and an explicit upgrade authority.");
   process.exit(0);
 }
 
@@ -187,7 +237,7 @@ try {
     const path = join(tmp, `${p.name}.so`);
     writeFileSync(path, p.so);
     const before = BigInt(await conn.getBalance(payer));
-    run("node", ["scripts/upgrade.mjs", p.id.toBase58(), path]);
+    run("node", ["scripts/upgrade.mjs", p.id.toBase58(), path, "--execute"]);
     console.log(`spent ${sol(before - BigInt(await conn.getBalance(payer)))}`);
   }
 } finally {
@@ -195,16 +245,13 @@ try {
 }
 
 step("7. the deployed bytes and the independent verifier");
-const { compilerAt, onMain, sourcesAt, verify } = await import("../verify_v3.js");
 for (const p of programs) {
   const [pdKey] = PublicKey.findProgramAddressSync([p.id.toBytes()], LOADER);
   const d = (await conn.getAccountInfo(pdKey, "confirmed")).data.subarray(PROGRAMDATA_HEADER);
   if (!d.subarray(0, p.so.length).equals(p.so) || d.subarray(p.so.length).some((b) => b !== 0)) throw new Error(`${p.name}: the deployed bytes aren't the build`);
   console.log(`${p.name}: all ${p.so.length} deployed bytes are the build's`);
 }
-if (!(await onMain(commit))) throw new Error("GitHub doesn't show the commit on main");
-const files = await sourcesAt(commit);
-const wasm = await compilerAt(commit);
+const { files, wasm } = independent;
 for (const p of programs) {
   const r = await verify(conn, p.id, p.root, files, wasm);
   if (!r.same) throw new Error(`${p.name}: the independent verifier says ${r.why}`);
@@ -215,8 +262,10 @@ for (const [i, e] of E2E.entries()) {
   step(`8.${i + 1} ${e.name}`);
   const before = BigInt(await conn.getBalance(payer));
   if (before - e.allow < FLOOR) throw new Error(`stopping: ${sol(before)} doesn't cover ${e.name} above the floor`);
-  run("node", [e.script, "--execute"], { STATE: "devnet_v3.json" });
-  console.log(`${e.name} spent ${sol(before - BigInt(await conn.getBalance(payer)))}`);
+  run("node", [e.script, "--execute"], { STATE: args.local ? process.env.STATE : "devnet_v3.json" });
+  const after = BigInt(await conn.getBalance(payer));
+  console.log(`${e.name} spent ${sol(before - after)}`);
+  if (after < FLOOR) throw new Error("The post-test balance is below the configured reserve.");
 }
-console.log(`\ndone: ${commit} on devnet, checked; balance ${sol(await conn.getBalance(payer))}`);
+console.log(`\ndone: ${commit} on ${network}, checked; balance ${sol(await conn.getBalance(payer))}`);
 console.log("Record the upgrade transactions and the new sizes in README.md.");

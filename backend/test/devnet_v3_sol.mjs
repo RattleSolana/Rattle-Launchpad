@@ -10,11 +10,11 @@
 // own SOL also pays network fees and rent, so the vault is what's checked.)
 // The raise is tiny, under 0.02 SOL, to spend little devnet SOL.
 //
-//   KEYPAIR=devnet-payer.json node test/devnet_v3_sol.mjs
+//   KEYPAIR=devnet-payer.json node test/devnet_v3_sol.mjs --execute
 //
 // Writes the config and the run's transactions to devnet_v3_sol.json.
 
-import { checkNetwork } from "../network.js";
+import { checkTestNetwork } from "../network.js";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -35,7 +35,7 @@ async function retryingFetch(url, init) {
   }
 }
 const conn = new Connection(process.env.RPC ?? "https://api.devnet.solana.com", { commitment: "confirmed", fetch: retryingFetch });
-await checkNetwork(conn);
+await checkTestNetwork(conn);
 const link = (sig) => `https://explorer.solana.com/tx/${sig}?cluster=devnet`;
 const links = [];
 

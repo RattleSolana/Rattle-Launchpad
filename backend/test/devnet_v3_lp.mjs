@@ -5,11 +5,11 @@
 // the LP for its share of the reserves, and claims the locked positions'
 // fees again. Every step is checked against launchpad_v3.js.
 //
-//   KEYPAIR=devnet-payer.json node test/devnet_v3_lp.mjs   (after test/devnet_v3_base.mjs)
+//   KEYPAIR=devnet-payer.json node test/devnet_v3_lp.mjs --execute   (after test/devnet_v3_base.mjs)
 //
 // Writes the run's transactions to devnet_v3_lp.json.
 
-import { checkNetwork } from "../network.js";
+import { checkTestNetwork } from "../network.js";
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -30,7 +30,7 @@ async function retryingFetch(url, init) {
   }
 }
 const conn = new Connection(process.env.RPC ?? "https://api.devnet.solana.com", { commitment: "confirmed", fetch: retryingFetch });
-await checkNetwork(conn);
+await checkTestNetwork(conn);
 const links = [];
 async function send(what, tx) {
   const sig = await sendAndConfirmTransaction(conn, tx, [payer], { commitment: "confirmed" });
