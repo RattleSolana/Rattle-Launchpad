@@ -862,6 +862,42 @@ fn launch_is_guarded() {
     env.send(&[ix], &[&creator, &curve]).unwrap();
 }
 
+/// The client and reference model check the u64 sum before clipping the
+/// last purchase to the raise target. Exercise both fee denominations.
+#[test]
+fn buy_budget_must_fit_before_the_final_fill_is_clamped() {
+    for base_fees in [true, false] {
+        let mut env = Env::new();
+        let mut params = cpmm_params(0, false);
+        params.fee_mode = FeeMode::Fixed;
+        params.fee_start_bps = 0;
+        params.fee_end_bps = 0;
+        params.dyn_max_bps = 0;
+        params.base_fees = base_fees;
+        let config = env.config(&params);
+        let creator = env.user();
+        let launch = env.launch(&config, &creator, params.metadata_policy);
+        let buyer = env.trader(&launch, 1 << 50);
+        let buy =
+            |env: &mut Env, amount| env.trade(&launch, Kind::BuyExactIn, &buyer, amount, 0, None);
+        buy(&mut env, 10_000_000).unwrap();
+        let before = env.curve(&launch);
+        assert!(before.reserve > 0 && before.state == 0);
+        let balance = env.amount(&buyer.quote);
+        let limit = u64::MAX - before.reserve;
+        expect_code(buy(&mut env, limit + 1), BAD_PARAMS, "reserve plus budget");
+        assert_eq!(env.curve(&launch), before);
+        assert_eq!(env.amount(&buyer.quote), balance);
+        buy(&mut env, limit).unwrap();
+        let after = env.curve(&launch);
+        assert_eq!(after.state, 1);
+        assert_eq!(
+            balance - env.amount(&buyer.quote),
+            after.reserve - before.reserve
+        );
+    }
+}
+
 /// Random trading against the model, then sell-out, graduation, vesting
 /// and the pool, all checked step by step.
 #[test]

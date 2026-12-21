@@ -353,8 +353,12 @@ export function quoteTrade(c, curve, kind, a, b, now, withReferral) {
   // Base-fee configs: a buy's fee comes out of the tokens the curve sells.
   const feeInBase = buy && c.baseFees;
   let s2, tokens, quote;
-  if (feeInBase && kind === KIND.buyExactIn) {
-    let target = reserve + a;
+  if (kind === KIND.buyExactIn) {
+    const budget = feeInBase ? a : (a * BPS) / (BPS + rt);
+    let target = reserve + budget;
+    // trade_core checks the sum before clamping the final fill. BigInt
+    // alone would accept an input the program rejects as BAD_PARAMS.
+    if (target > MAX_U64) return { error: 18 };
     if (target > c.threshold) target = c.threshold;
     s2 = maxSold(c, target);
     tokens = s2 - sold;
@@ -363,13 +367,6 @@ export function quoteTrade(c, curve, kind, a, b, now, withReferral) {
     const gross = ceilDiv(a * BPS, BPS - rt);
     if (gross > c.saleAmount - sold) return { error: 14 };
     s2 = sold + gross; tokens = gross; quote = q(c, s2) - reserve;
-  } else if (kind === KIND.buyExactIn) {
-    const budget = (a * BPS) / (BPS + rt);
-    let target = reserve + budget;
-    if (target > c.threshold) target = c.threshold;
-    s2 = maxSold(c, target);
-    tokens = s2 - sold;
-    quote = q(c, s2) - reserve;
   } else if (kind === KIND.buyExactOut) {
     if (a > c.saleAmount - sold) return { error: 14 };
     s2 = sold + a; tokens = a; quote = q(c, s2) - reserve;

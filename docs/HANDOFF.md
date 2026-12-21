@@ -39,6 +39,7 @@ tests/fetch-fixtures.sh
 (cd tests && cargo test --release --locked)
 (cd tests && cargo run --release --locked --example build)
 (cd backend && npm ci --ignore-scripts && npm test)
+(cd backend && npm run verify:quotes)
 (cd backend && npm run verify:fixtures -- --live)
 (cd backend && npm run e2e:release)
 ```
@@ -77,8 +78,8 @@ V3_CASES=1000000 cargo test --release --locked --test v3_model
 V3_VM_CASES=10000 cargo test --release --locked --test v3_vm
 ```
 
-CI checks Clippy, the Rust and Node suites and Rattle proofs on main
-and pull requests. The
+CI checks Clippy, the Rust and Node suites, client quotes against the
+Rust model and Rattle proofs on main and pull requests. The
 [validator workflow](../.github/workflows/e2e-local.yml) runs on main
 and on manual dispatch. It exercises the backend and CLI with local wallets.
 

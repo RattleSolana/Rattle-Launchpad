@@ -110,8 +110,26 @@ a quick run. The counts apply per parameterized test.
 ```sh
 tests/fetch-fixtures.sh
 (cd tests && V3_CASES=1000000 V3_VM_CASES=10000 cargo test --release --locked)
-(cd backend && npm ci --ignore-scripts && npm test && npm run e2e:release)
+(cd backend && npm ci --ignore-scripts && npm test)
+(cd backend && QUOTE_CASES=100000 npm run verify:quotes)
+(cd backend && npm run e2e:release)
 ```
+
+The [quote comparison](../backend/test/quote_parity.mjs) streams
+[seeded vectors](../tests/examples/quote_vectors.rs) from the independent
+Rust model used in the VM tests. The default is 2,500 configurations with
+16 quotes each. Each one checks exact input and exact output in both
+directions, including minimum amounts, slippage limits and the largest
+unsigned 64-bit input. The client must agree on amounts, fee shares,
+new sold totals and rejection codes. The run also checks segment offsets,
+prices, rates, the minimum stake, vesting and graduation allocations.
+These are synthetic pricing snapshots. They do not simulate wallet
+balances or execute those individual quotes in the VM.
+
+The VM and client suites separately exercise a buy at the reserve limit.
+With zero fees the largest accepted budget is `u64::MAX − reserve`.
+One unit more must be refused before the budget is clamped to the
+remaining raise. The accepted fill spends only the remaining raise.
 
 The local validator rehearsal uses temporary signers. It starts on the
 previous program pair, checks the funding refusal, upgrades both images,

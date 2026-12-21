@@ -65,6 +65,20 @@ test("config preview and wire data agree on locked Raydium LP and the entire sup
   assert.throws(() => requireRaydium({ graduateCpmm: false }), /Raydium/);
 });
 
+test("a buy checks its u64 reserve sum before clamping to the remaining sale", () => {
+  for (const baseFees of [false, true]) {
+    const raw = { ...terms(), baseFees, feeMode: "0", feeStartBps: "0", feeEndBps: "0" };
+    const { summary } = configPlan(raw, payer, 12n);
+    const c = { ...summary.terms, ...lp.checkConfig(summary.terms) };
+    const sold = c.saleAmount / 2n;
+    const curve = { state: 0, sold, reserve: lp.q(c, sold), launchSlot: 0n };
+    const quote = amount => lp.quoteTrade(c, curve, lp.KIND.buyExactIn, amount, 0n, 0n, false);
+    const allowed = lp.MAX_U64 - curve.reserve;
+    assert.equal(quote(allowed).newSold, c.saleAmount);
+    assert.deepEqual(quote(allowed + 1n), { error: 18 });
+  }
+});
+
 test("launch validates UTF-8 and sets an exact output floor on the atomic first buy", async () => {
   lp.validateMetadata({ ...meta, name: "é".repeat(16), symbol: "é".repeat(5) });
   for (const invalid of [{ name: "é".repeat(17) }, { symbol: "é".repeat(6) }, { name: " " }, { uri: "u".repeat(201) }]) {

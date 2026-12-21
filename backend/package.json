@@ -14,6 +14,7 @@
     "e2e:legacy": "REHEARSE_UPGRADE=1 LEGACY_LOADER=1 bash test/local_v3.sh",
     "e2e:release": "REHEARSE_DEPLOY=1 REHEARSE_UPGRADE=1 bash test/local_v3.sh",
     "verify:proofs": "node scripts/check-proofs.mjs",
+    "verify:quotes": "node test/quote_parity.mjs",
     "verify:fixtures": "node scripts/check-fixtures.mjs",
     "test": "node test/priority_v3.mjs && node --test test/*.test.mjs",
     "devnet:check": "DRY_RUN=1 node scripts/devnet_v3_upgrade.mjs",

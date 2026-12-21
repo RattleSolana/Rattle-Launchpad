@@ -57,6 +57,11 @@ jobs:
           echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
       - name: Fetch the Token Metadata and Raydium fixtures
         run: tests/fetch-fixtures.sh
+      - name: Install Clippy for the pinned Rust toolchain
+        working-directory: tests
+        run: |
+          rustup component add clippy
+          cargo clippy --version
       - name: Check the reference model and VM harness
         working-directory: tests
         run: cargo clippy --release --locked --all-targets --all-features -- -D warnings
@@ -66,6 +71,12 @@ jobs:
           V3_CASES: "100000"
           V3_VM_CASES: "400"
         run: cargo test --release --locked
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Compare backend quotes with the VM reference model
+        working-directory: backend
+        run: npm ci --ignore-scripts && npm run verify:quotes
 
   backend:
     name: Launchpad operator and backend client
