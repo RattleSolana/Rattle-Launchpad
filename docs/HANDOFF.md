@@ -80,6 +80,19 @@ V3_CASES=1000000 cargo test --release --locked --test v3_model
 V3_VM_CASES=10000 cargo test --release --locked --test v3_vm
 ```
 
+To find checks that no test exercises, run the sweep from the repository
+root. It deletes one check at a time in a temporary copy and runs the VM
+suites. Each job builds its own copy. Allow 1 GB of disk per job.
+
+```sh
+python3 tests/check_sweep.py --out sweep.tsv --jobs 4
+```
+
+`MISSED` means that only the release hash test noticed. The check is still
+in the program. Solana or a later check may refuse the same input, so
+read each result before adding a test. Test additions leave the frozen
+programs unchanged.
+
 CI checks Clippy, the Rust and Node suites, client quotes against the
 Rust model and Rattle proofs on main and pull requests. The
 [validator workflow](../.github/workflows/e2e-local.yml) runs on main

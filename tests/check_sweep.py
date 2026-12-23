@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Delete each program check in turn and see whether a test notices.
+
+A check is an `if ... {` line followed by `return ERROR;`. The condition is
+replaced with `false` in a temporary copy and the VM tests run against it.
+The repository itself is never changed. Fetch the fixtures first.
+
+  python3 tests/check_sweep.py --out sweep.tsv --jobs 4
+  python3 tests/check_sweep.py --out one.tsv --only launchpad.rt:257
+
+CAUGHT   a behaviour test failed without the check
+MISSED   only the frozen-release hash test failed
+SKIP     the condition spans several lines: test it by hand
+INVALID  the run did not finish: build error, full disk or timeout
+
+MISSED does not mean exploitable. Solana, a called program or a later check
+may refuse the same input. Read each one before writing its test.
+"""
+
+import argparse
+import os
+import pathlib
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+FILES = ["launchpad.rt", "pool.rt", "cpi.rt"]
+SUITES = ["v3_vm", "v3_mainnet"]
+# Compares release bytes, so it fails on any source change.
+HASH_TEST = "devnet_vm_uses_the_frozen_release"
+RETURN = re.compile(r"^\s*return [A-Z_]+;\s*$")
+CONDITION = re.compile(r"^(\s*(?:\} else )?)if .* \{\s*$")
+
+
+def find_checks():
+    for name in FILES:
+        lines = (ROOT / "programs/v3" / name).read_text().splitlines()
+        for i, line in enumerate(lines):
+            if RETURN.match(line):
+                yield name, i + 1, line.strip(), bool(CONDITION.match(lines[i - 1]))
+
+
+def run_tests(repo, target, timeout):
+    """The names of failed tests, or None if a suite did not finish."""
+    cmd = ["cargo", "test", "--release", "--locked", "--no-fail-fast"]
+    for suite in SUITES:
+        cmd += ["--test", suite]
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target))
+    try:
+        out = subprocess.run(
+            cmd, cwd=repo / "tests", env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            errors="replace", timeout=timeout,
+        ).stdout
+    except subprocess.TimeoutExpired:
+        return None
+    if len(re.findall(r"^test result:", out, re.M)) != len(SUITES):
+        return None
+    return re.findall(r"^test (\S+) .*FAILED$", out, re.M)
+
+
+def main():
+    p = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--out", required=True, help="results file, tab separated")
+    p.add_argument("--jobs", type=int, default=1, help="copies to run in parallel")
+    p.add_argument("--only", action="append", metavar="FILE:LINE",
+                   help="the line of the return; repeatable")
+    p.add_argument("--timeout", type=int, default=1200, help="seconds per run")
+    args = p.parse_args()
+
+    checks = list(find_checks())
+    if args.only:
+        wanted = set(args.only)
+        checks = [c for c in checks if f"{c[0]}:{c[1]}" in wanted]
+        missing = wanted - {f"{c[0]}:{c[1]}" for c in checks}
+        if missing:
+            p.error("no check at " + ", ".join(sorted(missing)))
+    todo = queue.Queue()
+    for check in checks:
+        todo.put(check)
+    results, errors, lock = {}, [], threading.Lock()
+
+    def worker(tmp):
+        try:
+            repo, target = tmp / "repo", tmp / "target"
+            shutil.copytree(ROOT, repo, ignore=shutil.ignore_patterns("target", "node_modules"))
+            baseline = run_tests(repo, target, args.timeout)
+            if baseline != []:
+                raise RuntimeError(f"the unchanged programs do not pass: {baseline}")
+            while not errors:
+                try:
+                    name, line, code, simple = todo.get_nowait()
+                except queue.Empty:
+                    return
+                failed = []
+                if not simple:
+                    status = "SKIP"
+                else:
+                    path = repo / "programs/v3" / name
+                    original = path.read_text()
+                    lines = original.splitlines(keepends=True)
+                    lines[line - 2] = CONDITION.sub(
+                        r"\1if false {", lines[line - 2].rstrip("\n")) + "\n"
+                    path.write_text("".join(lines))
+                    try:
+                        found = run_tests(repo, target, args.timeout)
+                    finally:
+                        path.write_text(original)
+                    # Without the hash failure the change never took effect.
+                    if found is None or HASH_TEST not in found:
+                        status = "INVALID"
+                    else:
+                        failed = [t for t in found if t != HASH_TEST]
+                        status = "CAUGHT" if failed else "MISSED"
+                with lock:
+                    results[name, line] = (status, code, " ".join(failed))
+                    print(f"{len(results)}/{len(checks)} {name}:{line} {status}", flush=True)
+        except Exception as e:  # stop every worker, then report
+            errors.append(e)
+
+    with tempfile.TemporaryDirectory(prefix="check-sweep-") as tmp:
+        threads = []
+        for j in range(max(1, min(args.jobs, len(checks)))):
+            d = pathlib.Path(tmp) / str(j)
+            d.mkdir()
+            threads.append(threading.Thread(target=worker, args=(d,)))
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+    with open(args.out, "w") as f:
+        for (name, line), row in sorted(results.items()):
+            f.write("\t".join([name, str(line), *row]) + "\n")
+    counts = {}
+    for status, _, _ in results.values():
+        counts[status] = counts.get(status, 0) + 1
+    print(", ".join(f"{k} {v}" for k, v in sorted(counts.items())))
+    if errors:
+        sys.exit(f"stopped: {errors[0]}")
+    if "INVALID" in counts:
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
