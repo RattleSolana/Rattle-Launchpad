@@ -1462,6 +1462,70 @@ fn claims_and_vesting_refuse_every_substitution() {
     matrix(&mut env, &ix, &alt, &[&recipient], &[3], "claim_platform_fees");
 }
 
+/// Claims pay into any token account of the right mint, so the claimer's
+/// signature is all that stops a stranger from naming the real owner and
+/// taking the money. Mallory names `owner` without their signature, pays
+/// for the transaction and asks for the money in their own account. The
+/// same claim then succeeds once the owner signs, so nothing else about it
+/// was wrong.
+fn claim_needs_its_owners_signature(env: &mut Env, claim: &Instruction, owner: &Keypair, mint: &Address, what: &str) {
+    let mallory = env.user();
+    let loot = env.token_account(mint, &mallory.pubkey(), 0);
+    let mut theft = claim.clone();
+    assert_eq!(theft.accounts[2].pubkey, owner.pubkey(), "{what}: the claimer");
+    theft.accounts[2].is_signer = false;
+    theft.accounts[3].pubkey = loot;
+    let (curve, vault) = (claim.accounts[0].pubkey, claim.accounts[4].pubkey);
+    let (books, held) = (env.data(&curve), env.amount(&vault));
+    expect_code(env.send(&[theft.clone()], &[&mallory]), NOT_SIGNER, &format!("{what}: the owner didn't sign"));
+    assert_eq!(env.amount(&vault), held, "{what}: the vault");
+    assert_eq!(env.amount(&loot), 0, "{what}: the attacker's account");
+    assert_eq!(env.data(&curve), books, "{what}: the books");
+    theft.accounts[2].is_signer = true;
+    env.send(&[theft], &[&mallory, owner]).unwrap_or_else(|e| panic!("{what}: signed by the owner: {e}"));
+    let paid = env.amount(&loot);
+    assert!(paid > 0, "{what}: there was something to take");
+    assert_eq!(env.amount(&vault), held - paid, "{what}: paid from the vault");
+}
+
+#[test]
+fn quote_fee_claims_need_the_owners_signature() {
+    let mut env = Env::new();
+    let (l, _, creator, _, _) = two_launches(&mut env);
+    let (q, recipient) = (env.quote_mint, env.recipient.insecure_clone());
+    for (tag, owner, what) in [(6, &creator, "claim_creator_fees"), (7, &recipient, "claim_platform_fees")] {
+        let to = env.token_account(&q, &owner.pubkey(), 0);
+        let claim = env.claim_ix(&l, tag, &owner.pubkey(), &to);
+        claim_needs_its_owners_signature(&mut env, &claim, owner, &q, what);
+    }
+}
+
+#[test]
+fn base_fee_claims_need_the_owners_signature() {
+    let mut env = Env::new();
+    let (l, _, creator, _, _) = two_base_fee_launches(&mut env);
+    let recipient = env.recipient.insecure_clone();
+    for (tag, owner, what) in [(10, &creator, "claim_creator_base_fees"), (11, &recipient, "claim_platform_base_fees")] {
+        let to = env.token_account(&l.mint, &owner.pubkey(), 0);
+        let claim = env.base_claim_ix(&l, tag, &owner.pubkey(), &to);
+        claim_needs_its_owners_signature(&mut env, &claim, owner, &l.mint, what);
+    }
+}
+
+#[test]
+fn vesting_claims_need_the_creators_signature() {
+    let mut env = Env::new();
+    let (l, _, creator, t, _) = two_launches(&mut env);
+    sell_out(&mut env, &l, &t);
+    let payer = env.user();
+    let left = env.token_account(&l.mint, &env.leftover.pubkey(), 0);
+    env.send(&[env.graduate_ix(&l, &payer.pubkey(), &left)], &[&payer]).unwrap();
+    env.warp(10_000);
+    let to = env.token_account(&l.mint, &creator.pubkey(), 0);
+    let claim = env.vest_ix(&l, &creator.pubkey(), &to);
+    claim_needs_its_owners_signature(&mut env, &claim, &creator, &l.mint, "claim_vesting");
+}
+
 /// Sells out `l` with trader `t`.
 fn sell_out(env: &mut Env, l: &Launch, t: &Trader) {
     let rest = Config::new(simple_params()).unwrap().sale_amount - env.curve(l).sold;
