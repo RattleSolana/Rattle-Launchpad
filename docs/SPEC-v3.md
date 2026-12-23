@@ -208,16 +208,22 @@ The rate on a trade at slot `t`, launched at `t0`, `e = t − t0`:
   dynamic part is `min(dyn_max, ⌊vol' · dyn_factor / 10,000⌋)`.
 * rate = base + dynamic (≤ 7,000).
 
-After a trade, `vol = min(vol' + move, 10^6)`, and `vol_slot` moves
-forward by the whole half-lives `vol'` has lost, or to `t` when `vol'` is
-0. The part of a half-life not yet counted is kept, so frequent trades
-can't stop the volatility from falling. `move` is the change in marginal
+After a trade, `vol = min(vol' + move, 10^6)`. If `move ≥ vol'`,
+`vol_slot = t`: the new move gets a whole half-life. Otherwise `vol_slot`
+moves forward only by the whole half-lives already lost, so small trades,
+however frequent, can't stop the volatility from falling; a move smaller
+than the volatility left may then have its first halving early. `move` is the change in marginal
 price in bps, `|p(s') − p(s)| · 10,000 / p(s)` rounded down and at most
 10^6, with `p(s) = vq[i] · vt[i] / (vt[i] − o)^2` in the segment of `s`.
 The program holds `p` as a 64-bit fraction with an exponent, never as a
 rounded integer, so `move` is within 1 bps of the exact value at every
 price a config allows. A trade that moves the price by less than 1 bps
 records nothing.
+
+Segments need not join up in price. Where they don't, a tiny trade across
+the boundary records the whole jump, so while `s` is next to one anyone
+can cheaply raise the dynamic fee, up to `dyn_max`. A config with a
+dynamic fee should price each segment to start where the last one ends.
 
 *Not in the release `2136b11`*, which sets `vol_slot = t` after every
 trade and takes `p` as an integer scaled by 2^16.

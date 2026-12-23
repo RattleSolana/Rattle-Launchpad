@@ -1,0 +1,28 @@
+//! Runs the launchpad's own `price_move` and `update_vol` on a config and a
+//! curve the test writes, side by side in one account. Tests only: it
+//! reaches prices and clocks no launch in the tests comes near.
+//! Data: from, to, now. The move is written over the config's first word.
+
+mod cpi;
+mod state;
+mod curve;
+
+use sol::*;
+use crate::cpi::*;
+use crate::state::*;
+use crate::curve::*;
+
+#[entrypoint]
+fn entrypoint(input: u64) -> u64 {
+    if !accounts_ok(input, 1) {
+        return 100;
+    }
+    let c = account(input, 0) + ACC_DATA;
+    let d = c + CONFIG_SIZE;
+    let data = ix_data_at(input);
+    let from = load_u64(data);
+    let to = load_u64(data + 8);
+    store_u64(c, price_move(price(c, from), price(c, to)));
+    update_vol(c, d, from, to, load_u64(data + 16));
+    0
+}

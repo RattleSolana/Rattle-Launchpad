@@ -316,18 +316,86 @@ fn accrued(vest_amount: u64, vest_cliff: u64, vest_duration: u64, e: u64) -> u64
     }
 }
 
-/// Marginal price scaled by 65,536, capped at the largest u64.
-fn marginal(vq: u64, vt: u64, o: u64) -> u64
-    requires valid { 1 <= vq && vq <= 2 ^ 48 && o < vt && vt <= 2 ^ 60 }
-    ensures floor { result * (vt - o) * (vt - o) <= vq * vt * 65536 }
-    ensures saturation { result == u64::MAX || (result + 1) * (vt - o) * (vt - o) > vq * vt * 65536 }
+/// One division in curve::price. p has its top bit set, so the quotient
+/// keeps at least 67 bits and can be normalized again.
+fn price_step(p: u128, left: u64) -> u128
+    requires valid { p >= 2 ^ 127 && 1 <= left && left <= 2 ^ 60 }
+    ensures precise { result >= 2 ^ 67 }
+    ensures floor { result * left <= p }
+    ensures maximal { (result + 1) * left > p }
 {
-    let left = (vt - o) as u128;
-    let p = vq as u128 * vt as u128 * 65_536 / (left * left);
-    if p > u64::MAX as u128 {
-        u64::MAX
+    p / left as u128
+}
+
+/// The product curve::price starts from is never zero and never overflows.
+fn price_product(vq: u64, vt: u64) -> u128
+    requires valid { 1 <= vq && vq <= 2 ^ 48 && 1 <= vt && vt <= 2 ^ 60 }
+    ensures positive { result >= 1 }
+    ensures exact { result == vq * vt && result <= 2 ^ 108 }
+{
+    vq as u128 * vt as u128
+}
+
+/// curve::price_move when the exponent rises by j = 0..8. scale is 2^j and
+/// m, n are the two fractions. The cap applies after this value.
+fn move_up(m: u64, n: u64, scale: u64) -> u128
+    requires valid { m >= 2 ^ 63 && n >= 2 ^ 63 && 1 <= scale && scale <= 256 }
+    ensures floor_rise { n * scale >= m → result * m <= (n * scale - m) * BPS }
+    ensures maximal_rise { n * scale >= m → (result + 1) * m > (n * scale - m) * BPS }
+    ensures floor_fall { n * scale < m → result * m <= (m - n * scale) * BPS }
+    ensures maximal_fall { n * scale < m → (result + 1) * m > (m - n * scale) * BPS }
+{
+    let m = m as u128;
+    let from = m * 10_000;
+    let to = n as u128 * 10_000 * scale as u128;
+    let diff = if to > from { to - from } else { from - to };
+    diff / m
+}
+
+/// At 2^9 the ratio alone puts the move over the cap, and a larger scale
+/// only raises it: the early return.
+fn move_is_capped(m: u64, n: u64, scale: u64) -> bool
+    requires valid { m >= 2 ^ 63 && n >= 2 ^ 63 && scale == 512 }
+    ensures over { result }
+{
+    (n as u128 * scale as u128 - m as u128) * 10_000 >= m as u128 * 1_000_000
+}
+
+/// A fall in the exponent. to is the later price's shifted fraction times
+/// 10,000, at most half of from's range: the move never passes 10,000 bps.
+fn move_down(m: u64, to: u128) -> u128
+    requires valid { m >= 2 ^ 63 && to <= m * BPS }
+    ensures bounded { result <= BPS }
+    ensures floor { result * m <= m * BPS - to }
+{
+    let m = m as u128;
+    let from = m * 10_000;
+    let diff = from - to;
+    diff / m
+}
+
+/// The volatility clock after a move smaller than the volatility left (a
+/// larger one sets it to now). since is the time
+/// from vol_slot to now, so the next clock is now - since % half_life.
+fn clock(now: u64, vol_slot: u64, half_life: u64) -> u64
+    requires valid { vol_slot <= now && half_life > 0 }
+    ensures forward { vol_slot <= result && result <= now }
+    ensures keeps_less_than_one { now - result < half_life }
+    ensures unchanged { now - vol_slot < half_life → result == vol_slot }
+{
+    now - (now - vol_slot) % half_life
+}
+
+/// The stored volatility stays at most 1,000,000.
+fn next_vol(decayed: u64, moved: u64) -> u64
+    requires valid { decayed <= 1000000 && moved <= 1000000 }
+    ensures bounded { result <= 1000000 && result >= decayed && result >= moved }
+{
+    let vol = decayed + moved;
+    if vol > 1_000_000 {
+        1_000_000
     } else {
-        p as u64
+        vol
     }
 }
 

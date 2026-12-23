@@ -1030,6 +1030,100 @@ fn price_moves_are_within_one_bps_of_exact() {
     assert!(up > 1_000 && down > 1_000 && capped > 10, "{up} up, {down} down, {capped} capped");
 }
 
+/// The compiled `price`, `price_move` and `update_vol` against the model on
+/// the widest prices and clocks, which no random launch comes near.
+#[test]
+fn the_compiled_fee_matches_the_model_at_the_extremes() {
+    let mut env = Env::new();
+    let id = Address::new_unique();
+    env.svm.add_program(id, &compile_stand_in("fee_probe.rt", include_str!("../src/fee_probe.rt"))).unwrap();
+    let payer = env.user();
+    let mut rng = Rng(0x7633_0e11);
+    let edge = |rng: &mut Rng, max: u64| match rng.below(4) {
+        0 => max,
+        1 => 1,
+        2 => rng.range(1, max),
+        _ => rng.wide(max),
+    };
+    let (mut capped, mut down, mut kept, mut restarted) = (0, 0, 0, 0);
+    for case in 0..4_000 {
+        let mut c = Config::new(dynamic_params(simple_params().segments)).unwrap();
+        c.p.dyn_half_life = [1, 20, u64::MAX, rng.range(1, 1 << 40)][rng.below(4) as usize];
+        c.seg.clear();
+        let mut end = 0;
+        for _ in 0..rng.range(1, 3) {
+            let vt = edge(&mut rng, (1 << 60) - 1) + 1;
+            // Often sold down to the last token of the virtual reserve.
+            let len = if rng.below(2) == 0 { vt - 1 } else { rng.range(1, vt - 1) };
+            end += len;
+            c.seg.push(model::Segment { end, vq: edge(&mut rng, 1 << 48), vt, q0: 0 });
+        }
+        let at = |rng: &mut Rng| match rng.below(4) {
+            0 => 0,
+            1 => end,
+            2 => c.seg[rng.below(c.seg.len() as u64) as usize].end,
+            _ => rng.range(0, end),
+        };
+        let from = at(&mut rng);
+        let to = if rng.below(4) == 0 { from.saturating_add(rng.below(3)).min(end) } else { at(&mut rng) };
+        let now = if rng.below(4) == 0 { u64::MAX } else { rng.range(1, 1 << 50) };
+        let since = [0, 1, rng.below(now), (c.p.dyn_half_life - 1).min(now)][rng.below(4) as usize];
+        let old = model::Curve { vol: [0, 1, 999_999, 1_000_000, rng.below(1_000_001)][rng.below(5) as usize], vol_slot: now - since, ..Default::default() };
+        let mut want = old;
+        want.record_move(&c, from, to, now);
+
+        let mut data = vec![0u8; 856 + 384];
+        let mut put = |at: usize, v: u64| data[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        put(296, c.p.dyn_max_bps);
+        put(304, c.p.dyn_factor);
+        put(312, c.p.dyn_half_life);
+        put(336, c.seg.len() as u64);
+        for (i, s) in c.seg.iter().enumerate() {
+            put(344 + 32 * i, s.end);
+            put(352 + 32 * i, s.vq);
+            put(360 + 32 * i, s.vt);
+        }
+        put(856 + 184, old.vol);
+        put(856 + 192, old.vol_slot);
+        let key = Address::new_unique();
+        env.svm.set_account(key, Account { lamports: SOL, data, owner: id, executable: false, rent_epoch: 0 }).unwrap();
+        let probe = ix(id, [from, to, now].iter().flat_map(|v| v.to_le_bytes()).collect(), vec![AccountMeta::new(key, false)]);
+        env.send(&[probe], &[&payer]).unwrap_or_else(|e| panic!("case {case} {:?} {from} to {to}: {e}", c.seg));
+        let got = env.data(&key);
+        assert_eq!((u64_at(&got, 856 + 184), u64_at(&got, 856 + 192)), (want.vol, want.vol_slot), "case {case}: {:?} {from} to {to} at {now}, {old:?}", c.seg);
+        let moved = c.price_move(from, to);
+        assert_eq!(u64_at(&got, 0), moved, "case {case}: the move");
+        capped += (moved == 1_000_000) as u32;
+        down += (moved > 0 && to < from) as u32;
+        if want.vol_slot == now { restarted += 1 } else { kept += 1 }
+    }
+    assert!(capped > 200 && down > 200 && kept > 200 && restarted > 200, "{capped} capped, {down} down, {kept} kept, {restarted} restarted");
+}
+
+/// A small trade beforehand can't make a large move's volatility halve
+/// early: a move larger than what's left starts a half-life of its own.
+#[test]
+fn a_large_move_gets_a_whole_half_life() {
+    let p = dynamic_params(vec![(400_000_000_000, 20_000_000_000, 1_000_000_000_000), (700_000_000_000, 60_000_000_000, 1_200_000_000_000)]);
+    let mut env = Env::new();
+    let config = env.config(&p);
+    let creator = env.user();
+    let l = env.launch(&config, &creator, 0);
+    let t = env.trader(&l, 1 << 50);
+    env.warp(1_000);
+    env.trade(&l, Kind::BuyExactIn, &t, 1_100_000, 0, None).unwrap();
+    assert_eq!(env.curve(&l).vol, 1);
+    env.warp(19);
+    env.trade(&l, Kind::BuyExactIn, &t, 3_000_000_000, 0, None).unwrap();
+    let big = env.curve(&l);
+    assert!(big.vol > 3_000 && big.vol_slot == env.slot());
+    // One a little smaller than what's left keeps the clock.
+    env.warp(19);
+    env.trade(&l, Kind::BuyExactIn, &t, 1_000_000_000, 0, None).unwrap();
+    let next = env.curve(&l);
+    assert!(next.vol > big.vol && next.vol_slot == big.vol_slot);
+}
+
 /// A config with only a dynamic fee over a 1% base, on the given segments.
 fn dynamic_params(segments: Vec<(u64, u64, u64)>) -> ConfigParams {
     let mut p = ConfigParams {
@@ -2163,7 +2257,12 @@ fn faulty_token(frozen: &Address) -> Vec<u8> {
 
 /// Compiles a stand-in program from tests/src.
 fn compile_stand_in(name: &str, src: &str) -> Vec<u8> {
-    let mut read = |name: &str| (name == "cpi.rt").then(|| include_str!("../../programs/v3/cpi.rt").to_string());
+    let mut read = |name: &str| match name {
+        "cpi.rt" => Some(include_str!("../../programs/v3/cpi.rt").to_string()),
+        "curve.rt" => Some(include_str!("../../programs/v3/curve.rt").to_string()),
+        "state.rt" => Some(include_str!("../../programs/v3/state.rt").to_string()),
+        _ => None,
+    };
     let out = rattlec::compile_files(name, src, &mut read, rattlec::Options::default()).unwrap_or_else(|e| panic!("{}", e.render()));
     rattlec::elf::write(&out)
 }

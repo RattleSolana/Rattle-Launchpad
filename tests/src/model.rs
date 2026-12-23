@@ -470,6 +470,21 @@ impl Curve {
         self.vol >> halvings
     }
 
+    /// The volatility and its clock after a trade at `now` moves the curve
+    /// from `from` to `to` tokens sold.
+    pub fn record_move(&mut self, c: &Config, from: u64, to: u64, now: u64) {
+        if c.p.dyn_max_bps == 0 {
+            return;
+        }
+        // A move as large as what's left restarts the clock; else it keeps
+        // the part of a half-life not yet counted.
+        let vol = self.decayed_vol(c, now);
+        let moved = c.price_move(from, to);
+        let since = if moved >= vol { 0 } else { (now - self.vol_slot) % c.p.dyn_half_life };
+        self.vol = (vol + moved).min(1_000_000);
+        self.vol_slot = now - since;
+    }
+
     /// The fee rate on a trade at `now`.
     pub fn rate(&self, c: &Config, now: u64) -> u64 {
         let base = c.base_rate(now - self.launch_slot);
@@ -570,14 +585,7 @@ impl Curve {
                 self.platform_base_fees,
             )
         };
-        // Volatility.
-        if c.p.dyn_max_bps > 0 {
-            // The clock keeps the part of a half-life not yet counted.
-            let vol = self.decayed_vol(c, now);
-            let since = if vol == 0 { 0 } else { (now - self.vol_slot) % c.p.dyn_half_life };
-            self.vol = (vol + c.price_move(self.sold, new_sold)).min(1_000_000);
-            self.vol_slot = now - since;
-        }
+        self.record_move(c, self.sold, new_sold, now);
         self.sold = new_sold;
         self.reserve = c.q(new_sold);
         self.creator_fees = creator_fees;
