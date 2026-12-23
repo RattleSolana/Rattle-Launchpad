@@ -2,7 +2,7 @@
 
 `tests/check_sweep.py` deletes each check in the v3 programs in turn and
 sees whether a behaviour test notices. This records the result for the
-programs at `2136b11`: 390 checks, of which 383 are noticed by the script
+programs at `1dcb938`: 390 checks, of which 383 are noticed by the script
 or by hand and 7 are not. A noticed check has a test; it is not thereby
 proved right or sufficient.
 
