@@ -93,6 +93,9 @@ in the program. Solana or a later check may refuse the same input, so
 read each result before adding a test. Test additions leave the frozen
 programs unchanged.
 
+[CHECK-SWEEP.md](CHECK-SWEEP.md) has the last result and the reason for
+each check no test notices.
+
 CI checks Clippy, the Rust and Node suites, client quotes against the
 Rust model and Rattle proofs on main and pull requests. The
 [validator workflow](../.github/workflows/e2e-local.yml) runs on main
