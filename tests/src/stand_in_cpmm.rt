@@ -1,0 +1,41 @@
+//! A stand-in for Raydium's CPMM that only takes the pool's two amounts, as
+//! `initialize_v2` does, and creates nothing. Tests only: with it, one
+//! balance at a time can be left wrong, to reach the launchpad's checks
+//! after the call, which the real program never lets fail.
+
+mod cpi;
+
+use sol::*;
+use cpi::*;
+
+#[entrypoint]
+fn entrypoint(input: u64) -> u64 {
+    // The token program is named three times: not an error here.
+    let mut token: u64 = 0;
+    let mut at = input + 8;
+    let mut i: u64 = 0;
+    while i < 15 {
+        if load_u8(at) != 0xff {
+            return 100;
+        }
+        store_u32(at + ACC_ORIGINAL_LEN, load_u64(at + ACC_DATA_LEN) as u32);
+        token = at;
+        at = next_account(at);
+        i += 1;
+    }
+    // Then four accounts: two duplicates (8 bytes each) and two more.
+    at += 16;
+    i = 0;
+    while i < 2 {
+        store_u32(at + ACC_ORIGINAL_LEN, load_u64(at + ACC_DATA_LEN) as u32);
+        at = next_account(at);
+        i += 1;
+    }
+    let data = at + 8;
+    let creator = account(input, 0);
+    let e = token_transfer(token, account(input, 7), account(input, 10), creator, load_u64(data + 8), 0);
+    if e != 0 {
+        return e;
+    }
+    token_transfer(token, account(input, 8), account(input, 11), creator, load_u64(data + 16), 0)
+}

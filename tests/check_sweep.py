@@ -10,7 +10,7 @@ The repository itself is never changed. Fetch the fixtures first.
 
 CAUGHT   a behaviour test failed without the check
 MISSED   only the frozen-release hash test failed
-SKIP     the condition spans several lines: test it by hand
+SKIP     no condition right above the return: test it by hand
 INVALID  the run did not finish: build error, full disk or timeout
 
 MISSED does not mean exploitable. Solana, a called program or a later check
@@ -34,7 +34,7 @@ SUITES = ["v3_vm", "v3_mainnet"]
 # Compares release bytes, so it fails on any source change.
 HASH_TEST = "devnet_vm_uses_the_frozen_release"
 RETURN = re.compile(r"^\s*return [A-Z_]+;\s*$")
-CONDITION = re.compile(r"^(\s*(?:\} else )?)if .* \{\s*$")
+CONDITION = re.compile(r"^(\s*(?:\} else )?)if .* \{\s*$", re.S)
 
 
 def find_checks():
@@ -42,7 +42,16 @@ def find_checks():
         lines = (ROOT / "programs/v3" / name).read_text().splitlines()
         for i, line in enumerate(lines):
             if RETURN.match(line):
-                yield name, i + 1, line.strip(), bool(CONDITION.match(lines[i - 1]))
+                yield name, i + 1, line.strip(), condition_start(lines, i)
+
+
+def condition_start(lines, i):
+    """The first line of the condition guarding the return on line i, if any.
+    One that spans several lines continues each with an operator or a brace."""
+    start = i - 1
+    while re.match(r"^\s*(\|\||&&|\{\s*$)", lines[start]):
+        start -= 1
+    return start if CONDITION.match("\n".join(lines[start:i])) else None
 
 
 def run_tests(repo, target, timeout):
@@ -95,18 +104,18 @@ def main():
                 raise RuntimeError(f"the unchanged programs do not pass: {baseline}")
             while not errors:
                 try:
-                    name, line, code, simple = todo.get_nowait()
+                    name, line, code, start = todo.get_nowait()
                 except queue.Empty:
                     return
                 failed = []
-                if not simple:
+                if start is None:
                     status = "SKIP"
                 else:
                     path = repo / "programs/v3" / name
                     original = path.read_text()
                     lines = original.splitlines(keepends=True)
-                    lines[line - 2] = CONDITION.sub(
-                        r"\1if false {", lines[line - 2].rstrip("\n")) + "\n"
+                    lines[start:line - 1] = [CONDITION.sub(
+                        r"\1if false {", "".join(lines[start:line - 1]).rstrip("\n")) + "\n"]
                     path.write_text("".join(lines))
                     try:
                         found = run_tests(repo, target, args.timeout)

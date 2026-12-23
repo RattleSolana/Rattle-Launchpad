@@ -861,6 +861,7 @@ fn launch_is_guarded() {
             assert!(env.send(&[bad], &[&creator, &curve]).is_err(), "launch with account {i} substituted");
         }
     }
+    check_refusals(&mut env, &ix, &alt_ix, "launch");
     env.send(&[ix], &[&creator, &curve]).unwrap();
 }
 
@@ -1355,11 +1356,200 @@ fn substitutes(env: &mut Env, key: &Address, alt: &Address) -> Vec<Address> {
     out
 }
 
+/// The names of the programs' error codes (programs/v3/cpi.rt).
+const ERROR_NAMES: [(u32, &str); 31] = [
+    (1, "UNKNOWN_INSTRUCTION"),
+    (2, "WRONG_ACCOUNT_COUNT"),
+    (3, "DUPLICATE_ACCOUNT"),
+    (4, "NOT_OWNED"),
+    (5, "NOT_SIGNER"),
+    (6, "NOT_WRITABLE"),
+    (7, "BAD_DATA"),
+    (8, "ALREADY_INITIALIZED"),
+    (9, "WRONG_ACCOUNT_TYPE"),
+    (11, "WRONG_OWNER"),
+    (12, "ZERO_AMOUNT"),
+    (13, "SLIPPAGE"),
+    (14, "SOLD_OUT"),
+    (16, "ACCOUNTING"),
+    (17, "TOO_SMALL"),
+    (18, "BAD_PARAMS"),
+    (19, "WRONG_CONFIG"),
+    (20, "WRONG_PROGRAM"),
+    (21, "WRONG_ADDRESS"),
+    (22, "WRONG_MINT"),
+    (23, "CALL_FAILED"),
+    (24, "NOT_SOLD_OUT"),
+    (25, "ALREADY_GRADUATED"),
+    (26, "VAULT_NOT_EMPTY"),
+    (27, "NOT_GRADUATED"),
+    (28, "NOTHING_TO_CLAIM"),
+    (29, "LOCKED"),
+    (30, "BAD_TOKEN_ACCOUNT"),
+    (31, "LP_ENABLED"),
+    (32, "LP_NOT_ENABLED"),
+    (33, "REFERRER_NOT_ALLOWED"),
+];
+
+/// Runs `f` on a copy of the VM that checks no signatures, then puts the VM
+/// back as it was. Programs still see who signed, from the flags, so a test
+/// can sign for anyone: a stranger, or a program's own address.
+fn unsigned<T>(env: &mut Env, f: impl FnOnce(&mut Env) -> T) -> T {
+    let real = env.svm.clone();
+    env.svm = real.clone().with_sigverify(false);
+    let r = f(env);
+    env.svm = real;
+    r
+}
+
+/// What becomes of `ix`, without keeping its effects: "ok", the error a
+/// program of ours returned, or, when something else refused it, who and
+/// what ("token:3", "runtime:PrivilegeEscalation"). Only inside `unsigned`.
+fn outcome(env: &mut Env, ix: &Instruction, payer: &Address) -> String {
+    let all = [compute_limit(1_400_000), ix.clone()];
+    let tx = Transaction::new_unsigned(Message::new_with_blockhash(&all, Some(payer), &env.svm.latest_blockhash()));
+    let e = match env.svm.simulate_transaction(tx) {
+        Ok(_) => return "ok".into(),
+        Err(e) => e,
+    };
+    let err = format!("{:?}", e.err);
+    let Some(code) = code(&Err(err.clone())) else {
+        // InstructionError(1, Variant) or Variant.
+        let name = err.trim_end_matches(')').rsplit(", ").next().unwrap();
+        return format!("runtime:{}", name.split('(').next().unwrap());
+    };
+    // The innermost program that failed logs it first.
+    let failed = e.meta.logs.iter().find(|l| l.contains(" failed: ")).expect("a program failed");
+    let program = failed.split(' ').nth(1).unwrap();
+    let name = |c: u32| ERROR_NAMES.iter().find(|n| n.0 == c).map_or(c.to_string(), |n| n.1.to_string());
+    match Address::from_str(program).unwrap() {
+        p if p == ix.program_id => name(code),
+        p if p == pool_id() => format!("pool:{}", name(code)),
+        p if p == token_program() => format!("token:{code}"),
+        p if p == system_program() => format!("system:{code}"),
+        _ => format!("other:{code}"),
+    }
+}
+
+/// `ix` goes through as it is, and is NOT_SIGNER when account `i` of it
+/// hasn't signed (someone else pays the transaction's fee).
+fn refused_unsigned(env: &mut Env, ix: &Instruction, i: usize) {
+    let payer = env.user().pubkey();
+    let mut bad = ix.clone();
+    bad.accounts[i].is_signer = false;
+    unsigned(env, |env| {
+        assert_eq!(outcome(env, ix, &payer), "ok");
+        assert_eq!(outcome(env, &bad, &payer), "NOT_SIGNER");
+    });
+}
+
+/// Which check refuses each way of tampering with `ix`, one account a line.
+/// A stranger pays, so every signer of `ix` can be left out in turn.
+///   as_is, longer, shorter, extra, missing: the call untouched, with a byte
+///     of data more or less, with an account more or less
+///   new, copy, foreign, other: the account replaced (see `substitutes`)
+///   stranger, unsigned: another signer in its place, or no signature
+///   owner, short, blank: the account itself, in place, with another owner,
+///     a byte less data, or its type or state byte changed
+///   readonly: not passed as writable
+///   twice: the account before it, given again
+fn refusals(env: &mut Env, ix: &Instruction, alt: &Instruction) -> String {
+    let payer = env.user().pubkey();
+    let stranger = env.user().pubkey();
+    unsigned(env, |env| {
+        let edit = |f: &dyn Fn(&mut Instruction)| {
+            let mut bad = ix.clone();
+            f(&mut bad);
+            bad
+        };
+        let extra = AccountMeta::new_readonly(Address::new_unique(), false);
+        let calls = [
+            ("as_is", ix.clone()),
+            ("longer", edit(&|b| b.data.push(0))),
+            ("shorter", edit(&|b| b.data.truncate(b.data.len() - 1))),
+            ("extra", edit(&|b| b.accounts.push(extra.clone()))),
+            ("missing", edit(&|b| b.accounts.truncate(b.accounts.len() - 1))),
+        ];
+        let mut out = String::from("call:");
+        for (name, bad) in calls {
+            out += &format!(" {name}={}", outcome(env, &bad, &payer));
+        }
+        out.push('\n');
+        for (i, meta) in ix.accounts.iter().enumerate() {
+            let mut row = format!("{i}:");
+            let original = env.svm.get_account(&meta.pubkey).filter(|a| !a.executable);
+            let mut changed = Vec::new();
+            if meta.is_signer {
+                changed.push(("stranger", edit(&|b| b.accounts[i].pubkey = stranger)));
+                changed.push(("unsigned", edit(&|b| b.accounts[i].is_signer = false)));
+            } else {
+                let names: &[&str] = if original.is_some() { &["new", "copy", "foreign", "other"] } else { &["new", "other"] };
+                for (name, sub) in names.iter().zip(substitutes(env, &meta.pubkey, &alt.accounts[i].pubkey)) {
+                    changed.push((name, edit(&|b| b.accounts[i].pubkey = sub)));
+                }
+            }
+            if meta.is_writable {
+                changed.push(("readonly", edit(&|b| b.accounts[i].is_writable = false)));
+            }
+            if i > 0 {
+                changed.push(("twice", edit(&|b| b.accounts[i] = b.accounts[i - 1].clone())));
+            }
+            for (name, bad) in changed {
+                row += &format!(" {name}={}", outcome(env, &bad, &payer));
+            }
+            if let Some(a) = original.filter(|a| !a.data.is_empty()) {
+                let mut short = a.clone();
+                short.data.pop();
+                let mut blank = a.clone();
+                // A token account's state, a mint's, or the type in front.
+                let at = match a.data.len() {
+                    165 => 108,
+                    82 => 45,
+                    _ => 0,
+                };
+                blank.data[at] ^= 0xff;
+                let owner = Account { owner: Address::new_unique(), ..a.clone() };
+                for (name, bad) in [("owner", owner), ("short", short), ("blank", blank)] {
+                    env.svm.set_account(meta.pubkey, bad).unwrap();
+                    row += &format!(" {name}={}", outcome(env, ix, &payer));
+                }
+                env.svm.set_account(meta.pubkey, a).unwrap();
+            }
+            out += &row;
+            out.push('\n');
+        }
+        out
+    })
+}
+
+/// `refusals` must match tests/refusals.txt, so a check can't go missing
+/// behind another that refuses the same input later. After a reviewed
+/// change, write the new table with
+/// `REFUSALS_OUT=/tmp/new.txt cargo test --release --test v3_vm -- --test-threads=1 --skip mainnet`
+/// and read the difference before replacing the file.
+fn check_refusals(env: &mut Env, ix: &Instruction, alt: &Instruction, what: &str) {
+    let got = refusals(env, ix, alt);
+    if let Ok(path) = std::env::var("REFUSALS_OUT") {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+        write!(f, "[{what}]\n{got}\n").unwrap();
+        return;
+    }
+    let table = include_str!("refusals.txt");
+    let head = format!("[{what}]\n");
+    let want = table.split("\n\n").find_map(|b| b.strip_prefix(&head)).unwrap_or_else(|| panic!("no [{what}] in refusals.txt"));
+    for (g, w) in got.trim().lines().zip(want.trim().lines()) {
+        assert_eq!(g, w, "{what}: a different check refused it");
+    }
+    assert_eq!(got.trim().lines().count(), want.trim().lines().count(), "{what}: accounts");
+}
+
 /// Every account of `ix` but the signers and `free` (accounts the caller
 /// may choose, such as their own token accounts) replaced by each
 /// substitute must fail, as must every signer or writable flag removed;
 /// then the instruction itself succeeds.
 fn matrix(env: &mut Env, ix: &Instruction, alt: &Instruction, signers: &[&Keypair], free: &[usize], what: &str) {
+    check_refusals(env, ix, alt, what);
     let payer = signers[0].pubkey();
     for i in 0..ix.accounts.len() {
         let meta = ix.accounts[i].clone();
@@ -1594,6 +1784,388 @@ fn vesting_claims_need_the_creators_signature() {
     let to = env.token_account(&l.mint, &creator.pubkey(), 0);
     let claim = env.vest_ix(&l, &creator.pubkey(), &to);
     claim_needs_its_owners_signature(&mut env, &claim, &creator, &l.mint, "claim_vesting");
+    expect_code(env.send(&[claim], &[&creator]), NOTHING_TO_CLAIM, "claiming all the vesting twice");
+}
+
+#[test]
+fn config_creation_refuses_every_substitution() {
+    let mut env = Env::new();
+    let (partner, q) = (env.partner.pubkey(), env.quote_mint);
+    let other_quote = Address::new_unique();
+    env.set_mint(&other_quote, 6, token_program());
+    let ix = env.config_ix(&partner, 1, &simple_params(), &q);
+    let alt = env.config_ix(&partner, 2, &simple_params(), &other_quote);
+    check_refusals(&mut env, &ix, &alt, "create_config");
+}
+
+#[test]
+fn a_launch_naming_the_partner_refuses_every_substitution() {
+    let mut env = Env::new();
+    let config = env.config(&ConfigParams { metadata_policy: 2, ..simple_params() });
+    let creator = env.user();
+    let (curve, curve2) = (env.blank_curve(), env.blank_curve());
+    let ix = env.launch_ix(&Launch::new(curve.pubkey(), config, creator.pubkey()), 2);
+    let alt = env.launch_ix(&Launch::new(curve2.pubkey(), config, creator.pubkey()), 2);
+    check_refusals(&mut env, &ix, &alt, "launch, policy 2");
+}
+
+/// Only a curve's own authority can open its pool, and it signs only inside
+/// graduate. Here the test signs for it, to reach the checks after that.
+#[test]
+fn opening_a_pool_refuses_every_substitution() {
+    let mut env = Env::new();
+    let (l, l2, _, t, t2) = two_launches(&mut env);
+    sell_out(&mut env, &l, &t);
+    sell_out(&mut env, &l2, &t2);
+    let payer = env.user().pubkey();
+    let q = env.quote_mint;
+    let open = |l: &Launch, quote: u64, base: u64| {
+        let mut ix = ix_open(l, &l.pool(), &payer);
+        ix.accounts[7].pubkey = q;
+        ix.accounts[10].is_signer = true;
+        ix.data = words(0, &[quote, base]);
+        ix
+    };
+    check_refusals(&mut env, &open(&l, 1 << 30, 1 << 40), &open(&l2, 1 << 30, 1 << 40), "open");
+    unsigned(&mut env, |env| {
+        for (quote, base) in [(0, 1 << 40), (1 << 30, 0)] {
+            assert_eq!(outcome(env, &open(&l, quote, base), &payer), "ZERO_AMOUNT", "opening with {quote} and {base}");
+        }
+    });
+}
+
+/// Every number of a config at its limit, and one past it. `numbers` are
+/// the config's 20 numbers in the instruction's order, `segments` its
+/// segments, each (end, virtual quote, virtual base).
+#[test]
+fn config_limits_are_exact() {
+    let mut env = Env::new();
+    let p = simple_params();
+    let c = Config::new(p.clone()).unwrap();
+    let needed = c.sale_amount + c.pool_tokens + p.vest_amount;
+    let ix = env.config_ix(&env.partner.pubkey(), 0, &p, &env.quote_mint);
+    let payer = env.partner.pubkey();
+    let with = |numbers: &[(usize, u64)], segments: Option<&[u64]>| {
+        let mut ix = ix.clone();
+        for &(n, v) in numbers {
+            ix.data[80 + 8 * n..88 + 8 * n].copy_from_slice(&v.to_le_bytes());
+        }
+        if let Some(s) = segments {
+            ix.data.truncate(240);
+            ix.data.extend_from_slice(&(s.len() as u64 / 3).to_le_bytes());
+            ix.data.extend(s.iter().flat_map(|w| w.to_le_bytes()));
+        }
+        ix
+    };
+    const FIXED: [(usize, u64); 4] = [(10, 0), (11, 100), (12, 100), (13, 0)];
+    const EXPONENTIAL: (usize, u64) = (10, 2);
+    let ok: &[&[(usize, u64)]] = &[
+        &[(0, 6)], &[(0, 9)], &[(1, (1 << 63) - 1)], &[(1, needed)],
+        &[(5, 1_000)], &[(6, 10_000)], &[(7, 10_000)], &[(8, 1)], &[(8, 1_000)], &[(9, 2)],
+        &FIXED, &[(11, 5_000)], &[(12, 2_000)], &[(13, 1)],
+        &[EXPONENTIAL, (14, 1)], &[EXPONENTIAL, (14, 9_999)],
+        &[(15, 2_000)], &[(16, 100_000)], &[(15, 0), (17, 0)], &[(17, 1)],
+        &[(18, 10_000)], &[(19, 5_000)], &[(2, 0), (3, 0), (4, 0)],
+    ];
+    let bad: &[&[(usize, u64)]] = &[
+        &[(0, 5)], &[(0, 10)], &[(1, 1 << 63)], &[(1, needed - 1)],
+        &[(5, 1_001)], &[(6, 10_001)], &[(7, 10_001)], &[(8, 0)], &[(8, 1_001)], &[(9, 3)],
+        &[FIXED[0], FIXED[1], (12, 99), FIXED[3]], &[(11, 5_001)], &[(12, 2_001)], &[(13, 0)],
+        &[EXPONENTIAL, (14, 0)], &[EXPONENTIAL, (14, 10_000)],
+        &[(15, 2_001)], &[(16, 100_001)], &[(17, 0)],
+        &[(18, 10_001)], &[(19, 5_001)], &[(2, 0), (3, 1), (4, 0)], &[(2, 0), (3, 0), (4, 1)],
+    ];
+    // Segments: a quote total just inside and outside 2^63, a second segment
+    // ending where the first did, and a raise too small to open a pool with.
+    let (rest, len) = (1u64 << 21, 1u64 << 36);
+    let steep = |vq: u64| vec![len, vq, len + rest];
+    let flat = vec![400_000_000_000_000, 20_000_000_000, 1_000_000_000_000_000];
+    let twice = [flat.clone(), flat.clone()].concat();
+    let dust = vec![400_000_000_000_000, 1_000, 1_000_000_000_000_000];
+    unsigned(&mut env, |env| {
+        for n in ok {
+            assert_eq!(outcome(env, &with(n, None), &payer), "ok", "numbers {n:?}");
+        }
+        for n in bad {
+            assert_eq!(outcome(env, &with(n, None), &payer), "BAD_PARAMS", "numbers {n:?}");
+        }
+        for (s, want) in [
+            (&flat, "ok"),
+            (&steep((1 << 48) - 1), "ok"),
+            (&steep(1 << 48), "BAD_PARAMS"),
+            (&twice, "BAD_PARAMS"),
+            (&dust, "BAD_PARAMS"),
+        ] {
+            assert_eq!(outcome(env, &with(&[], Some(s)), &payer), want, "segments {s:?}");
+        }
+        // No segments, or more than 16.
+        let many: Vec<u64> = (1..=17u64).flat_map(|i| [i << 40, 20_000_000_000 * i, 1 << 50]).collect();
+        assert_eq!(outcome(env, &with(&[], Some(&[])), &payer), "BAD_DATA", "no segments");
+        assert_eq!(outcome(env, &with(&[], Some(&many)), &payer), "BAD_DATA", "17 segments");
+    });
+}
+
+#[test]
+fn launch_names_have_exact_limits() {
+    let mut env = Env::new();
+    let config = env.config(&simple_params());
+    let (creator, curve) = (env.user().pubkey(), env.blank_curve().pubkey());
+    let ix = env.launch_ix(&Launch::new(curve, config, creator), 0);
+    unsigned(&mut env, |env| {
+        for (name, symbol, uri, want) in [
+            (1, 1, 0, "ok"),
+            (32, 10, 200, "ok"),
+            (0, 1, 0, "BAD_PARAMS"),
+            (33, 1, 0, "BAD_PARAMS"),
+            (1, 0, 0, "BAD_PARAMS"),
+            (1, 11, 0, "BAD_PARAMS"),
+            (1, 1, 201, "BAD_PARAMS"),
+        ] {
+            let mut ix = ix.clone();
+            ix.data = words(1, &[name, symbol, uri]);
+            ix.data.resize(280, b'a');
+            assert_eq!(outcome(env, &ix, &creator), want, "lengths {name}, {symbol}, {uri}");
+        }
+    });
+}
+
+#[test]
+fn both_programs_refuse_no_accounts_and_too_many() {
+    let mut env = Env::new();
+    let payer = env.user().pubkey();
+    unsigned(&mut env, |env| {
+        for (program, most) in [(launchpad_id(), 22), (pool_id(), 16)] {
+            for n in [0, most + 1] {
+                let accounts = (0..n).map(|_| AccountMeta::new_readonly(Address::new_unique(), false)).collect();
+                // An unknown instruction, so only the count is wrong with it.
+                assert_eq!(outcome(env, &ix(program, words(99, &[]), accounts), &payer), "WRONG_ACCOUNT_COUNT", "{n} accounts");
+            }
+        }
+    });
+}
+
+/// A launch and a trade each check the count before reading any account:
+/// the sizes the table of refusals (one account more or less) doesn't try.
+#[test]
+fn a_launch_or_trade_with_far_too_few_or_many_accounts_is_refused() {
+    let mut env = Env::new();
+    let (l, _, _, t, _) = two_launches(&mut env);
+    let payer = env.user().pubkey();
+    let referrer = env.token_account(&env.quote_mint.clone(), &Address::new_unique(), 0);
+    let trade = env.trade_ix(&l, Kind::BuyExactIn, &t, 1_000_000_000, 0, Some(referrer));
+    let launch = ix(launchpad_id(), launch_data("A", "B", "C"), trade.accounts[..1].to_vec());
+    unsigned(&mut env, |env| {
+        assert_eq!(outcome(env, &launch, &payer), "WRONG_ACCOUNT_COUNT", "a launch with one account");
+        assert_eq!(outcome(env, &trade, &payer), "ok");
+        let mut bad = trade.clone();
+        for _ in 0..2 {
+            bad.accounts.push(AccountMeta::new_readonly(Address::new_unique(), false));
+        }
+        assert_eq!(outcome(env, &bad, &payer), "WRONG_ACCOUNT_COUNT", "a trade with twelve accounts");
+    });
+}
+
+/// The pool's own limits: at each the instruction goes through, and one
+/// unit past it is refused by the check that says so.
+#[test]
+fn pool_limits_are_exact() {
+    let mut env = Env::new();
+    let (l, _, _, t, _) = graduated(&mut env);
+    let me = t.kp.pubkey();
+    let key = l.pool().pool;
+    let pool = read_pool(&env.data(&key));
+    let amount = 1_000_000_000;
+    let bought = pool.clone().buy(amount, 0).unwrap();
+    let sold = pool.clone().sell(amount, 0).unwrap();
+    let mut held = model::Position::default();
+    let (shares, _, _) = pool.clone().add(&mut held, amount, 1 << 50, 0).unwrap();
+    unsigned(&mut env, |env| {
+        for (ix, want, what) in [
+            (env.swap_ix(&l, &t, 0, amount, bought), "ok", "a buy at its limit"),
+            (env.swap_ix(&l, &t, 0, amount, bought + 1), "SLIPPAGE", "a buy past its limit"),
+            (env.swap_ix(&l, &t, 1, amount, sold), "ok", "a sell at its limit"),
+            (env.swap_ix(&l, &t, 1, amount, sold + 1), "SLIPPAGE", "a sell past its limit"),
+            (env.swap_ix(&l, &t, 2, amount, 0), "BAD_PARAMS", "a third side"),
+            (env.add_ix(&l, &t, amount, 1 << 50, shares), "ok", "adding at the limit"),
+            (env.add_ix(&l, &t, amount, 1 << 50, shares + 1), "SLIPPAGE", "adding past the limit"),
+        ] {
+            assert_eq!(outcome(env, &ix, &me), want, "{what}");
+        }
+    });
+    env.send(&[env.add_ix(&l, &t, amount, 1 << 50, 0)], &[&t.kp]).unwrap();
+    let position = position_address(&key, &me);
+    let pool = read_pool(&env.data(&key));
+    let (quote, base) = pool.clone().remove(&mut held.clone(), shares, 0, 0).unwrap();
+    unsigned(&mut env, |env| {
+        for (n, q, b, want) in [
+            (shares, quote, base, "ok"),
+            (shares, quote + 1, base, "SLIPPAGE"),
+            (shares, quote, base + 1, "SLIPPAGE"),
+            (shares + 1, 0, 0, "ZERO_AMOUNT"),
+            (0, 0, 0, "ZERO_AMOUNT"),
+        ] {
+            assert_eq!(outcome(env, &env.remove_ix(&l, &position, &t, n, q, b), &me), want, "removing {n} for {q} and {b}");
+        }
+    });
+    // The same with liquidity tokens.
+    let payer = env.user();
+    env.send(&[env.enable_lp_ix(&l, &payer.pubkey())], &[&payer]).unwrap();
+    let h = env.holder(&l, &t, 1 << 45);
+    let me = h.t.kp.pubkey();
+    let pool = read_pool(&env.data(&key));
+    let mut lp = pool.enable_lp();
+    let (minted, _, _) = pool.clone().add_lp(&mut lp.clone(), amount, 1 << 45, 0).unwrap();
+    unsigned(&mut env, |env| {
+        for (quote, min, want) in [(amount, minted, "ok"), (amount, minted + 1, "SLIPPAGE"), (0, 0, "ZERO_AMOUNT")] {
+            assert_eq!(outcome(env, &env.add_lp_ix(&l, &h, quote, 1 << 45, min), &me), want, "LP for {quote}, at least {min}");
+        }
+    });
+    env.send(&[env.add_lp_ix(&l, &h, amount, 1 << 45, 0)], &[&h.t.kp]).unwrap();
+    let pool = read_pool(&env.data(&key));
+    let (quote, base) = pool.clone().remove_lp(&mut lp, minted, 0, 0).unwrap();
+    let position = position_address(&key, &me);
+    unsigned(&mut env, |env| {
+        for (n, q, b, want) in [
+            (minted, quote, base, "ok"),
+            (minted, quote + 1, base, "SLIPPAGE"),
+            (minted, quote, base + 1, "SLIPPAGE"),
+            (minted + 1, 0, 0, "ZERO_AMOUNT"),
+            (0, 0, 0, "ZERO_AMOUNT"),
+        ] {
+            assert_eq!(outcome(env, &env.remove_lp_ix(&l, &h, n, q, b), &me), want, "burning {n} for {q} and {b}");
+        }
+        assert_eq!(outcome(env, &env.stake_ix(&l, &position, &h, 0), &me), "ZERO_AMOUNT", "staking nothing");
+    });
+    env.send(&[env.stake_ix(&l, &position, &h, minted)], &[&h.t.kp]).unwrap();
+    unsigned(&mut env, |env| {
+        for (n, want) in [(minted, "ok"), (minted + 1, "ZERO_AMOUNT"), (0, "ZERO_AMOUNT")] {
+            assert_eq!(outcome(env, &env.unstake_ix(&l, &position, &me, &h.lp, n), &me), want, "unstaking {n}");
+        }
+    });
+}
+
+/// The token program with one fault: the balance or supply of `frozen`
+/// never changes (src/faulty_token.rt).
+fn faulty_token(frozen: &Address) -> Vec<u8> {
+    let key: String = frozen.as_ref().iter().map(|b| format!("\\x{b:02x}")).collect();
+    compile_stand_in("faulty_token.rt", &include_str!("../src/faulty_token.rt").replace("FROZEN_KEY", &key))
+}
+
+/// Compiles a stand-in program from tests/src.
+fn compile_stand_in(name: &str, src: &str) -> Vec<u8> {
+    let mut read = |name: &str| (name == "cpi.rt").then(|| include_str!("../../programs/v3/cpi.rt").to_string());
+    let out = rattlec::compile_files(name, src, &mut read, rattlec::Options::default()).unwrap_or_else(|e| panic!("{}", e.render()));
+    rattlec::elf::write(&out)
+}
+
+/// `ix` goes through, and is refused with `want` when the token program
+/// leaves any one of `accounts` unmoved. Each holds some extra, as anyone
+/// can send tokens to a vault, so a missing payment isn't simply short.
+fn books_catch(env: &mut Env, ix: &Instruction, payer: &Address, accounts: &[Address], want: &str, what: &str) {
+    unsigned(env, |env| {
+        env.svm.add_program(token_program(), &faulty_token(&Address::new_unique())).unwrap();
+        assert_eq!(outcome(env, ix, payer), "ok", "{what}: with every balance right");
+        for (i, key) in accounts.iter().enumerate() {
+            let before = env.svm.get_account(key);
+            if let Some(mut a) = before.clone().filter(|a| a.data.len() == 165) {
+                let more = u64_at(&a.data, 64) + (1 << 61);
+                a.data[64..72].copy_from_slice(&more.to_le_bytes());
+                env.svm.set_account(*key, a).unwrap();
+            }
+            env.svm.add_program(token_program(), &faulty_token(key)).unwrap();
+            assert_eq!(outcome(env, ix, payer), want, "{what}: account {i} unmoved");
+            if let Some(a) = before {
+                env.svm.set_account(*key, a).unwrap();
+            }
+        }
+    });
+}
+
+/// The checks after each transfer: whatever the token program does, a vault
+/// that didn't move as the books did stops the instruction.
+#[test]
+fn the_books_catch_a_transfer_that_did_not_happen() {
+    let mut env = Env::new();
+    let (l, _, creator, t, _) = two_launches(&mut env);
+    let (q, me, recipient) = (env.quote_mint, t.kp.pubkey(), env.recipient.pubkey());
+    let vaults = [l.quote_vault, l.base_vault];
+    for (kind, a, b) in [(Kind::BuyExactIn, 1_000_000_000, 0), (Kind::SellExactIn, 1_000_000, 0)] {
+        let ix = env.trade_ix(&l, kind, &t, a, b, None);
+        books_catch(&mut env, &ix, &me, &vaults, "ACCOUNTING", &format!("{kind:?}"));
+    }
+    for (tag, who) in [(6, creator.pubkey()), (7, recipient)] {
+        let to = env.token_account(&q, &who, 0);
+        let ix = env.claim_ix(&l, tag, &who, &to);
+        books_catch(&mut env, &ix, &who, &vaults[..1], "ACCOUNTING", "claim_fees");
+    }
+    sell_out(&mut env, &l, &t);
+    let payer = env.user();
+    let left = env.token_account(&l.mint, &env.leftover.pubkey(), 0);
+    let ix = env.graduate_ix(&l, &payer.pubkey(), &left);
+    let p = l.pool();
+    books_catch(&mut env, &ix, &payer.pubkey(), &vaults, "ACCOUNTING", "graduate");
+    books_catch(&mut env, &ix, &payer.pubkey(), &[p.quote_vault, p.base_vault], "pool:ACCOUNTING", "graduate, the pool's vaults");
+    env.send(&[ix], &[&payer]).unwrap();
+    env.warp(10_000);
+    let to = env.token_account(&l.mint, &creator.pubkey(), 0);
+    let ix = env.vest_ix(&l, &creator.pubkey(), &to);
+    books_catch(&mut env, &ix, &creator.pubkey(), &vaults[1..], "ACCOUNTING", "claim_vesting");
+
+    // The pool.
+    let vaults = [p.quote_vault, p.base_vault];
+    for side in [0, 1] {
+        let ix = env.swap_ix(&l, &t, side, 1_000_000_000, 0);
+        books_catch(&mut env, &ix, &me, &vaults, "ACCOUNTING", "swap");
+    }
+    let ix = env.add_ix(&l, &t, 1_000_000_000, 1 << 50, 0);
+    books_catch(&mut env, &ix, &me, &vaults, "ACCOUNTING", "add_liquidity");
+    env.send(&[ix], &[&t.kp]).unwrap();
+    let ix = env.remove_ix(&l, &position_address(&p.pool, &me), &t, 1_000_000, 0, 0);
+    books_catch(&mut env, &ix, &me, &vaults, "ACCOUNTING", "remove_liquidity");
+    env.send(&[env.swap_ix(&l, &t, 0, 1_000_000_000_000, 0)], &[&t.kp]).unwrap();
+    let to = env.token_account(&q, &creator.pubkey(), 0);
+    let ix = env.pool_claim_ix(&l, &p.creator_position, &creator.pubkey(), &to);
+    books_catch(&mut env, &ix, &creator.pubkey(), &vaults[..1], "ACCOUNTING", "pool claim_fees");
+
+    // Liquidity tokens: the supply and the stake vault too.
+    let k = lp_keys(&l);
+    let ix = env.enable_lp_ix(&l, &payer.pubkey());
+    books_catch(&mut env, &ix, &payer.pubkey(), &[k.mint, k.vault], "ACCOUNTING", "enable_lp");
+    env.send(&[ix], &[&payer]).unwrap();
+    let h = env.holder(&l, &t, 1 << 45);
+    let me = h.t.kp.pubkey();
+    let books = [p.quote_vault, p.base_vault, k.mint];
+    let ix = env.add_lp_ix(&l, &h, 1 << 34, 1 << 45, 0);
+    books_catch(&mut env, &ix, &me, &books, "ACCOUNTING", "add_liquidity_lp");
+    env.send(&[ix], &[&h.t.kp]).unwrap();
+    let ix = env.remove_lp_ix(&l, &h, 1 << 20, 0, 0);
+    books_catch(&mut env, &ix, &me, &books, "ACCOUNTING", "remove_liquidity_lp");
+    let position = position_address(&p.pool, &me);
+    let ix = env.stake_ix(&l, &position, &h, 1 << 20);
+    books_catch(&mut env, &ix, &me, &[k.vault], "ACCOUNTING", "stake");
+    env.send(&[ix], &[&h.t.kp]).unwrap();
+    let ix = env.unstake_ix(&l, &position, &me, &h.lp, 1 << 10);
+    books_catch(&mut env, &ix, &me, &[k.vault], "ACCOUNTING", "unstake");
+}
+
+#[test]
+fn the_books_catch_a_base_fee_or_reward_that_was_not_paid() {
+    let mut env = Env::new();
+    let (l, _, creator, _, _) = two_base_fee_launches(&mut env);
+    for (tag, who) in [(10, creator.pubkey()), (11, env.recipient.pubkey())] {
+        let to = env.token_account(&l.mint, &who, 0);
+        let ix = env.base_claim_ix(&l, tag, &who, &to);
+        books_catch(&mut env, &ix, &who, &[l.base_vault], "ACCOUNTING", "claim_base_fees");
+    }
+    let (l, _, s, _, to, _) = two_holder_launches(&mut env);
+    let me = s.kp.pubkey();
+    let ix = env.holder_stake_ix(&l, &me, &s.base, 1_000);
+    books_catch(&mut env, &ix, &me, &[holder_vault(&l)], "ACCOUNTING", "holder_stake");
+    let ix = env.holder_claim_ix(&l, &me, &to);
+    books_catch(&mut env, &ix, &me, &[l.quote_vault], "ACCOUNTING", "holder_claim");
+    env.warp(model::HOLDER_LOCK_SLOTS);
+    let ix = env.holder_unstake_ix(&l, &me, &s.base, 1_000);
+    books_catch(&mut env, &ix, &me, &[holder_vault(&l)], "ACCOUNTING", "holder_unstake");
 }
 
 /// Sells out `l` with trader `t`.
@@ -1811,6 +2383,10 @@ fn the_pool_refuses_every_substitution() {
     let ix = env.swap_ix(&l, &t, 1, 1_000_000_000, 0);
     let alt = env.swap_ix(&l2, &t2, 1, 1_000_000_000, 0);
     matrix(&mut env, &ix, &alt, &[&t.kp], &[5, 6], "swap sell");
+    // Before the position exists, its owner must sign too: refused by the
+    // pool itself, not by the runtime when the owner's rent is taken.
+    let add = env.add_ix(&l, &t, 1_000_000_000, 1 << 50, 0);
+    refused_unsigned(&mut env, &add, 2);
     // Someone pre-funds the trader's position address: adding still works.
     let pos = position_address(&l.pool().pool, &t.kp.pubkey());
     env.send(&[transfer(&payer.pubkey(), &pos, 1_000_000)], &[&payer]).unwrap();
@@ -2599,6 +3175,8 @@ fn only_allowed_referrers_are_paid() {
     let mut cross = revoke_ix(&alt_config, &partner.pubkey(), &friend.pubkey());
     cross.accounts[2].pubkey = entry;
     expect_code(env.send(&[cross], &[&partner]), 19, "revoking another config's entry");
+    let alt = revoke_ix(&alt_config, &partner.pubkey(), &stranger.pubkey());
+    check_refusals(&mut env, &revoke_ix(&config, &partner.pubkey(), &friend.pubkey()), &alt, "revoke_referrer");
     let rent = env.svm.get_account(&entry).unwrap().lamports;
     let had = env.svm.get_account(&partner.pubkey()).unwrap().lamports;
     env.send(&[revoke_ix(&config, &partner.pubkey(), &friend.pubkey())], &[&partner]).unwrap();
@@ -2851,6 +3429,21 @@ fn two_holder_launches(env: &mut Env) -> (Launch, Launch, Trader, Trader, Addres
         assert!(env.curve(l).holder_fees > 0, "a holder share was taken");
     }
     (l, l2, s, s2, to, to)
+}
+
+/// A first stake creates the holder vault and the position at the owner's
+/// cost, so the owner must sign before anything is created.
+#[test]
+fn a_first_stake_needs_its_owners_signature() {
+    let mut env = Env::new();
+    let config = env.config(&holder_params());
+    let creator = env.user();
+    let l = env.launch(&config, &creator, 0);
+    let s = env.trader(&l, 1 << 62);
+    env.trade(&l, Kind::BuyExactIn, &s, 1_000_000_000, 0, None).unwrap();
+    let ix = env.holder_stake_ix(&l, &s.kp.pubkey(), &s.base, 1_000);
+    refused_unsigned(&mut env, &ix, 2);
+    env.send(&[ix], &[&s.kp]).unwrap();
 }
 
 #[test]
@@ -3510,6 +4103,86 @@ fn cpmm_graduation_refuses_every_substitution() {
     // The leftover goes only to the configured receiver.
     let mine = env.token_account(&l2.mint, &payer.pubkey(), 0);
     expect_code(env.send(&[env.graduate_cpmm_ix(&l2, &payer.pubkey(), &mine, &k2)], &[&payer]), WRONG_OWNER, "the leftover to someone else");
+}
+
+/// CPMM's accounts for a pool at `pool` instead of the launch's own, all
+/// consistent with each other, so only the pool's own address is wrong.
+fn cpmm_keys_at(l: &Launch, quote_mint: &Address, pool: Address) -> CpmmKeys {
+    let k = cpmm_keys(l, quote_mint, 0);
+    let lp_mint = pda(&[b"pool_lp_mint", pool.as_ref()], &cpmm_id());
+    CpmmKeys {
+        pool,
+        lp_mint,
+        lp_account: ata(&l.authority, &lp_mint),
+        vault0: pda(&[b"pool_vault", pool.as_ref(), k.mint0.as_ref()], &cpmm_id()),
+        vault1: pda(&[b"pool_vault", pool.as_ref(), k.mint1.as_ref()], &cpmm_id()),
+        observation: pda(&[b"observation", pool.as_ref()], &cpmm_id()),
+        ..k
+    }
+}
+
+/// A whole set of CPMM accounts for another pool, such as the canonical
+/// address anyone can take (review C-1), is refused by the launchpad's own
+/// check of the pool, not only by CPMM.
+#[test]
+fn a_consistent_set_of_another_cpmm_pools_accounts_is_refused() {
+    let mut env = Env::new();
+    let q = env.quote_mint;
+    let config = env.config(&cpmm_params(0, false));
+    let anyone = env.user();
+    let (l, _, left) = env.sold_out_cpmm_launch(&config, 0);
+    let canonical = canonical_cpmm_pool(&l, &q).0;
+    let ix = env.graduate_cpmm_ix(&l, &anyone.pubkey(), &left, &cpmm_keys_at(&l, &q, canonical));
+    expect_code(env.send(&[ix], &[&anyone]), WRONG_ADDRESS, "graduating to CPMM's canonical address");
+    // The launch's pool, with another pool's LP mint and the authority's
+    // account for that mint, which do belong together.
+    let other = cpmm_keys_at(&l, &q, canonical);
+    let mixed = CpmmKeys { lp_mint: other.lp_mint, lp_account: other.lp_account, ..cpmm_keys(&l, &q, 0) };
+    let ix = env.graduate_cpmm_ix(&l, &anyone.pubkey(), &left, &mixed);
+    expect_code(env.send(&[ix], &[&anyone]), WRONG_ADDRESS, "graduating with another pool's LP mint");
+    let (l, _) = env.traded_cpmm_launch(&config, 4_000_000_000);
+    let canonical = canonical_cpmm_pool(&l, &q).0;
+    let ix = env.claim_cpmm_fees_ix(&l, &cpmm_keys_at(&l, &q, canonical));
+    expect_code(env.send(&[ix], &[&anyone]), WRONG_ADDRESS, "claiming fees from another pool");
+}
+
+/// The checks after CPMM's call: a pool vault left short, a curve vault
+/// that kept its tokens, and no LP each stop a graduation; and a sweep of
+/// CPMM's fees stops when a vault didn't receive them.
+#[test]
+fn the_books_catch_a_cpmm_that_does_not_do_its_part() {
+    let mut env = Env::new();
+    let config = env.config(&cpmm_params(0, false));
+    let (l, k, left) = env.sold_out_cpmm_launch(&config, 0);
+    let payer = env.user().pubkey();
+    let ix = env.graduate_cpmm_ix(&l, &payer, &left, &k);
+    let nobody = Address::new_unique();
+    unsigned(&mut env, |env| {
+        env.set_token(&k.vault0, &k.mint0, &k.authority, 0);
+        env.set_token(&k.vault1, &k.mint1, &k.authority, 0);
+        env.set_token(&k.lp_account, &k.lp_mint, &l.authority, 1);
+        env.svm.add_program(cpmm_id(), &compile_stand_in("stand_in_cpmm.rt", include_str!("../src/stand_in_cpmm.rt"))).unwrap();
+        env.svm.add_program(token_program(), &faulty_token(&nobody)).unwrap();
+        assert_eq!(outcome(env, &ix, &payer), "ok", "with every balance right");
+        for (key, what) in [(k.vault0, "pool vault 0"), (k.vault1, "pool vault 1"), (l.base_vault, "base vault"), (l.quote_vault, "quote vault")] {
+            env.svm.add_program(token_program(), &faulty_token(&key)).unwrap();
+            assert_eq!(outcome(env, &ix, &payer), "ACCOUNTING", "{what} unmoved");
+        }
+        env.svm.add_program(token_program(), &faulty_token(&nobody)).unwrap();
+        env.set_token(&k.lp_account, &k.lp_mint, &l.authority, 0);
+        assert_eq!(outcome(env, &ix, &payer), "ACCOUNTING", "no LP");
+    });
+
+    let mut env = Env::new();
+    let config = env.config(&cpmm_params(0, false));
+    let (l, k) = env.traded_cpmm_launch(&config, 4_000_000_000);
+    let q = env.quote_mint;
+    env.set_token(&ata(&l.authority, &l.mint), &l.mint, &l.authority, 1_000);
+    env.set_token(&ata(&l.authority, &q), &q, &l.authority, 1_000);
+    let mut sweep = env.claim_cpmm_fees_ix(&l, &k);
+    sweep.data = words(18, &[1]);
+    let payer = env.user().pubkey();
+    books_catch(&mut env, &sweep, &payer, &[l.quote_vault, l.base_vault], "ACCOUNTING", "claim_cpmm_fees");
 }
 
 /// Lamports someone sent the curve's authority before graduation don't

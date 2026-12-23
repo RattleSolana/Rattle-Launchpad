@@ -1,0 +1,76 @@
+//! A stand-in for the SPL Token program that gets one thing wrong: the
+//! balance (or supply) of the account named by `frozen()` never changes.
+//! Everything else the pool and the launchpad call works. Tests only: it
+//! checks no signatures, and exists to reach the programs' accounting
+//! checks, which the real token program never lets fail.
+
+mod cpi;
+
+use sol::*;
+use cpi::*;
+
+/// The test writes the account's address here, in place of the zeros.
+fn frozen() -> u64 {
+    b"FROZEN_KEY".as_ptr()
+}
+
+/// Moves the u64 at `offset` of `acc`'s data by `amount`, unless frozen.
+fn change(acc: u64, offset: u64, amount: u64, up: bool) {
+    if key_eq(acc + ACC_KEY, frozen()) {
+        return;
+    }
+    let at = acc + ACC_DATA + offset;
+    if up {
+        store_u64(at, load_u64(at) + amount);
+    } else {
+        store_u64(at, load_u64(at) - amount);
+    }
+}
+
+#[entrypoint]
+fn entrypoint(input: u64) -> u64 {
+    let n = load_u64(input);
+    if !accounts_ok(input, n) {
+        return 100;
+    }
+    let data = ix_data_at(input);
+    let tag = load_u8(data) as u64;
+    let first = account(input, 0);
+    // Transfer { amount }: from, to.
+    if tag == 3 {
+        let amount = load_u64(data + 1);
+        change(first, TA_AMOUNT, amount, false);
+        change(account(input, 1), TA_AMOUNT, amount, true);
+        return 0;
+    }
+    // MintTo { amount }: mint, to.
+    if tag == 7 {
+        let amount = load_u64(data + 1);
+        change(first, MINT_SUPPLY, amount, true);
+        change(account(input, 1), TA_AMOUNT, amount, true);
+        return 0;
+    }
+    // Burn { amount }: from, mint.
+    if tag == 8 {
+        let amount = load_u64(data + 1);
+        change(first, TA_AMOUNT, amount, false);
+        change(account(input, 1), MINT_SUPPLY, amount, false);
+        return 0;
+    }
+    // InitializeAccount3 { owner }: account, mint.
+    if tag == 18 {
+        memcpy(first + ACC_DATA + TA_MINT, account(input, 1) + ACC_KEY, 32);
+        memcpy(first + ACC_DATA + TA_OWNER, data + 1, 32);
+        store_u8(first + ACC_DATA + TA_STATE, 1);
+        return 0;
+    }
+    // InitializeMint2 { decimals, authority }: mint.
+    if tag == 20 {
+        store_u8(first + ACC_DATA + MINT_AUTHORITY_TAG, 1);
+        memcpy(first + ACC_DATA + 4, data + 2, 32);
+        store_u8(first + ACC_DATA + MINT_DECIMALS, load_u8(data + 1));
+        store_u8(first + ACC_DATA + MINT_INITIALIZED, 1);
+        return 0;
+    }
+    101
+}
