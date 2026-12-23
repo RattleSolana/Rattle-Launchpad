@@ -980,6 +980,116 @@ fn mul256_multiplies() {
     assert!(mul256(&[u128::MAX, u128::MAX]) > mul256(&[u128::MAX, u128::MAX - 1]));
 }
 
+/// The model's price move against exact 256-bit arithmetic, on random
+/// configs and on the extremes the config rules allow: never more than one
+/// bps out. The program matches the model trade by trade elsewhere.
+#[test]
+fn price_moves_are_within_one_bps_of_exact() {
+    let mut rng = Rng(0x7633_0d11);
+    let mut pairs: Vec<([u64; 3], [u64; 3], u64)> = vec![];
+    for _ in 0..500 {
+        let c = random_config(&mut rng);
+        for _ in 0..50 {
+            let from = rng.range(0, c.sale_amount);
+            let to = if rng.below(2) == 0 { rng.range(0, c.sale_amount) } else { (from + rng.wide(c.sale_amount)).min(c.sale_amount) };
+            let at = |s: u64| {
+                let i = c.segment_of(s);
+                [c.seg[i].vq, c.seg[i].vt, c.seg[i].vt - (s - c.seg_start(i))]
+            };
+            pairs.push((at(from), at(to), c.price_move(from, to)));
+        }
+    }
+    // One segment each: the cheapest and dearest prices, and next to nothing left.
+    for (vq, vt, len) in [(1u64, 1u64 << 60, (1u64 << 60) - 1), (1 << 48, 1 << 60, (1 << 60) - 1), (1, 2, 1), (1 << 48, 2, 1), (1, 1 << 60, 1), (1 << 48, 1 << 60, 1 << 59)] {
+        let mut c = Config::new(simple_params()).unwrap();
+        c.seg.truncate(1);
+        c.seg[0] = model::Segment { end: len, vq, vt, q0: 0 };
+        for (from, to) in [(0, len), (len, 0), (0, len.div_ceil(2)), (len / 2, len), (len, len), (0, 1), (len - 1, len)] {
+            pairs.push(([vq, vt, vt - from], [vq, vt, vt - to], c.price_move(from, to)));
+        }
+    }
+    let (mut up, mut down, mut capped) = (0, 0, 0);
+    for (a, b, got) in pairs {
+        // ratio = n / d, compared as 10,000 n against (10,000 +- got) d.
+        let wide = |x: [u64; 3], left: u64, times: u64| mul256(&[x[0] as u128 * x[1] as u128, left as u128, left as u128, times as u128]);
+        let n = wide(b, a[2], 10_000);
+        let d = |bps: u64| wide(a, b[2], bps);
+        let what = format!("{a:?} to {b:?}: {got}");
+        if got == 1_000_000 {
+            capped += 1;
+            assert!(n >= d(1_009_999), "{what}");
+        } else if n >= d(10_000) {
+            up += 1;
+            assert!(n >= d(10_000 + got.saturating_sub(1)) && n < d(10_000 + got + 2), "{what}");
+        } else {
+            down += 1;
+            assert!(n > d(10_000u64.saturating_sub(got + 2)) || got >= 9_999, "{what}");
+            assert!(got <= 10_000 && n <= d(10_001 - got), "{what}");
+        }
+    }
+    assert!(up > 1_000 && down > 1_000 && capped > 10, "{up} up, {down} down, {capped} capped");
+}
+
+/// A config with only a dynamic fee over a 1% base, on the given segments.
+fn dynamic_params(segments: Vec<(u64, u64, u64)>) -> ConfigParams {
+    let mut p = ConfigParams {
+        fee_mode: FeeMode::Fixed, fee_start_bps: 100, fee_end_bps: 100, fee_period: 0,
+        dyn_max_bps: 2_000, dyn_factor: 10_000, dyn_half_life: 20,
+        vest_amount: 0, vest_cliff: 0, vest_duration: 0, total_supply: 1 << 62, segments,
+        ..simple_params()
+    };
+    let c = Config::new(p.clone()).unwrap();
+    p.total_supply = c.sale_amount + c.pool_tokens;
+    p
+}
+
+/// The volatility halves every half-life however often others trade.
+#[test]
+fn frequent_trades_do_not_keep_the_dynamic_fee_up() {
+    // Dear enough tokens that the size of the first move isn't in question.
+    let p = dynamic_params(vec![(400_000_000_000, 20_000_000_000, 1_000_000_000_000), (700_000_000_000, 60_000_000_000, 1_200_000_000_000)]);
+    let c = Config::new(p.clone()).unwrap();
+    for every in [1u64, 5, 19, 20, 21, 39] {
+        let mut env = Env::new();
+        let config = env.config(&p);
+        let creator = env.user();
+        let l = env.launch(&config, &creator, 0);
+        let t = env.trader(&l, 1 << 50);
+        env.trade(&l, Kind::BuyExactIn, &t, 3_000_000_000, 0, None).unwrap();
+        let start = env.curve(&l);
+        assert!(start.vol > 3_000 && start.rate(&c, start.vol_slot) == 2_100, "the fee starts at its cap");
+        for k in 1..=200 / every {
+            env.warp(every);
+            env.trade(&l, Kind::BuyExactIn, &t, 1_000, 0, None).unwrap();
+            assert_eq!(env.curve(&l).vol, start.vol >> (k * every / 20), "a trade every {every} slots, the {k}th");
+        }
+        assert!(env.curve(&l).rate(&c, start.vol_slot + 200) <= 103, "a trade every {every} slots");
+    }
+}
+
+/// At an ordinary launch price (a 6-decimal token, 10^15 units, tens of
+/// SOL raised) every buy of 1% of the raise records the move it makes.
+#[test]
+fn the_dynamic_fee_sees_moves_at_ordinary_prices() {
+    let p = dynamic_params(simple_params().segments);
+    let c = Config::new(p.clone()).unwrap();
+    let mut env = Env::new();
+    let config = env.config(&p);
+    let creator = env.user();
+    let l = env.launch(&config, &creator, 0);
+    let t = env.trader(&l, 1 << 50);
+    let mut recorded = vec![];
+    for _ in 0..98 {
+        // Long enough apart that nothing is left of the move before.
+        env.warp(2_000);
+        env.trade(&l, Kind::BuyExactIn, &t, c.threshold / 100, 0, None).unwrap();
+        recorded.push(env.curve(&l).vol);
+    }
+    // One of them crosses into the second, separately priced, segment.
+    let steps = recorded.iter().filter(|v| (50..=500).contains(*v)).count();
+    assert!(steps >= 97, "{recorded:?}");
+}
+
 fn random_launches(native: bool, seed: u64, count: u64) -> u64 {
     let mut rng = Rng(seed);
     let mut short_buys = 0;

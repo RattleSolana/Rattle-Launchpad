@@ -285,12 +285,12 @@ impl Config {
         Ok(Config { p, seg, sale_amount, threshold, pool_tokens })
     }
 
-    fn seg_start(&self, i: usize) -> u64 {
+    pub fn seg_start(&self, i: usize) -> u64 {
         if i == 0 { 0 } else { self.seg[i - 1].end }
     }
 
     /// The segment that `s` tokens sold is in: the first with `s ≤ end`.
-    fn segment_of(&self, s: u64) -> usize {
+    pub fn segment_of(&self, s: u64) -> usize {
         self.seg.iter().position(|g| s <= g.end).unwrap_or(self.seg.len() - 1)
     }
 
@@ -312,12 +312,44 @@ impl Config {
         self.seg_start(i) + o
     }
 
-    /// The marginal price at `s`, scaled by 2^16.
+    /// The marginal price at `s`, scaled by 2^16: for comparing quotes only,
+    /// too coarse for the dynamic fee (see `price_float`).
     pub fn price(&self, s: u64) -> u64 {
         let i = self.segment_of(s);
         let g = &self.seg[i];
         let left = (g.vt - (s - self.seg_start(i))) as u128;
         (g.vq as u128 * g.vt as u128 * 65_536 / (left * left)).min(u64::MAX as u128) as u64
+    }
+
+    /// The marginal price at `s` as (m, k): m / 2^(k - 64), m in 2^63..2^64.
+    pub fn price_float(&self, s: u64) -> (u64, u32) {
+        let i = self.segment_of(s);
+        let g = &self.seg[i];
+        let left = (g.vt - (s - self.seg_start(i))) as u128;
+        let mut p = g.vq as u128 * g.vt as u128;
+        let mut k = 0;
+        for _ in 0..2 {
+            k += p.leading_zeros();
+            p = (p << p.leading_zeros()) / left;
+        }
+        k += p.leading_zeros();
+        (((p << p.leading_zeros()) >> 64) as u64, k)
+    }
+
+    /// The price's move between `from` and `to` tokens sold, in bps of the
+    /// first, rounded down, at most 1,000,000.
+    pub fn price_move(&self, from: u64, to: u64) -> u64 {
+        let ((m, k), (n, l)) = (self.price_float(from), self.price_float(to));
+        let before = m as u128 * BPS as u128;
+        let after = n as u128 * BPS as u128;
+        let after = if l > k {
+            after.checked_shr(l - k).unwrap_or(0)
+        } else if k - l > 8 {
+            return 1_000_000;
+        } else {
+            after << (k - l)
+        };
+        (before.abs_diff(after) / m as u128).min(1_000_000) as u64
     }
 
     /// The base fee rate `e` slots after launch.
@@ -540,14 +572,11 @@ impl Curve {
         };
         // Volatility.
         if c.p.dyn_max_bps > 0 {
-            let before = c.price(self.sold) as u128;
-            let after = c.price(new_sold) as u128;
-            let moved = (before.abs_diff(after) * BPS as u128)
-                .checked_div(before)
-                .unwrap_or(0)
-                .min(1_000_000) as u64;
-            self.vol = (self.decayed_vol(c, now) + moved).min(1_000_000);
-            self.vol_slot = now;
+            // The clock keeps the part of a half-life not yet counted.
+            let vol = self.decayed_vol(c, now);
+            let since = if vol == 0 { 0 } else { (now - self.vol_slot) % c.p.dyn_half_life };
+            self.vol = (vol + c.price_move(self.sold, new_sold)).min(1_000_000);
+            self.vol_slot = now - since;
         }
         self.sold = new_sold;
         self.reserve = c.q(new_sold);

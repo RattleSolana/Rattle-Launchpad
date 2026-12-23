@@ -128,7 +128,7 @@ The config is 344 + 16 × 32 = 856 bytes.
 | 168 | state: 0 trading, 1 sold out, 2 graduated |
 | 176 | launch_slot |
 | 184 | vol (dynamic fee volatility, bps) |
-| 192 | vol_slot |
+| 192 | vol_slot: the slot `vol` is counted from (see Fees) |
 | 200 | graduation_slot |
 | 208 | vest_claimed |
 | 216 | authority_bump (`("authority", curve)`) |
@@ -208,10 +208,19 @@ The rate on a trade at slot `t`, launched at `t0`, `e = t − t0`:
   dynamic part is `min(dyn_max, ⌊vol' · dyn_factor / 10,000⌋)`.
 * rate = base + dynamic (≤ 7,000).
 
-After a trade, `vol = min(vol' + move, 10^6)` and `vol_slot = t`, where
-`move` is the price change in bps, `⌊|p(s') − p(s)| · 10,000 / p(s)⌋` (0 if
-`p(s) = 0`), with the marginal price
-`p(s) = ⌊vq[i] · vt[i] · 2^16 / (vt[i] − o)^2⌋` in the segment of `s`.
+After a trade, `vol = min(vol' + move, 10^6)`, and `vol_slot` moves
+forward by the whole half-lives `vol'` has lost, or to `t` when `vol'` is
+0. The part of a half-life not yet counted is kept, so frequent trades
+can't stop the volatility from falling. `move` is the change in marginal
+price in bps, `|p(s') − p(s)| · 10,000 / p(s)` rounded down and at most
+10^6, with `p(s) = vq[i] · vt[i] / (vt[i] − o)^2` in the segment of `s`.
+The program holds `p` as a 64-bit fraction with an exponent, never as a
+rounded integer, so `move` is within 1 bps of the exact value at every
+price a config allows. A trade that moves the price by less than 1 bps
+records nothing.
+
+*Not in the release `2136b11`*, which sets `vol_slot = t` after every
+trade and takes `p` as an integer scaled by 2^16.
 
 A trade's fee is `fee = ⌈amount · rate / 10,000⌉` on the quote amount the
 curve takes or gives. It splits as:

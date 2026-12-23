@@ -71,16 +71,66 @@ pub fn max_sold(c: u64, quote: u64) -> u64 {
     start + o as u64
 }
 
-/// The marginal price at `s`, scaled by 2^16.
-pub fn price(c: u64, s: u64) -> u64 {
+/// How far `x` (not 0) shifts left before its top bit is bit 127.
+pub fn headroom(x: u128) -> u64 {
+    let mut x = x;
+    let mut shift: u64 = 0;
+    let mut step: u64 = 64;
+    while step > 0 {
+        if x >> (128 - step) == 0 {
+            x = x << step;
+            shift += step;
+        }
+        step = step / 2;
+    }
+    shift
+}
+
+/// The marginal price at `s`, vq · vt / (vt − o)^2, as a float: the top 64
+/// bits are m, in 2^63..2^64, the low ones a shift k, and the price is
+/// m / 2^(k − 64), rounded down by less than one part in 2^62.
+pub fn price(c: u64, s: u64) -> u128 {
     let i = segment_of(c, s);
     let g = Segment::at(seg_at(c, i));
     let left = (g.vt - (s - seg_start(c, i))) as u128;
-    let p = g.vq as u128 * g.vt as u128 * 65_536 / (left * left);
-    if p > u64::MAX as u128 {
-        return u64::MAX;
+    let mut p = g.vq as u128 * g.vt as u128;
+    let mut k = headroom(p);
+    p = (p << k) / left;
+    let more = headroom(p);
+    k += more;
+    p = (p << more) / left;
+    let more = headroom(p);
+    k += more;
+    ((p << more) >> 64) << 64 | k as u128
+}
+
+/// The move from price `a` to price `b` (see `price`) in bps of `a`,
+/// rounded down, at most 1,000,000.
+pub fn price_move(a: u128, b: u128) -> u64 {
+    let m = a >> 64;
+    let from = m * 10_000;
+    let mut to = (b >> 64) * 10_000;
+    let k = a as u64;
+    let l = b as u64;
+    if l > k {
+        // 78 bits or fewer: past that nothing is left of it.
+        if l - k > 127 {
+            return 10_000;
+        }
+        to = to >> (l - k);
+    } else {
+        // More than 2^8 times the price is past the cap.
+        if k - l > 8 {
+            return 1_000_000;
+        }
+        to = to << (k - l);
     }
-    p as u64
+    let diff = if to > from { to - from } else { from - to };
+    let moved = diff / m;
+    if moved > 1_000_000 {
+        return 1_000_000;
+    }
+    moved as u64
 }
 
 /// The base fee rate `e` slots after launch.
@@ -116,7 +166,7 @@ pub fn base_rate(c: u64, e: u64) -> u64 {
     start
 }
 
-/// The volatility at `now`, decayed by its half-life since the last trade.
+/// The volatility at `now`, halved for each whole half-life since `vol_slot`.
 pub fn decayed_vol(c: u64, d: u64, now: u64) -> u64 {
     let cfg = Config::at(c);
     if cfg.dyn_max_bps == 0 {
@@ -141,26 +191,24 @@ pub fn rate(c: u64, d: u64, now: u64) -> u64 {
     base + dynamic as u64
 }
 
-/// Records the price move of a trade from `from` to `to` tokens sold.
+/// Records the price move of a trade from `from` to `to` tokens sold. The
+/// clock moves on only by the half-lives the volatility has already lost,
+/// so trades that come faster than that can't keep it from falling.
 pub fn update_vol(c: u64, d: u64, from: u64, to: u64, now: u64) {
+    let half_life = Config::at(c).dyn_half_life;
     if Config::at(c).dyn_max_bps == 0 {
         return;
     }
-    let before = price(c, from) as u128;
-    let after = price(c, to) as u128;
-    let mut moved: u128 = 0;
-    if before > 0 {
-        let diff = if after > before { after - before } else { before - after };
-        moved = diff * 10_000 / before;
-        if moved > 1_000_000 {
-            moved = 1_000_000;
-        }
+    let cur = Curve::at(d);
+    let mut vol = decayed_vol(c, d, now);
+    if vol == 0 {
+        cur.vol_slot = now;
+    } else {
+        cur.vol_slot = now - (now - cur.vol_slot) % half_life;
     }
-    let mut vol = decayed_vol(c, d, now) + moved as u64;
+    vol = vol + price_move(price(c, from), price(c, to));
     if vol > 1_000_000 {
         vol = 1_000_000;
     }
-    let cur = Curve::at(d);
     cur.vol = vol;
-    cur.vol_slot = now;
 }
