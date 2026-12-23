@@ -1,7 +1,7 @@
 # Verify a launch
 
 The read-only operator checks the frozen v3 SPL Token release at
-`2136b11` on a local validator or devnet. It covers Raydium CPMM tier 0
+`1dcb938` on a local validator or devnet. It covers Raydium CPMM tier 0
 launches while trading, at sell-out and after graduation.
 
 From `backend/`, set `CURVE` to the curve account returned by the launch.

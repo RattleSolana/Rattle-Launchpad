@@ -21,7 +21,7 @@ try {
   const { config } = cli("preview", args);
   const status = cli("status");
   assert.equal(status.network, "local");
-  const frozen = status.release?.commit === "2136b11cad4d3ff0cde154f1d192ac9608285dd9";
+  const frozen = status.release?.commit === "1dcb9386119586301f88c080652bb8a990398d6a";
   const variant = status.release?.commit === "c8e73122faea9227c0fe4f396824511de3b3b128" &&
     status.release.token2022 && status.release.localOnly;
   assert(frozen || variant, "Unexpected local program release");

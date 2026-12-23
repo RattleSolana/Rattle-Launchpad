@@ -434,6 +434,23 @@ so; vesting starts at the actual graduation slot.
   SPEC-v3, Token-2022 launch tokens; reviewed, with the findings fixed
   on the branch (its own AUDIT.md records them).
 
+* **Dynamic fee** (`1dcb938`, `curve.rt` only): three changes to how the
+  volatility is recorded. Every trade used to restart its clock, so trades
+  quicker than a half-life kept the fee up; now only a move at least as
+  large as the volatility left does. The price was an integer scaled by
+  2^16, too coarse at ordinary prices to see most moves; it is now a
+  64-bit fraction and an exponent. No account layout, instruction, error
+  or config rule changes, and the rate is read as before, so open curves
+  and clients need no migration. The launchpad grows from 182,824 to
+  187,120 bytes. This replaces the release candidate `2136b11`, which was
+  never deployed to devnet. An AI-assisted internal review of the
+  first draft found nothing above low severity. Its findings: a small
+  trade could make a large move's volatility halve early (fixed); a config
+  whose segments don't join up in price lets tiny trades across the
+  boundary raise the dynamic fee, up to its cap (documented in SPEC-v3);
+  and the tests missed two faults at extreme prices (now caught). A trade
+  that moves the price by under 1 bps still records nothing (accepted).
+
 Devnet is unchanged: both programs at `76564a4`.
 
 ### The rattlec v0.4.0 move review (`eb8d89f`)

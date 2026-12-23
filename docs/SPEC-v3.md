@@ -212,9 +212,11 @@ After a trade, `vol = min(vol' + move, 10^6)`. If `move ≥ vol'`,
 `vol_slot = t`: the new move gets a whole half-life. Otherwise `vol_slot`
 moves forward only by the whole half-lives already lost, so small trades,
 however frequent, can't stop the volatility from falling; a move smaller
-than the volatility left may then have its first halving early. `move` is the change in marginal
-price in bps, `|p(s') − p(s)| · 10,000 / p(s)` rounded down and at most
-10^6, with `p(s) = vq[i] · vt[i] / (vt[i] − o)^2` in the segment of `s`.
+than the volatility left may then have its first halving early.
+
+`move` is the change in marginal price in bps, `|p(s') − p(s)| · 10,000 /
+p(s)` rounded down and at most 10^6, with `p(s) = vq[i] · vt[i] / (vt[i] −
+o)^2` in the segment of `s`.
 The program holds `p` as a 64-bit fraction with an exponent, never as a
 rounded integer, so `move` is within 1 bps of the exact value at every
 price a config allows. A trade that moves the price by less than 1 bps
@@ -225,8 +227,8 @@ the boundary records the whole jump, so while `s` is next to one anyone
 can cheaply raise the dynamic fee, up to `dyn_max`. A config with a
 dynamic fee should price each segment to start where the last one ends.
 
-*Not in the release `2136b11`*, which sets `vol_slot = t` after every
-trade and takes `p` as an integer scaled by 2^16.
+Sources before `1dcb938`, including those on devnet, set `vol_slot = t`
+after every trade and took `p` as an integer scaled by 2^16.
 
 A trade's fee is `fee = ⌈amount · rate / 10,000⌉` on the quote amount the
 curve takes or gives. It splits as:

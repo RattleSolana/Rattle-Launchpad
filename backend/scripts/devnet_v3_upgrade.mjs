@@ -47,7 +47,7 @@ import { verifyDependencies } from "../fixtures.js";
 import { onMain, verify } from "../verify_v3.js";
 import { BUFFER_HEADER, PROGRAMDATA_HEADER, loaderFeatures, planUpgrade, funding } from "../loader.js";
 
-const FREEZE_CANDIDATE = "2136b11cad4d3ff0cde154f1d192ac9608285dd9";
+const FREEZE_CANDIDATE = "1dcb9386119586301f88c080652bb8a990398d6a";
 const LOADER = new PublicKey("BPFLoaderUpgradeab1e11111111111111111111111");
 
 const backendDir = join(dirname(fileURLToPath(import.meta.url)), "..");

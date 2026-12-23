@@ -333,7 +333,8 @@ fn price_product(vq: u64, vt: u64) -> u128
     ensures positive { result >= 1 }
     ensures exact { result == vq * vt && result <= 2 ^ 108 }
 {
-    vq as u128 * vt as u128
+    let p = vq as u128 * vt as u128;
+    p
 }
 
 /// curve::price_move when the exponent rises by j = 0..8. scale is 2^j and

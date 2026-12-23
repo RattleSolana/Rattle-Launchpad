@@ -10,7 +10,7 @@ historical review rounds and their limitations.
 | Reference | Scope |
 |---|---|
 | `main` | SPL Token launches, backend client, operator, tests and documentation |
-| `2136b11` | Frozen v3 program sources, rattlec v0.4.0 at `f8f0eee` |
+| `1dcb938` | Frozen v3 program sources, rattlec v0.4.0 at `f8f0eee` |
 | `76564a4` | Last recorded devnet upgrade, before Raydium CPMM graduation |
 | `token-2022` | Separate launch-token program and client variant outside the freeze |
 | `wip/page-for-users` | Historical branch retaining the backend distribution |
@@ -21,7 +21,7 @@ and committer, and keep the commit and push hooks enabled. Keep personal
 details, credentials, private paths and local deployment state out of Git.
 
 The program scope stays frozen pending independent review. Confirm with
-`git diff --exit-code 2136b11 main -- programs/`. Record newly reviewed
+`git diff --exit-code 1dcb938 main -- programs/`. Record newly reviewed
 program changes with their tests in [AUDIT.md](AUDIT.md). Reviews so far
 were internal or AI-assisted. No third party has audited these programs.
 Rattle checks two fee helpers and the segment address calculation
@@ -129,7 +129,7 @@ defaults to a dry run. `DRY_RUN=1` also prevents a submission with
 the following from `backend/`.
 
 ```sh
-node scripts/devnet_v3_upgrade.mjs --execute 2136b11cad4d3ff0cde154f1d192ac9608285dd9
+node scripts/devnet_v3_upgrade.mjs --execute 1dcb9386119586301f88c080652bb8a990398d6a
 node scripts/launchpad.mjs status
 node scripts/launchpad.mjs verify --curve "$CURVE" --graduation-signature "$GRADUATION_TX"
 ```

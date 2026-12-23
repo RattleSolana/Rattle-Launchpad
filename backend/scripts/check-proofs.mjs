@@ -11,8 +11,8 @@ import { gitSources, rebuildRelease } from "../release.js";
 import { compileProgram, rawSourcesAt, sourceSha256 } from "../verify_v3.js";
 
 const { values: { out } } = parseArgs({ options: { out: { type: "string" } } });
-const commit = "2136b11cad4d3ff0cde154f1d192ac9608285dd9";
-const expectedSource = "1646fbfc68ee6d3a171abd099f7e536e25755f608d1b52044e42265238f01a71";
+const commit = "1dcb9386119586301f88c080652bb8a990398d6a";
+const expectedSource = "7319db264ddbdd9edb4a06dd997b4c1ac3b0caa04dac791687f9faf4e0174d24";
 const read = path => readFileSync(new URL("../../" + path, import.meta.url), "utf8");
 const model = read("proofs/amounts.rt");
 const rattle = process.env.RATTLEC ? resolve(process.env.RATTLEC) : "rattlec";
@@ -49,7 +49,11 @@ function checkExpressions(files) {
   const anchors = [
     ["curve", "(vq as u128 * o as u128 + den - 1) / den"],
     ["curve", "r * vt as u128 / (vq as u128 + r)"],
-    ["curve", "vq as u128 * vt as u128 * 65_536 / (left * left)"],
+    ["curve", "vq as u128 * vt as u128;"],
+    ["curve", "let from = m * 10_000;"],
+    ["curve", "let diff = if to > from { to - from } else { from - to };"],
+    ["curve", "diff / m"],
+    ["curve", "now - (now - vol_slot) % half_life"],
     ["curve", "end + ((span * (period - e) as u128 + period as u128 - 1) / period as u128) as u64"],
     ["curve", "((rate as u128 * keep + 9_999) / 10_000) as u64"],
     ["launchpad", "pool_quote * rest / vt as u128"],
@@ -126,8 +130,8 @@ async function verify(cwd) {
 
   put("amounts.rt", model);
   const names = [...model.matchAll(/^fn (\w+)\(/gm)].map(m => m[1]).filter(n => n !== "entrypoint");
-  assert.equal(names.length, 40);
-  const amounts = checkSuite(cwd, "amounts.rt", "amounts", names, 164);
+  assert.equal(names.length, 46);
+  const amounts = checkSuite(cwd, "amounts.rt", "amounts", names, 190);
 
   // Each deliberate error must fail for the expected reason and leave no binary.
   for (const [from, to, failure] of [

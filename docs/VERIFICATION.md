@@ -1,6 +1,6 @@
 # What the v3 checks establish
 
-The release candidate is [2136b11](https://github.com/RattleSolana/Rattle-Launchpad/commit/2136b11cad4d3ff0cde154f1d192ac9608285dd9).
+The release candidate is [1dcb938](https://github.com/RattleSolana/Rattle-Launchpad/commit/1dcb9386119586301f88c080652bb8a990398d6a).
 The launchpad and pool use the original SPL Token program. This document
 separates source proofs, execution tests and checks on a deployed launch.
 A successful run is evidence for the properties below. An independent
@@ -56,10 +56,10 @@ and the same encoding. It does not independently validate that encoding.
 | Input | Functions | Domain witnesses | Arithmetic and call checks | Postconditions |
 |---|---:|---:|---:|---:|
 | Annotated frozen launchpad | 3 | 3 | 3 | 9 |
-| [Scalar model](../proofs/amounts.rt) | 40 | 40 | 40 | 84 |
+| [Scalar model](../proofs/amounts.rt) | 46 | 46 | 46 | 98 |
 
 The 15 direct checks of `bps_up`, `bps_down` and `seg_at` also appear in the
-model's 164 checks. They are counted once when describing the scope.
+model's 190 checks. They are counted once when describing the scope.
 For every unsigned 64-bit amount and rate from 0 to 10,000 basis points,
 the two fee helpers return the exact ceiling and floor respectively, remain
 within the amount and avoid arithmetic failure under Rattle's source
@@ -75,9 +75,10 @@ between a live account and the scalar inputs remains an assumption.
 
 | Area | Checked in the model | Important conditions |
 |---|---|---|
-| Curve pricing | Rounding, monotonicity within a segment, clamped inverse, affordable quote and saturated marginal price | Positive virtual quote, offset below virtual base and segment bounds from the spec |
+| Curve pricing | Rounding, monotonicity within a segment, clamped inverse and affordable quote | Positive virtual quote, offset below virtual base and segment bounds from the spec |
 | Trading | Exact-input budget, exact-output gross-up, monotone fees and the cost of reversing a trade at the same two curve positions | Trade rate at most 7,000 bps, valid amount and reserve bounds, both round-trip fees in quote |
 | Schedules | Linear decay, one exponential step and the dynamic fee cap | Valid periods and bounded inputs, already-decayed volatility |
+| Volatility | Price divisions keep at least 67 bits, the move's rounding and cap, the bound on stored volatility, and a clock that never runs backwards or past now | Normalized fractions, a shift given as a power of two. Normalization itself is tested, not proved |
 | Settlement | Conservation of holder, creator, referral and platform fees, migration split, pool allocation and leftover supply | Ineligible shares passed as zero, accepted config, sufficient supply and space in the fee accounts |
 | Rewards | Minimum stake, a Q64.64 increment, two disjoint stakes sharing that increment, whole units earned | Eligible total stake, live accumulator product below 2^128, shifts represented arithmetically |
 | Vesting and vaults | Cliff, linear vesting, zero-duration unlock, monotonicity, claims, retained base and quote liabilities and surplus | Previously claimed amounts are backed and vaults cover recorded liabilities |
@@ -91,12 +92,12 @@ successful report cannot establish full-program formal verification.
 ## Release bytes and execution tests
 
 The reviewed compiler is `f8f0eee584b57490a6821973b0a8f91bdc2fa01c`.
-The source digest is `1646fbfc68ee6d3a171abd099f7e536e25755f608d1b52044e42265238f01a71`.
+The source digest is `7319db264ddbdd9edb4a06dd997b4c1ac3b0caa04dac791687f9faf4e0174d24`.
 
 | Devnet image | Bytes | SHA-256 |
 |---|---:|---|
-| Launchpad | 182,824 | `113ea8e265fe0d80f0823093dd032f28661f8b5b0822a5e9ad3a48b10015e62e` |
-| Pool | 108,840 | `1f5130c3601490b32499f23a021632fc4294bd43512b94835659ec4786cfd0fd` |
+| Launchpad | 187,120 | `1c62119f815018a6f3227e5db009670e4ae894c72f1d4076aec8b1b50c8836d1` |
+| Pool | 108,840 | `c4b568769fff6d505dd09571af5284848cbfa0b39c98f1e8ec075fd1b2c79157` |
 
 The v3 VM harness embeds the frozen commit and checks the native build
 against these lengths and hashes. The mainnet-fixture tests change the

@@ -11,7 +11,7 @@ import { rawSourcesAt, sourceSha256 } from "../verify_v3.js";
 import { LOADER_V3 } from "../vendor/verify.js";
 import { verifyLaunch } from "../verify_launch.js";
 
-const commit = "2136b11cad4d3ff0cde154f1d192ac9608285dd9";
+const commit = "1dcb9386119586301f88c080652bb8a990398d6a";
 const { bytes } = await rebuildRelease(commit);
 const source = await sourceSha256(await rawSourcesAt(commit, gitSources(commit)));
 const example = JSON.parse(readFileSync(new URL("../examples/sol-devnet.json", import.meta.url)));
