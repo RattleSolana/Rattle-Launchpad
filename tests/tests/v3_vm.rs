@@ -39,6 +39,8 @@ const NOT_OWNED: u32 = 4;
 const NOT_SIGNER: u32 = 5;
 const ALREADY_INITIALIZED: u32 = 8;
 const WRONG_OWNER: u32 = 11;
+const SLIPPAGE: u32 = 13;
+const SOLD_OUT: u32 = 14;
 const NOT_SOLD_OUT: u32 = 24;
 const ALREADY_GRADUATED: u32 = 25;
 const NOT_GRADUATED: u32 = 27;
@@ -1460,6 +1462,74 @@ fn claims_and_vesting_refuse_every_substitution() {
     let ix = env.claim_ix(&l, 7, &recipient.pubkey(), &rto);
     let alt = env.claim_ix(&l2, 7, &recipient.pubkey(), &rto);
     matrix(&mut env, &ix, &alt, &[&recipient], &[3], "claim_platform_fees");
+}
+
+/// The trader's own limit is exact: a trade at the limit goes through, and
+/// one unit past it is refused with nothing moved. The random launches
+/// trade with the loosest limits, so they never reach these checks.
+#[test]
+fn trades_stop_exactly_at_the_traders_limit() {
+    for p in [simple_params(), base_fee_params()] {
+        let c = Config::new(p.clone()).unwrap();
+        let mut env = Env::new();
+        let config = env.config(&p);
+        let creator = env.user();
+        let l = env.launch(&config, &creator, 0);
+        let t = env.trader(&l, 1 << 62);
+        env.trade(&l, Kind::BuyExactIn, &t, 1_000_000_000, 0, None).unwrap();
+        for kind in [Kind::BuyExactIn, Kind::BuyExactOut, Kind::SellExactIn, Kind::SellExactOut] {
+            let (a, loosest) = match kind {
+                Kind::BuyExactIn => (1_000_000_000, 0),
+                Kind::BuyExactOut => (1_000_000_000, u64::MAX),
+                Kind::SellExactIn => (1_000_000_000, 0),
+                Kind::SellExactOut => (1_000_000, u64::MAX),
+            };
+            let what = format!("{kind:?}, base fees {}", p.base_fees);
+            let tr = env.curve(&l).trade(&c, kind, a, loosest, env.slot(), false).unwrap();
+            // The least the trader takes, or the most they give.
+            let (limit, past) = match kind {
+                Kind::BuyExactIn => (tr.trader_buy_gets(), tr.trader_buy_gets() + 1),
+                Kind::BuyExactOut => (tr.trader_buy_pays(), tr.trader_buy_pays() - 1),
+                Kind::SellExactIn => (tr.trader_sell_gets(), tr.trader_sell_gets() + 1),
+                Kind::SellExactOut => (tr.tokens, tr.tokens - 1),
+            };
+            let accounts = [t.quote, t.base, l.quote_vault, l.base_vault];
+            let before = accounts.map(|k| env.amount(&k));
+            let books = env.data(&l.curve);
+            expect_code(env.trade(&l, kind, &t, a, past, None), SLIPPAGE, &format!("{what}: one past the limit"));
+            assert_eq!(accounts.map(|k| env.amount(&k)), before, "{what}: balances after a refusal");
+            assert_eq!(env.data(&l.curve), books, "{what}: the books after a refusal");
+            env.trade(&l, kind, &t, a, limit, None).unwrap_or_else(|e| panic!("{what}: at the limit: {e}"));
+        }
+    }
+}
+
+/// An exact-out buy can't name more tokens than the sale has left, counting
+/// the fee when it is taken in tokens.
+#[test]
+fn a_buy_cannot_take_more_than_the_sale_has_left() {
+    for p in [simple_params(), base_fee_params()] {
+        let c = Config::new(p.clone()).unwrap();
+        let mut env = Env::new();
+        let config = env.config(&p);
+        let creator = env.user();
+        let l = env.launch(&config, &creator, 0);
+        let t = env.trader(&l, 1 << 62);
+        env.trade(&l, Kind::BuyExactIn, &t, 1_000_000_000, 0, None).unwrap();
+        let m = env.curve(&l);
+        let left = c.sale_amount - m.sold;
+        let most = if p.base_fees {
+            let kept = 10_000 - m.rate(&c, env.slot());
+            (left as u128 * kept as u128 / 10_000) as u64
+        } else {
+            left
+        };
+        for a in [most + 1, u64::MAX] {
+            expect_code(env.trade(&l, Kind::BuyExactOut, &t, a, u64::MAX, None), SOLD_OUT, &format!("{a} tokens of {left}, base fees {}", p.base_fees));
+        }
+        assert_eq!(env.curve(&l), m, "the books after a refusal");
+        env.trade(&l, Kind::BuyExactOut, &t, most, u64::MAX, None).unwrap();
+    }
 }
 
 /// Claims pay into any token account of the right mint, so the claimer's
