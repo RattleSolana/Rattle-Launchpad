@@ -9,10 +9,11 @@ programs at `1dcb938`:
 | A whole check: `if ... { return ERROR; }` | 390 | 383 | 7 |
 | A helper's error passed on: `if e != 0 { return e; }` | 105 | 93 | 12 |
 | A helper's `return false` | 6 | 5 | 1 |
-| One of several conditions joined by `||` | 187 | 172 | 15 |
+| One of several conditions joined by `||` | 187 | 175 | 12 |
 
 A noticed check has a test; it is not thereby proved right or sufficient.
-The last three rows were run later, with the tests that they led to.
+The last three rows were run later, with the tests that they led to, and
+the wider sweep at the end after that.
 
 Each of the 687 deletions the script can make also changes the compiled
 instructions, so the compiler drops none of these checks. This was
@@ -58,5 +59,49 @@ named, or can't occur.
 | `launchpad.rt:2158` position or vault read-only | The runtime refuses the write |
 | `pool.rt:564` nothing left after the fee | Then the swap pays nothing, which the other condition refuses |
 | `pool.rt:694`, `1127` 2^63 shares or more | They would cost 2^126 in the two amounts multiplied. The base supply is under 2^63, so it takes a quote token with over 2^63 units held by one owner; no test builds one |
-| `pool.rt:839`, `963`, `969` the vaults or LP supply fall short of the books | Second guards: true only if the books were already wrong. The exact change is checked in the same line and tested |
 | `cpi.rt:76` account count | As `cpi.rt:236` above |
+
+## The wider sweep
+
+A second script made 1,263 changes that the first can't: every part of a
+condition, limits off by one, `if` blocks that do something other than
+return an error, and each statement that writes, copies or calls. Results,
+with the tests that it led to:
+
+| Changed, one at a time | Total | Noticed | Not noticed |
+|---|---|---|---|
+| One part of a condition (`&&`, `||`, at any depth) | 287 | 261 | 26 |
+| A limit moved by one (`<` to `<=` and so on) | 150 | 112 | 38 |
+| An `if` block skipped | 129 | 120 | 9 |
+| The result of a true-or-false helper fixed | 21 | 17 | 4 |
+| A statement deleted | 676 | 593 | 83 |
+
+It does not change formulas in `let` lines: the comparison with the model
+and the proofs cover those. The script was run once and is not in the
+repository.
+
+The 160 not noticed were each read. Lines are those of the change itself:
+
+| Where | Why nothing changes |
+|---|---|
+| Limits where both sides give the same result: `launchpad.rt:391`, `764`, `789`, `1053`, `1996`; `pool.rt:687`, `693`, `1120`, `1126`; `cpi.rt:299`; `curve.rt:68`, `115`, `130`, `143`, `151`, `157`, `161`, `177`, `188`, `212` | At the limit the value is set to what it already is, or the next check refuses it |
+| `curve.rt:117`, `123` shifts of a price | By 78 bits nothing is left, and from 2^7 times the price the move is past the cap |
+| Transfers of nothing: `launchpad.rt:1269`, `1571`, `1598`, `1812`, `1818` | They move nothing |
+| Values that can't occur: `launchpad.rt:214`, `230`, `249`, `325`, `527`, `1308`, `1316`, `2018`, `2289`, `2391`; `pool.rt:159`, `164`; `curve.rt:44` | Sums under 2^64, sizes and flags already refused above, loops that end earlier, two equal mints, a pool so small that the square root is of 3 or less |
+| `launchpad.rt:764`, `789` skipped | `max_sold` stops at the end of the sale by itself |
+| `launchpad.rt:772`, `836`, `854`; `833`, `839`, `848` | The fee kind follows from the lines around them: holder shares are refused with base fees, and the same slippage check follows. The last three guard amounts that the trade computed to fit |
+| `launchpad.rt:253`, `821`, `1850`, `1854`, `2157`; `pool.rt:563`, `655`, `972`, `986`, `1271` | As in the tables above |
+| `cpi.rt:229` | Not used |
+| `cpi.rt:283` | The other branch creates the same account in three calls |
+| `cpi.rt:161` abort | Only when no bump gives an address, about 1 in 2^256 |
+| `cpi_info` for programs and the authority, and its rent epoch and flags (`cpi.rt:118` to `121`) | The runtime finds programs itself and takes the flags from the transaction |
+| Seeds, call headers and zeros written again | The same values are there from the call before, or the memory is still zero |
+| First snapshots: `launchpad.rt:2206`, `2207`; `pool.rt:672`, `673`, `1285`, `1286` | The position holds nothing yet, and is settled before it does |
+| `pool.rt:1116`, `1205`, `1303`, `1360` the sweep before an LP instruction | Every swap already sweeps, so it finds nothing |
+| `launchpad.rt:480`; `pool.rt:311` seeds of a new vault | The address search just before leaves the same seeds |
+
+Gaps it found, all in the tests and not in the programs, now have a test:
+whole-address comparison (all 32 bytes), revoking a referrer in the same
+transaction as its trade, the order of two mints that share a first byte,
+fees above one unit a share, stored metadata and pool fields, withdrawn
+shares, and exact limits of vesting, stakes and the graduation fallback.
