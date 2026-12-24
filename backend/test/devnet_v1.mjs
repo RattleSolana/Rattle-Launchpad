@@ -6,12 +6,13 @@
 
 import { checkTestNetwork } from "../network.js";
 import { readFileSync } from "node:fs";
-import { Connection, Keypair, sendAndConfirmTransaction } from "@solana/web3.js";
+import { Connection, sendAndConfirmTransaction } from "@solana/web3.js";
 import * as lp from "../launchpad_v1.js";
+import { loadKeypair } from "../keypair.js";
 
 const conn = new Connection(process.env.RPC ?? "https://api.devnet.solana.com", "confirmed");
 await checkTestNetwork(conn);
-const load = (path) => Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(path, "utf8"))));
+const load = loadKeypair;
 const payer = load(process.env.KEYPAIR);
 const send = async ({ tx, signers }) => sendAndConfirmTransaction(conn, tx, [payer, ...signers]);
 const assert = (ok, what) => { if (!ok) { console.error("FAILED:", what); process.exit(1); } };

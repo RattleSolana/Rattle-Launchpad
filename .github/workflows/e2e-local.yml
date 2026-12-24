@@ -25,10 +25,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0 # the script builds the programs at a commit on main
-      - uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       - name: Install Agave ${{ env.AGAVE_VERSION }} (checked against its sha256)
@@ -41,14 +42,14 @@ jobs:
           echo "$RUNNER_TEMP/solana-release/bin" >> "$GITHUB_PATH"
       - run: solana-test-validator --version
       - name: Cache the fixtures (programs and accounts read from devnet and mainnet)
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: tests/fixtures
           key: fixtures-${{ hashFiles('tests/fetch-fixtures.sh', 'backend/fixtures.js') }}
       - name: Fetch the fixtures if the cache had none
         run: '[ -f tests/fixtures/raydium_cpmm.so ] || tests/fetch-fixtures.sh'
       - name: Cache cargo's registry
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry/index

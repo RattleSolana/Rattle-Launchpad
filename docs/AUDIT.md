@@ -1,6 +1,8 @@
 # Rattle Launchpad: invariants, trust model, limitations
 
 This is an internal review record. An independent audit is outstanding.
+Where it calls a review independent, the reviewer hadn't written the code
+or seen the earlier review. None was by an outside auditor.
 The first sections cover the older programs. The [v3 verification
 record](VERIFICATION.md) describes current Rattle source proofs and
 execution tests separately.
@@ -201,7 +203,7 @@ and Token Metadata programs, against the model (`V3_VM_CASES`, 400 run).
 | V3 | The base vault holds total supply − sold while trading, vesting + leftover just after graduation, and unvested tokens after, plus whatever anyone gave it, which no instruction changes | `base_surplus()` before and after each trade, graduation and vesting claim; ACCOUNTING (16). Until the second review this was an exact equality, which a single donated token broke for good (S-1) | `random_launches_match_the_model`, `base_tokens_donated_to_the_curve_do_not_block_trading`, `base_tokens_donated_to_the_curve_do_not_block_graduation_or_vesting` |
 | V4 | Supply is fixed at launch: the whole supply is minted, then the mint authority is removed; there is no freeze authority | `launch` | `launch_mints_the_fixed_supply_and_records_the_source` |
 | V5 | Fees: creator + referral + platform = fee, every fee rounds up, every share rounds down, rates stay within the config's caps | `trade_core`, `rate` | `trading_is_path_independent_and_cannot_be_farmed`, `fee_schedules_stay_between_their_ends_and_only_fall` |
-| V6 | The pool opens at no less than the curve's closing price, within 3·10⁻⁶ of it | config validation (both roundings on at least 2²⁰ units) | `graduation_and_vesting`, `random_launches_match_the_model` |
+| V6 | The pool opens at no less than the curve's closing price, within 3·10⁻⁶ of it. With Raydium CPMM only the lower bound holds: tokens or SOL sent to its quote vault first raise the opening price, at the sender's cost | config validation (both roundings on at least 2²⁰ units) | `graduation_and_vesting`, `random_launches_match_the_model` |
 | V7 | The pool's k never falls; positions are owed no more fees than the pool took; the pool vaults hold reserves + fees owed | `swap`, `settle`, `surplus()` in `pool.rt` | `the_pool_keeps_k_and_pays_no_more_fees_than_it_took`, `random_launches_match_the_model` |
 | V8 | Graduation liquidity is locked forever; only its fees can be claimed, by the creator and the fee recipient | `locked` flag, LOCKED (29) | `random_launches_match_the_model` |
 | V9 | Vesting pays nothing before graduation + cliff, then linearly, and never more than the allocation | `claim_vesting` | `random_launches_match_the_model` |
@@ -239,7 +241,7 @@ Found while building v3, each with the test that shows it:
 | V-5 | Info | Failed account creation came back as CALL_FAILED, hiding ALREADY_INITIALIZED | errors pass through | `config_creation_is_guarded` |
 | V-6 | High (liveness) | With wrapped SOL as the quote, no launch could ever graduate. A new wrapped-SOL account's balance is its lamports above the runtime's rent minimum. The programs fund accounts at a fixed 6,960 lamports a byte, above today's minimum, so the pool's new quote vault already held a balance, and `open` required it to hold exactly what the curve moved in. SOL sent to the vault's address beforehand did the same at any rent. Found while first exercising the wrapped-SOL path | `open` counts what the vaults hold before the liquidity arrives and requires them to grow by exactly what the curve moved; anything already there sits outside the books (V2, V7 still hold) | `wrapped_sol_donated_to_the_pool_vault_does_not_block_graduation` (fails before the fix with ACCOUNTING), `random_wrapped_sol_launches_match_the_model` |
 
-## Second review (independent)
+## Second review (internal, separate reviewer)
 
 An independent review, by an auditor that hadn't seen the review above,
 read the programs from scratch and proved each finding with a test in
@@ -330,7 +332,7 @@ substitution matrix), `the_fee_mode_takes_only_its_known_bits`.
 * Tests: `launch_mints_the_fixed_supply_and_records_the_source`,
   `the_page_hashes_the_sources_as_the_build_does`.
 
-## Third review (independent)
+## Third review (internal, separate reviewer)
 
 An independent review of everything from `2f5b9c9` to `5094e74` (fees in
 both tokens, LP tokens, the client changes) found no critical, high or
@@ -344,7 +346,7 @@ medium issues. Its findings and what was done:
 | T-4 (I-2) | The app closed the wallet's wrapped-SOL account after a SOL trade even if the wallet already had one, unwrapping SOL it held there; the verified badge was cached by commit alone; a comment in `ids.rt` described `source_hash()` wrongly | Info | The page leaves a wrapped-SOL account it didn't open alone, and says so; the badge is kept per commit and per the slots both programs were last deployed in, so any upgrade asks again; the comment says it holds the commit | page, comment |
 | T-5 (I-3) | The upgrade-authority risk should be restated for v3 | Info | Restated under the trust model below | docs |
 
-## Fourth review (independent, focused)
+## Fourth review (internal, focused)
 
 A focused independent review of the referrer allow-list (`b2c62fa`) and
 of swaps sweeping LP fees (`bf90e03`) found no critical, high or medium
@@ -357,7 +359,7 @@ issues. Its findings and what was done:
 | U-3 (I-3) | `check_lp` and `check_referrer_entry` derive the account's address although the owner, magic and stored fields already identify it (only `enable_lp` and `allow_referrer` write those magics, at the derived address) | Info | Not changed. Measured: dropping the LP state's derivation saves 1,617 compute units a swap with LP (13,278 to 11,661), but then a program-owned copy of an LP state at another address is accepted (the substitution matrix in `lp_instructions_refuse_every_substitution` fails). Such a copy can't be made on chain, but nothing else in the account refuses it without a layout change (the account doesn't hold its own address), so the derivation stays | `lp_instructions_refuse_every_substitution`, `only_allowed_referrers_are_paid` |
 | U-4 | Partner front-running: the partner can revoke an allow-list entry just ahead of a trade naming that referrer; the trade fails with REFERRER_NOT_ALLOWED (33) and the trader loses only the transaction fee | Info | Accepted and documented (trust model below). The page names a referrer only when its entry exists | `only_allowed_referrers_are_paid` (a revoked referrer is refused) |
 
-## Holder rewards review (independent, focused)
+## Holder rewards review (internal, focused)
 
 An independent review of holder rewards at `4da3c65` found no critical or
 high issue. Its findings, each fixed with a test that failed on the code
@@ -378,7 +380,7 @@ curve's `holder_inactive` at 368, `holder_settle` (now activates), the
 holder vault's books (`held ≥ holder_staked + holder_inactive`), the
 claim that only activates, and the relative minimum in the trade's split.
 
-## Raydium CPMM graduation review (independent, focused)
+## Raydium CPMM graduation review (internal, focused)
 
 An independent review of `graduate_cpmm` and `claim_cpmm_fees` at
 `004ce96` (before any devnet deployment), run with the real CPMM program
@@ -451,6 +453,19 @@ so; vesting starts at the actual graduation slot.
   and the tests missed two faults at extreme prices (now caught). A trade
   that moves the price by under 1 bps still records nothing (accepted).
 
+* **Full internal audit of `1dcb938`** (AI-assisted, three separate
+  reviewers: trading, the pool and graduation, the backend and tools).
+  No finding above informational in the programs, which are unchanged.
+  Their minor points are in the limitations below, or for the next program
+  change: `sell_exact_out` of 0 can fail without an error code (nothing
+  moves). New VM tests cover launches at the config limits, addresses sent
+  SOL ahead of time, a 10 MB curve account and the pool's share value,
+  checked without the model. In the tools, a keypair file in the wrong
+  format was printed in the error, and a reply lost while creating a buffer
+  hid its address; both fixed, with tests. `deploy.mjs` now needs the
+  audited build's digest on mainnet. 100,000 random programs compiled with
+  the pinned rattlec `f8f0eee` behaved as its reference interpreter does.
+
 Devnet is unchanged: both programs at `76564a4`.
 
 ### The rattlec v0.4.0 move review (`eb8d89f`)
@@ -505,6 +520,17 @@ made to show a false ✓. Its findings, all in the page's verify:
   Rounding dust (always in the curve's or pool's favour) stays the same way.
 * **Anyone can graduate** a sold-out launch and pays the pool's rent;
   amounts are fixed by the config, so the caller can't change them.
+* **The caller pays Raydium's creation fee as it is when the transaction
+  runs.** `graduate_cpmm` takes no limit on it, so if Raydium raised it
+  just before, the caller pays the new fee. Graduate from a wallet that
+  holds little more than one graduation costs.
+* **CPMM fee claims need AmmConfig to keep its size** (236 bytes), the
+  sweep-only mode included. If Raydium changed it, those claims would fail
+  until the launchpad is upgraded, so change this check before ever making
+  the program immutable.
+* **A partner can spoil a revoked referrer entry**: sending rent back to it
+  in the transaction that revokes it leaves an account that can't be
+  allowed again. Trades refuse it, and only the partner can do this.
 * **Fees in both tokens are a partner's choice** per config; base fees and
   base referrals are paid in the launch's own token.
 * **Unstaked LP earns part of its fees.** Its fees go to the reserve,

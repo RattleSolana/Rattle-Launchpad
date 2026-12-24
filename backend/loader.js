@@ -65,3 +65,30 @@ export function funding(changes, allowance, floor) {
   }
   return { peak, held, need: max(peak, held + allowance) + floor };
 }
+
+const LOST = /fetch failed|ECONN|socket|network|time(d )?out|expired|block height exceeded|already in use/i;
+
+/**
+ * Sends a transaction that must not be sent twice. When the reply is lost,
+ * the transaction may still have landed: `landed` reads the chain for its
+ * effect. Returns the signature, or null if only the effect was seen.
+ */
+export async function sendOnce(send, landed, { tries = 45, wait = 2000 } = {}) {
+  try {
+    return await send();
+  } catch (error) {
+    for (let i = 0; i < tries && LOST.test(String(error?.message ?? error)); i++) {
+      if (await landed().catch(() => false)) return null;
+      await new Promise((r) => setTimeout(r, wait));
+    }
+    throw error;
+  }
+}
+
+/** Is this an open buffer of `size` bytes that `authority` can write and close? */
+export function openBuffer(account, authority, size) {
+  return !!account && account.owner.toBase58() === "BPFLoaderUpgradeab1e11111111111111111111111" && !account.executable &&
+    account.data.length >= BUFFER_HEADER && (size === undefined || account.data.length === size) &&
+    account.data.readUInt32LE(0) === 1 && account.data[4] === 1 &&
+    authority.toBuffer().equals(account.data.subarray(5, BUFFER_HEADER));
+}

@@ -18,11 +18,12 @@ import {
   Connection, Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction, sendAndConfirmTransaction,
 } from "@solana/web3.js";
 import * as v3 from "../launchpad_v3.js";
+import { loadKeypair } from "../keypair.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 // STATE=<file>.json (in backend/) keeps another cluster's state apart (test/local_v3.sh).
 const statePath = resolve(here, "..", process.env.STATE ?? "devnet_v3.json");
-const payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(process.env.KEYPAIR, "utf8"))));
+const payer = loadKeypair(process.env.KEYPAIR);
 const me = payer.publicKey;
 
 async function retryingFetch(url, init) {

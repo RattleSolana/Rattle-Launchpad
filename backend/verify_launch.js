@@ -84,12 +84,16 @@ async function snapshot(conn, address, report) {
   return { get, keys, k, curve, config: current, slot: BigInt(report.slot) };
 }
 
-async function checkPrograms(get) {
+async function checkPrograms(get, report) {
+  report.upgradeAuthorities = {};
   for (const [name, program] of programs) {
     let bytes;
     try { bytes = deployedBytes(program, get(program), get(programData(program))); }
     catch { throw new VerificationError(`Invalid ${name} program linkage.`, "invalid"); }
     check(await matches(bytes, FROZEN[name]), `Deployed ${name} differs from the frozen release.`);
+    // Whoever this is can replace the program after this snapshot.
+    const { data } = get(programData(program));
+    report.upgradeAuthorities[name] = data[12] === 1 ? new PublicKey(data.subarray(13, 45)) : null;
   }
 }
 
@@ -284,7 +288,7 @@ export async function verifyLaunch(conn, address, { graduationSignature } = {}) 
       sold: curve.sold, saleAmount: config.saleAmount, reserve: curve.reserve, target: config.threshold,
     });
     checkIdentity(snapshotData, report);
-    await checkPrograms(get);
+    await checkPrograms(get, report);
     check(get(lp.CPMM_PROGRAM_ID)?.executable, "Raydium program unavailable.");
     try {
       report.tier = { address: k.ammConfig, ...ammTerms(get(k.ammConfig)) };

@@ -3,7 +3,7 @@
 // verification, a SOL launch graduating on Raydium and a legacy pool run.
 //
 //   DRY_RUN=1 node scripts/devnet_v3_upgrade.mjs [commit]
-//   KEYPAIR=payer.json node scripts/devnet_v3_upgrade.mjs --execute [commit]
+//   KEYPAIR=payer.keypair.json node scripts/devnet_v3_upgrade.mjs --execute [commit]
 //   npm run e2e:upgrade  (isolated local rehearsal, no public transactions)
 //
 // The commit defaults to the freeze candidate below. Before anything is
@@ -38,9 +38,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { Connection, Keypair, LAMPORTS_PER_SOL, PublicKey } from "@solana/web3.js";
+import { Connection, LAMPORTS_PER_SOL, PublicKey } from "@solana/web3.js";
 import * as v3 from "../launchpad_v3.js";
 import { checkNetwork, DEVNET_RPC } from "../network.js";
+import { loadKeypair } from "../keypair.js";
 import { checkBinary, gitSources, rebuildRelease, releaseByCommit } from "../release.js";
 import { deployment, matches, RELEASES } from "../deployment.js";
 import { verifyDependencies } from "../fixtures.js";
@@ -75,7 +76,7 @@ const git = (...a) => execFileSync("git", a, { cwd: repo, encoding: "utf8" }).tr
 const step = (s) => console.log(`\n== ${s}`);
 
 if (!dry && !process.env.KEYPAIR) {
-  console.error("usage: KEYPAIR=payer.json node scripts/devnet_v3_upgrade.mjs --execute [commit]");
+  console.error("usage: KEYPAIR=payer.keypair.json node scripts/devnet_v3_upgrade.mjs --execute [commit]");
   process.exit(2);
 }
 const rpc = process.env.RPC ?? DEVNET_RPC;
@@ -102,7 +103,7 @@ const network = await checkNetwork(conn);
 const expected = args.local ? "local" : "devnet";
 if (network !== expected) throw new Error(`Expected ${expected}, received ${network}.`);
 console.log(network);
-let payer = dry ? null : Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(process.env.KEYPAIR, "utf8")))).publicKey;
+let payer = dry ? null : loadKeypair(process.env.KEYPAIR).publicKey;
 
 step("2. commit");
 const commit = git("rev-parse", "--verify", (positionals[0] ?? FREEZE_CANDIDATE) + "^{commit}");
@@ -149,6 +150,9 @@ const programs = [
 // Cross-check both independent builds before funding either upgrade.
 const publicExecution = !args.local && !dry;
 if (publicExecution && !(await onMain(commit))) throw new Error("GitHub doesn't show the release on main");
+if (!args.local && dry && !(await onMain(commit).catch(() => false))) {
+  console.log("WARNING: GitHub doesn't show this commit on the public main. --execute will refuse until it is pushed there unchanged (no squash, no rebase).");
+}
 const independent = await rebuildRelease(commit, publicExecution ? (async (url) => {
   const r = await fetch(url);
   if (!r.ok) throw new Error("Public release source unavailable: " + r.status);
@@ -237,7 +241,7 @@ try {
     const path = join(tmp, `${p.name}.so`);
     writeFileSync(path, p.so);
     const before = BigInt(await conn.getBalance(payer));
-    run("node", ["scripts/upgrade.mjs", p.id.toBase58(), path, "--execute"]);
+    run("node", ["scripts/upgrade.mjs", p.id.toBase58(), path, "--sha256", release[p.name][1], "--execute"]);
     console.log(`spent ${sol(before - BigInt(await conn.getBalance(payer)))}`);
   }
 } finally {

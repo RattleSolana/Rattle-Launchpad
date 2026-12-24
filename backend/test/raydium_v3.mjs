@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { setTimeout as pause } from "node:timers/promises";
-import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import { Connection, PublicKey } from "@solana/web3.js";
 import { DEVNET_RPC, checkTestNetwork } from "../network.js";
 import { deployment } from "../deployment.js";
 import * as lp from "../launchpad_v3.js";
@@ -12,12 +12,13 @@ import * as op from "../operations.js";
 import * as ray from "../raydium.js";
 import { execute, prepare } from "../transactions.js";
 import { verifyLaunch } from "../verify_launch.js";
+import { loadKeypair } from "../keypair.js";
 
 const conn = new Connection(process.env.RPC ?? DEVNET_RPC, "confirmed");
 const chain = await deployment(conn);
 assert(chain.cpmm, chain.reason);
 assert.equal(await checkTestNetwork(conn), chain.network);
-const payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(process.env.KEYPAIR))));
+const payer = loadKeypair(process.env.KEYPAIR);
 const me = payer.publicKey;
 const initial = await conn.getBalance(me, "confirmed");
 assert(initial >= 300_000_000, "This run needs 0.3 SOL on the test network.");

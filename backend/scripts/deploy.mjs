@@ -3,9 +3,11 @@
 // and deploys with a maximum data length in one transaction, reads the
 // deployed bytes back, and, if asked, hands the upgrade authority on.
 //
-//   KEYPAIR=payer.json PROGRAM_KEYPAIR=program.json \
-//     node scripts/deploy.mjs <program.so> [--max-len <bytes>] [--authority <address>] [--execute]
+//   KEYPAIR=payer.keypair.json PROGRAM_KEYPAIR=program.keypair.json \
+//     node scripts/deploy.mjs <program.so> [--sha256 <hex>] [--max-len <bytes>] [--authority <address>] [--execute]
 //
+// --sha256    the audited build's digest; the file must match. Required on
+//             mainnet, where nothing else ties the file to the release.
 // --max-len   room for later upgrades (default: program size for loaders
 //             that resize during Upgrade, otherwise program size + 25%).
 // --authority the upgrade authority to hand on to once the bytes are
@@ -18,12 +20,14 @@
 // On mainnet (by genesis hash) it refuses unless given
 // --i-know-this-is-mainnet and CONFIRM=<the program's address>.
 // If a run stops after the buffer is made, `scripts/upgrade.mjs
-// --close-buffer <address> --execute` returns the SOL the buffer holds on devnet.
+// --close-buffer <address> --execute` returns the SOL the buffer holds.
 
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { loaderFeatures, BUFFER_HEADER, PROGRAMDATA_HEADER, CHUNK, MAX_PROGRAM_BYTES } from "../loader.js";
+import { loaderFeatures, BUFFER_HEADER, PROGRAMDATA_HEADER, CHUNK, MAX_PROGRAM_BYTES, openBuffer, sendOnce } from "../loader.js";
 import { checkNetwork, MAINNET_GENESIS } from "../network.js";
+import { loadKeypair } from "../keypair.js";
 import {
   Connection, Keypair, PublicKey, SystemProgram, Transaction, TransactionInstruction,
   SYSVAR_RENT_PUBKEY, SYSVAR_CLOCK_PUBKEY, sendAndConfirmTransaction,
@@ -35,19 +39,19 @@ const SIG_FEE = 5000;
 
 const { values: args, positionals, tokens } = parseArgs({
   options: { "max-len": { type: "string" }, authority: { type: "string" }, execute: { type: "boolean" },
+    sha256: { type: "string" },
     "i-know-this-is-mainnet": { type: "boolean" } }, allowPositionals: true, tokens: true,
 });
 const [soPath] = positionals;
 if (positionals.length !== 1 || tokens.length !== 1 + Object.keys(args).length || !process.env.KEYPAIR || !process.env.PROGRAM_KEYPAIR) {
-  console.error("usage: KEYPAIR=payer.json PROGRAM_KEYPAIR=program.json node scripts/deploy.mjs <program.so> [--max-len <bytes>] [--authority <address>] [--execute]");
+  console.error("usage: KEYPAIR=payer.keypair.json PROGRAM_KEYPAIR=program.keypair.json node scripts/deploy.mjs <program.so> [--sha256 <hex>] [--max-len <bytes>] [--authority <address>] [--execute]");
   process.exit(2);
 }
 const dry = !args.execute || process.env.DRY_RUN === "1";
 const rpc = process.env.RPC ?? "http://127.0.0.1:8899";
 const conn = new Connection(rpc, "confirmed");
-const load = (p) => Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(p, "utf8"))));
-const payer = load(process.env.KEYPAIR);
-const program = load(process.env.PROGRAM_KEYPAIR);
+const payer = loadKeypair(process.env.KEYPAIR);
+const program = loadKeypair(process.env.PROGRAM_KEYPAIR);
 const so = readFileSync(soPath);
 const newAuthority = args.authority === undefined ? null : new PublicKey(args.authority);
 const [programData] = PublicKey.findProgramAddressSync([program.publicKey.toBytes()], LOADER);
@@ -69,6 +73,9 @@ const send = (ixs, signers = []) => retry(() => sendAndConfirmTransaction(conn, 
 
 if (payer.publicKey.equals(program.publicKey)) throw new Error("Use a new program address distinct from the payer.");
 if (so.length < 64 || so.length > MAX_PROGRAM_BYTES || so.readUInt32LE() !== 0x464c457f) throw new Error("Expected an ELF program.");
+const sha256 = createHash("sha256").update(so).digest("hex");
+console.log(`sha256 ${sha256}`);
+if (args.sha256 !== undefined && args.sha256 !== sha256) throw new Error("The program doesn't match --sha256.");
 if (newAuthority && [program.publicKey, programData, LOADER, SystemProgram.programId].some((k) => k.equals(newAuthority))) {
   throw new Error(`${newAuthority.toBase58()} can never sign: refusing to hand the authority to it`);
 }
@@ -79,6 +86,7 @@ if (genesis === MAINNET_GENESIS) {
   if (!args["i-know-this-is-mainnet"] || process.env.CONFIRM !== program.publicKey.toBase58()) {
     throw new Error(`Refusing mainnet. Add --i-know-this-is-mainnet and CONFIRM=${program.publicKey.toBase58()}`);
   }
+  if (args.sha256 === undefined) throw new Error("Refusing mainnet without --sha256, the audited build's digest.");
 } else {
   await checkNetwork(conn);
   if (args["i-know-this-is-mainnet"]) throw new Error("Expected mainnet, check the selected RPC.");
@@ -121,15 +129,16 @@ if (dry) {
 
 // 3. The buffer, and its bytes.
 const buffer = Keypair.generate();
-await send([
+// Named before anything is sent: a lost reply must not hide a funded buffer.
+console.log(`buffer ${buffer.publicKey.toBase58()} (if this run stops, recover its SOL with scripts/upgrade.mjs --close-buffer and this address)`);
+await sendOnce(() => send([
   SystemProgram.createAccount({ fromPubkey: payer.publicKey, newAccountPubkey: buffer.publicKey, lamports: Number(bufferRent), space: BUFFER_HEADER + so.length, programId: LOADER }),
   new TransactionInstruction({
     programId: LOADER,
     keys: [{ pubkey: buffer.publicKey, isSigner: false, isWritable: true }, { pubkey: payer.publicKey, isSigner: false, isWritable: false }],
     data: u32(0), // InitializeBuffer
   }),
-], [buffer]);
-console.log("buffer", buffer.publicKey.toBase58());
+], [buffer]), async () => openBuffer(await conn.getAccountInfo(buffer.publicKey, "confirmed"), payer.publicKey, BUFFER_HEADER + so.length));
 for (let at = 0; at < so.length; at += CHUNK) {
   const bytes = so.subarray(at, at + CHUNK);
   await send([new TransactionInstruction({
@@ -142,7 +151,7 @@ for (let at = 0; at < so.length; at += CHUNK) {
 console.log();
 
 // 4. The program account and the deploy, in one transaction.
-const sig = await send([
+const sig = await sendOnce(() => send([
   SystemProgram.createAccount({ fromPubkey: payer.publicKey, newAccountPubkey: program.publicKey, lamports: Number(programRent), space: PROGRAM_SIZE, programId: LOADER }),
   new TransactionInstruction({
     programId: LOADER,
@@ -158,8 +167,8 @@ const sig = await send([
     ],
     data: Buffer.concat([u32(2), u64(maxLen)]), // DeployWithMaxDataLen
   }),
-], [program]);
-console.log("deployed:", sig);
+], [program]), async () => !!(await conn.getAccountInfo(program.publicKey, "confirmed"))?.executable);
+console.log("deployed:", sig ?? "the reply was lost, and the chain shows the program");
 
 // 5. The deployed bytes are the file's, and the payer is the authority.
 async function check(authority) {
@@ -182,7 +191,7 @@ await check(payer.publicKey);
 
 // 6. The authority handed on.
 if (newAuthority) {
-  await send([new TransactionInstruction({
+  await sendOnce(() => send([new TransactionInstruction({
     programId: LOADER,
     keys: [
       { pubkey: programData, isSigner: false, isWritable: true },
@@ -190,7 +199,10 @@ if (newAuthority) {
       { pubkey: newAuthority, isSigner: false, isWritable: false },
     ],
     data: u32(4), // SetAuthority
-  })]);
+  })]), async () => {
+    const pd = await conn.getAccountInfo(programData, "confirmed");
+    return pd.data[12] === 1 && newAuthority.toBuffer().equals(pd.data.subarray(13, 45));
+  });
   await check(newAuthority);
 }
 console.log(`left: ${sol(await retry(() => conn.getBalance(payer.publicKey)))}`);

@@ -21,6 +21,24 @@ const numbers = [
 ];
 const flags = ["baseFees", "referrerAllowlist", "burnLp"];
 
+// With a dynamic fee, tiny trades across a price jump between segments can
+// hold the fee up (SPEC-v3, Fees). The program accepts such a config.
+function priceJumps({ segments, dynMaxBps }) {
+  if (dynMaxBps === 0n) return [];
+  const warnings = [];
+  let start = 0n;
+  for (let i = 0; i + 1 < segments.length; i++) {
+    const [end, vq, vt] = segments[i], [, nextQ, nextT] = segments[i + 1];
+    const left = vt - (end - start);
+    // Prices either side: vq * vt / left^2 and nextQ / nextT.
+    const a = vq * vt * nextT, b = nextQ * left * left;
+    const move = ((a > b ? a - b : b - a) * 10_000n) / a;
+    if (move >= 10n) warnings.push(`The price jumps ${move} bps between segments ${i + 1} and ${i + 2}. Tiny trades there can raise the dynamic fee to its cap.`);
+    start = end;
+  }
+  return warnings;
+}
+
 export function configPlan(raw, partner, id) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Expected config terms as a JSON object.");
   const fields = new Set([...numbers, ...flags, "segments", "quoteMint", "feeRecipient", "leftoverReceiver"]);
@@ -49,7 +67,7 @@ export function configPlan(raw, partner, id) {
   const summary = {
     config: lp.configAddress(partner, id), partner, quoteMint, feeRecipient, leftoverReceiver,
     target: checked.threshold, totalSupply: params.totalSupply, saleAmount: checked.saleAmount,
-    ...lp.graduation({ ...params, ...checked }), terms: params,
+    ...lp.graduation({ ...params, ...checked }), terms: params, warnings: priceJumps(params),
   };
   const tx = new Transaction().add(lp.createConfigIx(partner, id, quoteMint, feeRecipient, leftoverReceiver, params));
   return { tx, summary };

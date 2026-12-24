@@ -10,6 +10,7 @@ import { rebuildRelease } from "../release.js";
 import { BUFFER_HEADER } from "../loader.js";
 import { fetchProgramBytes, LOADER_V3 } from "../vendor/verify.js";
 import { conn, wallet, work } from "./local_operator.mjs";
+import { loadKeypair } from "../keypair.js";
 
 function run(name, args, expected, signer, program, failure = false, dry = false) {
   const result = spawnSync(process.execPath, ["scripts/" + name + ".mjs", ...args], {
@@ -52,7 +53,7 @@ async function buffer(payer) {
 try {
   const payer = await wallet("deploy", 8_000_000_000);
   const other = await wallet("authority");
-  const signer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(payer.path))));
+  const signer = loadKeypair(payer.path);
   const close = await buffer(signer), keep = await buffer(signer);
   const args = ["--close-buffer", close.toBase58()];
   run("upgrade", args, /DRY_RUN: nothing sent/, payer);

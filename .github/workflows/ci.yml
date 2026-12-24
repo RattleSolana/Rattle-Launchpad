@@ -14,17 +14,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: RattleSolana/rattlec
           ref: eee9c6df9c64ac21383cff5d95dbcc9b195991e5
           path: .proof-compiler
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       - name: Build the proof compiler and install the pinned solver
@@ -40,7 +40,7 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npm run verify:proofs -- --out "$RUNNER_TEMP/proofs"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: source-proofs
           path: ${{ runner.temp }}/proofs
@@ -50,13 +50,25 @@ jobs:
     name: Launchpad and pool in Solana's VM
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Install the Solana CLI
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the Solana CLI (checked against its sha256)
         run: |
-          sh -c "$(curl -sSfL https://release.anza.xyz/v3.1.10/install)"
-          echo "$HOME/.local/share/solana/install/active_release/bin" >> "$GITHUB_PATH"
+          curl -sSfL -o "$RUNNER_TEMP/agave.tar.bz2" \
+            "https://github.com/anza-xyz/agave/releases/download/v4.5.0/solana-release-x86_64-unknown-linux-gnu.tar.bz2"
+          echo "cac2dbc6ac279d0742baa5750d6ce09fded5fbac18409afce862ff97b56ceb5f  $RUNNER_TEMP/agave.tar.bz2" | sha256sum -c -
+          tar -xjf "$RUNNER_TEMP/agave.tar.bz2" -C "$RUNNER_TEMP"
+          rm "$RUNNER_TEMP/agave.tar.bz2"
+          echo "$RUNNER_TEMP/solana-release/bin" >> "$GITHUB_PATH"
       - name: Fetch the Token Metadata and Raydium fixtures
         run: tests/fetch-fixtures.sh
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Check the fixtures against their recorded digests
+        working-directory: backend
+        run: npm ci --ignore-scripts && npm run -s verify:fixtures
       - name: Install Clippy for the pinned Rust toolchain
         working-directory: tests
         run: |
@@ -71,21 +83,19 @@ jobs:
           V3_CASES: "100000"
           V3_VM_CASES: "400"
         run: cargo test --release --locked
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
       - name: Compare backend quotes with the VM reference model
         working-directory: backend
-        run: npm ci --ignore-scripts && npm run verify:quotes
+        run: npm run verify:quotes
 
   backend:
     name: Launchpad operator and backend client
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0 # Verify the release using the recorded source revision.
-      - uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
       - working-directory: backend

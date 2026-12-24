@@ -124,7 +124,9 @@ RPC values for the decision.
 An upgrade requires separate owner approval, sufficient devnet funding
 and the dedicated upgrade authority. The [upgrade tool](../backend/scripts/devnet_v3_upgrade.mjs)
 defaults to a dry run. `DRY_RUN=1` also prevents a submission with
-`--execute` present. Only after approval and a funded dry run, set
+`--execute` present. The release commit must be on the
+public `main` with its hash unchanged: never squash or rebase it.
+Only after approval and a funded dry run, set
 `KEYPAIR` to the dedicated signer file outside the repository and run
 the following from `backend/`.
 
@@ -144,7 +146,8 @@ verification reports alongside [historical deployments](LEGACY.md).
 If interrupted, inspect the balances, transaction signatures and installed
 images before retrying. A repeated upgrade skips a matching image. A
 new execution can still launch new test tokens. The low-level loader
-commands also default to dry runs. For an interrupted upload, use
+commands also default to dry runs. For an interrupted upload, take the
+buffer address the tool printed before it started and use
 `node scripts/upgrade.mjs --close-buffer "$BUFFER"` to inspect only that
 address. After checking the buffer is disposable, the authorized signer
 can add `--execute` to reclaim its lamports. Leave unrelated buffers alone.

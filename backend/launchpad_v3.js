@@ -328,7 +328,8 @@ export function baseRate(c, e) {
 
 function decayedVol(c, curve, now) {
   if (c.dynMaxBps === 0n) return 0n;
-  let h = (now - curve.volSlot) / c.dynHalfLife;
+  // An RPC node can be behind the slot the curve last traded in.
+  let h = now > curve.volSlot ? (now - curve.volSlot) / c.dynHalfLife : 0n;
   if (h > 63n) h = 63n;
   return curve.vol >> h;
 }
@@ -337,7 +338,7 @@ function decayedVol(c, curve, now) {
 export function rate(c, curve, now) {
   let dynamic = (decayedVol(c, curve, now) * c.dynFactor) / BPS;
   if (dynamic > c.dynMaxBps) dynamic = c.dynMaxBps;
-  return baseRate(c, now - curve.launchSlot) + dynamic;
+  return baseRate(c, now > curve.launchSlot ? now - curve.launchSlot : 0n) + dynamic;
 }
 
 /**
@@ -962,22 +963,35 @@ export function decodeMetadata(data) {
 /**
  * The curve trades in a transaction, read from the program's own log: each
  * trade instruction (kinds 2–5) logs `tokens, quote, fee, rate, referral`,
- * where `quote` is what the curve's reserve moved, before fees. Returns
- * [{ signature, time, kind, buy, tokens, quote, fee, trader }] in instruction order.
+ * where `quote` is what the curve's reserve moved, before fees. Any program
+ * can log a line of that shape, so only lines logged by the launchpad
+ * itself count, each for the instruction that was running. Trades another
+ * program makes on someone's behalf aren't listed. Returns
+ * [{ signature, time, curve, kind, buy, tokens, quote, fee, trader }] in instruction order.
  */
 export function tradesIn(signature, tx) {
   if (!tx?.meta || tx.meta.err) return [];
   const msg = tx.transaction.message;
   const keys = msg.staticAccountKeys ?? msg.accountKeys;
-  const ixs = msg.compiledInstructions
-    .filter((i) => keys[i.programIdIndex].equals(PROGRAM_ID) && i.data[0] >= 2 && i.data[0] <= 5);
-  const logs = (tx.meta.logMessages ?? [])
-    .map((l) => l.match(/^Program log: 0x([0-9a-f]+), 0x([0-9a-f]+), 0x([0-9a-f]+), 0x([0-9a-f]+), 0x([0-9a-f]+)$/))
-    .filter(Boolean);
-  return ixs.slice(0, logs.length).map((ins, i) => {
-    const [tokens, quote, fee] = logs[i].slice(1, 4).map((h) => BigInt(`0x${h}`));
+  const ixs = msg.compiledInstructions.filter((i) => keys[i.programIdIndex].equals(PROGRAM_ID));
+  const running = [], logged = [];
+  for (const line of tx.meta.logMessages ?? []) {
+    const invoke = line.match(/^Program (\w+) invoke \[\d+\]$/);
+    if (invoke) {
+      running.push(invoke[1]);
+      if (running.length === 1 && invoke[1] === PROGRAM_ID.toBase58()) logged.push(null);
+    } else if (/^Program \w+ (success|failed)/.test(line)) running.pop();
+    else if (running.length === 1 && running[0] === PROGRAM_ID.toBase58()) {
+      const m = line.match(/^Program log: 0x([0-9a-f]+), 0x([0-9a-f]+), 0x([0-9a-f]+), 0x([0-9a-f]+), 0x([0-9a-f]+)$/);
+      if (m) logged[logged.length - 1] = m.slice(1, 4).map((h) => BigInt(`0x${h}`));
+    }
+  }
+  return ixs.flatMap((ins, i) => {
     const kind = ins.data[0];
-    return { signature, time: tx.blockTime ?? 0, kind, buy: kind <= 3, tokens, quote, fee, trader: keys[ins.accountKeyIndexes[2]] };
+    if (kind < 2 || kind > 5 || !logged[i]) return [];
+    const [tokens, quote, fee] = logged[i];
+    const at = (n) => keys[ins.accountKeyIndexes[n]];
+    return [{ signature, time: tx.blockTime ?? 0, curve: at(0), kind, buy: kind <= 3, tokens, quote, fee, trader: at(2) }];
   });
 }
 
@@ -1009,7 +1023,7 @@ export async function fetchTrades(conn, curve, limit = 50, cache = new Map()) {
       if (!tx) continue; // not indexed yet: read it next time
       cache.set(sig, tradesIn(sig, tx));
     }
-    out.push(...cache.get(sig));
+    out.push(...cache.get(sig).filter((t) => t.curve?.equals(curve)));
   }
   return out.sort((a, b) => a.time - b.time);
 }

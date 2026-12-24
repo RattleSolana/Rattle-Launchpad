@@ -42,7 +42,10 @@ These aren't done, and each one blocks a mainnet deploy:
    (`--authority`), reading that back too. It prices every step from the
    cluster's rent first and defaults to a dry run. Writing requires
    `--execute`. On mainnet it also refuses
-   without `--i-know-this-is-mainnet` and `CONFIRM=<program address>`.
+   without `--i-know-this-is-mainnet`, `CONFIRM=<program address>` and
+   `--sha256 <the audited build's digest>`. If it stops after making its
+   buffer, `upgrade.mjs --close-buffer` recovers the SOL, on mainnet with
+   `--i-know-this-is-mainnet` and `CONFIRM=<buffer address>`.
    [`backend/test/deploy_local.sh`](../backend/test/deploy_local.sh) tests it,
    with `upgrade.mjs`, against a local `solana-test-validator` only. That
    validator must be Agave 4.x: these programs are sBPF v3, which 3.1's
@@ -114,7 +117,7 @@ be either:
   ```console
   rattle authority show <program-id> --cluster <mainnet RPC>
   rattle authority transfer <program-id> --to <vault-address> \
-      --cluster <mainnet RPC> --keypair deployer.json --i-know-this-is-mainnet
+      --cluster <mainnet RPC> --keypair deployer.keypair.json --i-know-this-is-mainnet
   rattle authority show <program-id> --cluster <mainnet RPC>
   ```
 

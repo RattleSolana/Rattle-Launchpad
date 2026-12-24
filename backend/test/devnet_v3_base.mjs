@@ -17,11 +17,12 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { Connection, Keypair, PublicKey, Transaction, TransactionInstruction, sendAndConfirmTransaction } from "@solana/web3.js";
 import * as v3 from "../launchpad_v3.js";
+import { loadKeypair } from "../keypair.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const statePath = join(here, "..", "devnet_v3_base.json");
 const usdcState = JSON.parse(readFileSync(join(here, "..", "devnet_v3.json"), "utf8"));
-const payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(process.env.KEYPAIR, "utf8"))));
+const payer = loadKeypair(process.env.KEYPAIR);
 const me = payer.publicKey;
 const usdc = new PublicKey(usdcState.quoteMint);
 

@@ -36,7 +36,9 @@ Concurrent trades can change the result of a later invocation.
 
 - **Source and identity.** The recorded commit and source digest must match
   the frozen release. The loader accounts for both Rattle programs must
-  point to that pair of compiled binaries, allowing zero padding. The
+  point to that pair of compiled binaries, allowing zero padding.
+  `upgradeAuthorities` names who can still replace each program after this
+  check, or `null` if nobody can. The
   verifier derives the config, mint, authority and vault addresses,
   checks the account owners and recomputes the curve's segment offsets,
   sale amount, target and pool inventory. It checks the metadata PDA,

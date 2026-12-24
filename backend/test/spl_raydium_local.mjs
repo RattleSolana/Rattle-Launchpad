@@ -3,12 +3,13 @@
 import assert from "node:assert/strict";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { Keypair, PublicKey, Transaction, TransactionInstruction, sendAndConfirmTransaction } from "@solana/web3.js";
+import { PublicKey, Transaction, TransactionInstruction, sendAndConfirmTransaction } from "@solana/web3.js";
 import * as lp from "../launchpad_v3.js";
 import { readLaunch } from "../operations.js";
 import { cli, conn, send, waitForPool, waitForSlot, wallet, work } from "./local_operator.mjs";
+import { loadKeypair } from "../keypair.js";
 
-const payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(process.env.KEYPAIR))));
+const payer = loadKeypair(process.env.KEYPAIR);
 const trader = { key: payer.publicKey.toBase58(), path: process.env.KEYPAIR };
 const quote = new PublicKey(JSON.parse(readFileSync(process.env.STATE)).quoteMint);
 const balance = (user, mint) => lp.fetchBalance(conn, new PublicKey(user.key), mint);

@@ -7,3 +7,6 @@ backend/local_v3*.json
 backend/devnet_v3*.json
 .env
 *.keypair.json
+payer.json
+program.json
+deployer.json

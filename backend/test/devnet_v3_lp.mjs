@@ -13,13 +13,14 @@ import { checkTestNetwork } from "../network.js";
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { Connection, Keypair, PublicKey, sendAndConfirmTransaction } from "@solana/web3.js";
+import { Connection, PublicKey, sendAndConfirmTransaction } from "@solana/web3.js";
 import * as v3 from "../launchpad_v3.js";
+import { loadKeypair } from "../keypair.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const base = JSON.parse(readFileSync(join(here, "..", "devnet_v3_base.json"), "utf8"));
 const usdc = new PublicKey(JSON.parse(readFileSync(join(here, "..", "devnet_v3.json"), "utf8")).quoteMint);
-const payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(readFileSync(process.env.KEYPAIR, "utf8"))));
+const payer = loadKeypair(process.env.KEYPAIR);
 const me = payer.publicKey;
 
 async function retryingFetch(url, init) {

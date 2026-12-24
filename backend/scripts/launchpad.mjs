@@ -3,7 +3,8 @@
 // Changing state requires both --execute and a matching explicit keypair.
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { Connection, Keypair, PublicKey } from "@solana/web3.js";
+import { Connection, PublicKey } from "@solana/web3.js";
+import { loadKeypair } from "../keypair.js";
 import * as lp from "../launchpad_v3.js";
 import { DEVNET_RPC } from "../network.js";
 import { deployment } from "../deployment.js";
@@ -194,12 +195,7 @@ async function main([command, ...args]) {
   }
   if (!a.execute || process.env.DRY_RUN === "1") return print({ ...summary, simulated: true, submitted: false });
   if (!process.env.KEYPAIR) throw new Error("Set KEYPAIR to a dedicated project keypair file.");
-  let signer;
-  try {
-    signer = Keypair.fromSecretKey(Uint8Array.from(read(process.env.KEYPAIR)));
-  } catch {
-    throw new Error("Unable to load the dedicated signer from KEYPAIR.");
-  }
+  const signer = loadKeypair(process.env.KEYPAIR);
   const result = await execute(conn, prepared, signer);
   print({ ...summary, ...result, submitted: true });
 }
