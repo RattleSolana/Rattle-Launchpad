@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Delete each program check in turn and see whether a test notices.
 
-A check is an `if ... {` line followed by `return ERROR;`. The condition is
-replaced with `false` in a temporary copy and the VM tests run against it.
+A check is an `if ... {` line followed by `return ERROR;`, `return e;` (a
+helper's error passed on) or `return false;`. The condition is replaced with
+`false` in a temporary copy and the VM tests run against it. Where it joins
+several with `||`, each is also left out by itself: FILE:LINE/1 and so on.
 The repository itself is never changed. Fetch the fixtures first.
 
   python3 tests/check_sweep.py --out sweep.tsv --jobs 4
@@ -33,16 +35,40 @@ FILES = ["launchpad.rt", "pool.rt", "cpi.rt"]
 SUITES = ["v3_vm", "v3_mainnet"]
 # Compares release bytes, so it fails on any source change.
 HASH_TEST = "devnet_vm_uses_the_frozen_release"
-RETURN = re.compile(r"^\s*return [A-Z_]+;\s*$")
-CONDITION = re.compile(r"^(\s*(?:\} else )?)if .* \{\s*$", re.S)
+RETURN = re.compile(r"^\s*return (?:[A-Z_]+|e|false);\s*$")
+CONDITION = re.compile(r"^(\s*(?:\} else )?)if (.*) \{\s*$", re.S)
 
 
 def find_checks():
     for name in FILES:
         lines = (ROOT / "programs/v3" / name).read_text().splitlines()
         for i, line in enumerate(lines):
-            if RETURN.match(line):
-                yield name, i + 1, line.strip(), condition_start(lines, i)
+            if not RETURN.match(line):
+                continue
+            start = condition_start(lines, i)
+            if start is None:
+                yield name, str(i + 1), line.strip(), None, None
+                continue
+            # One line for the condition, then blanks, so that the line
+            # numbers kept in the program stay the same.
+            found = CONDITION.match("\n".join(lines[start:i]))
+            blanks = "\n" * (i - start)
+            yield name, str(i + 1), line.strip(), start, f"{found[1]}if false {{{blanks}"
+            parts = alternatives(" ".join(found[2].split()))
+            for j, part in enumerate(parts if len(parts) > 1 else []):
+                rest = " || ".join(parts[:j] + parts[j + 1:])
+                yield name, f"{i + 1}/{j + 1}", f"{line.strip()} without {part}", start, f"{found[1]}if {rest} {{{blanks}"
+
+
+def alternatives(condition):
+    """The conditions joined by `||` outside any brackets."""
+    parts, depth, start = [], 0, 0
+    for i, c in enumerate(condition):
+        depth += (c in "([") - (c in ")]")
+        if depth == 0 and condition.startswith("||", i):
+            parts.append(condition[start:i].strip())
+            start = i + 2
+    return parts + [condition[start:].strip()]
 
 
 def condition_start(lines, i):
@@ -79,7 +105,7 @@ def main():
     p.add_argument("--out", required=True, help="results file, tab separated")
     p.add_argument("--jobs", type=int, default=1, help="copies to run in parallel")
     p.add_argument("--only", action="append", metavar="FILE:LINE",
-                   help="the line of the return; repeatable")
+                   help="the line of the return, with /N for one condition; repeatable")
     p.add_argument("--timeout", type=int, default=1200, help="seconds per run")
     args = p.parse_args()
 
@@ -104,7 +130,7 @@ def main():
                 raise RuntimeError(f"the unchanged programs do not pass: {baseline}")
             while not errors:
                 try:
-                    name, line, code, start = todo.get_nowait()
+                    name, line, code, start, changed = todo.get_nowait()
                 except queue.Empty:
                     return
                 failed = []
@@ -114,8 +140,7 @@ def main():
                     path = repo / "programs/v3" / name
                     original = path.read_text()
                     lines = original.splitlines(keepends=True)
-                    lines[start:line - 1] = [CONDITION.sub(
-                        r"\1if false {", "".join(lines[start:line - 1]).rstrip("\n")) + "\n"]
+                    lines[start:int(line.split("/")[0]) - 1] = [changed]
                     path.write_text("".join(lines))
                     try:
                         found = run_tests(repo, target, args.timeout)
@@ -145,8 +170,8 @@ def main():
             t.join()
 
     with open(args.out, "w") as f:
-        for (name, line), row in sorted(results.items()):
-            f.write("\t".join([name, str(line), *row]) + "\n")
+        for (name, line), row in sorted(results.items(), key=lambda r: (r[0][0], [int(n) for n in r[0][1].split("/")])):
+            f.write("\t".join([name, line, *row]) + "\n")
     counts = {}
     for status, _, _ in results.values():
         counts[status] = counts.get(status, 0) + 1

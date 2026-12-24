@@ -456,3 +456,38 @@ call: as_is=ok longer=BAD_DATA shorter=BAD_DATA extra=WRONG_ACCOUNT_COUNT missin
 8: new=WRONG_PROGRAM twice=DUPLICATE_ACCOUNT
 9: new=NOT_OWNED copy=ok foreign=NOT_OWNED other=ok readonly=NOT_WRITABLE twice=DUPLICATE_ACCOUNT owner=NOT_OWNED short=BAD_TOKEN_ACCOUNT blank=BAD_TOKEN_ACCOUNT
 
+[swap buy (with LP)]
+call: as_is=ok longer=BAD_DATA shorter=BAD_DATA extra=WRONG_ACCOUNT_COUNT missing=WRONG_ACCOUNT_COUNT
+0: new=runtime:AccountDataTooSmall copy=WRONG_ADDRESS foreign=NOT_OWNED other=WRONG_ADDRESS readonly=NOT_WRITABLE owner=NOT_OWNED short=WRONG_ACCOUNT_TYPE blank=WRONG_ACCOUNT_TYPE
+1: new=WRONG_ADDRESS other=WRONG_ADDRESS twice=DUPLICATE_ACCOUNT
+2: new=WRONG_ADDRESS copy=WRONG_ADDRESS foreign=WRONG_ADDRESS other=WRONG_ADDRESS readonly=NOT_WRITABLE twice=DUPLICATE_ACCOUNT owner=runtime:ExternalAccountDataModified short=runtime:InvalidAccountData blank=runtime:InvalidAccountData
+3: new=WRONG_ADDRESS copy=WRONG_ADDRESS foreign=WRONG_ADDRESS other=WRONG_ADDRESS readonly=NOT_WRITABLE twice=DUPLICATE_ACCOUNT owner=runtime:ExternalAccountDataModified short=runtime:InvalidAccountData blank=runtime:InvalidAccountData
+4: stranger=token:4 unsigned=NOT_SIGNER twice=DUPLICATE_ACCOUNT
+5: new=NOT_OWNED copy=ok foreign=NOT_OWNED other=token:4 readonly=NOT_WRITABLE twice=DUPLICATE_ACCOUNT owner=NOT_OWNED short=BAD_TOKEN_ACCOUNT blank=BAD_TOKEN_ACCOUNT
+6: new=NOT_OWNED copy=ok foreign=NOT_OWNED other=WRONG_MINT readonly=NOT_WRITABLE twice=DUPLICATE_ACCOUNT owner=NOT_OWNED short=BAD_TOKEN_ACCOUNT blank=BAD_TOKEN_ACCOUNT
+7: new=WRONG_PROGRAM twice=DUPLICATE_ACCOUNT
+8: new=NOT_OWNED copy=WRONG_ADDRESS foreign=NOT_OWNED other=WRONG_ADDRESS readonly=NOT_WRITABLE twice=DUPLICATE_ACCOUNT owner=NOT_OWNED short=WRONG_ACCOUNT_TYPE blank=WRONG_ACCOUNT_TYPE
+
+[swap sell (with LP)]
+call: as_is=ok longer=BAD_DATA shorter=BAD_DATA extra=WRONG_ACCOUNT_COUNT missing=WRONG_ACCOUNT_COUNT
+0: new=runtime:AccountDataTooSmall copy=WRONG_ADDRESS foreign=NOT_OWNED other=WRONG_ADDRESS readonly=NOT_WRITABLE owner=NOT_OWNED short=WRONG_ACCOUNT_TYPE blank=WRONG_ACCOUNT_TYPE
+1: new=WRONG_ADDRESS other=WRONG_ADDRESS twice=DUPLICATE_ACCOUNT
+2: new=WRONG_ADDRESS copy=WRONG_ADDRESS foreign=WRONG_ADDRESS other=WRONG_ADDRESS readonly=NOT_WRITABLE twice=DUPLICATE_ACCOUNT owner=runtime:ExternalAccountDataModified short=runtime:InvalidAccountData blank=runtime:InvalidAccountData
+3: new=WRONG_ADDRESS copy=WRONG_ADDRESS foreign=WRONG_ADDRESS other=WRONG_ADDRESS readonly=NOT_WRITABLE twice=DUPLICATE_ACCOUNT owner=runtime:ExternalAccountDataModified short=runtime:InvalidAccountData blank=runtime:InvalidAccountData
+4: stranger=token:4 unsigned=NOT_SIGNER twice=DUPLICATE_ACCOUNT
+5: new=NOT_OWNED copy=ok foreign=NOT_OWNED other=ok readonly=NOT_WRITABLE twice=DUPLICATE_ACCOUNT owner=NOT_OWNED short=BAD_TOKEN_ACCOUNT blank=BAD_TOKEN_ACCOUNT
+6: new=NOT_OWNED copy=ok foreign=NOT_OWNED other=WRONG_MINT readonly=NOT_WRITABLE twice=DUPLICATE_ACCOUNT owner=NOT_OWNED short=BAD_TOKEN_ACCOUNT blank=BAD_TOKEN_ACCOUNT
+7: new=WRONG_PROGRAM twice=DUPLICATE_ACCOUNT
+8: new=NOT_OWNED copy=WRONG_ADDRESS foreign=NOT_OWNED other=WRONG_ADDRESS readonly=NOT_WRITABLE twice=DUPLICATE_ACCOUNT owner=NOT_OWNED short=WRONG_ACCOUNT_TYPE blank=WRONG_ACCOUNT_TYPE
+
+[add_liquidity (to a position)]
+call: as_is=ok longer=BAD_DATA shorter=BAD_DATA extra=WRONG_ACCOUNT_COUNT missing=WRONG_ACCOUNT_COUNT
+0: new=NOT_OWNED copy=WRONG_ADDRESS foreign=NOT_OWNED other=WRONG_ADDRESS readonly=NOT_WRITABLE owner=NOT_OWNED short=WRONG_ACCOUNT_TYPE blank=WRONG_ACCOUNT_TYPE
+1: new=WRONG_ADDRESS copy=WRONG_ADDRESS foreign=WRONG_ADDRESS other=WRONG_ADDRESS readonly=NOT_WRITABLE twice=DUPLICATE_ACCOUNT owner=ALREADY_INITIALIZED short=WRONG_ACCOUNT_TYPE blank=WRONG_ACCOUNT_TYPE
+2: stranger=WRONG_ADDRESS unsigned=NOT_SIGNER readonly=NOT_WRITABLE twice=DUPLICATE_ACCOUNT
+3: new=NOT_OWNED copy=ok foreign=NOT_OWNED other=token:4 readonly=NOT_WRITABLE twice=DUPLICATE_ACCOUNT owner=NOT_OWNED short=BAD_TOKEN_ACCOUNT blank=BAD_TOKEN_ACCOUNT
+4: new=NOT_OWNED copy=ok foreign=NOT_OWNED other=WRONG_MINT readonly=NOT_WRITABLE twice=DUPLICATE_ACCOUNT owner=NOT_OWNED short=BAD_TOKEN_ACCOUNT blank=BAD_TOKEN_ACCOUNT
+5: new=WRONG_ADDRESS copy=WRONG_ADDRESS foreign=WRONG_ADDRESS other=WRONG_ADDRESS readonly=NOT_WRITABLE twice=DUPLICATE_ACCOUNT owner=runtime:ExternalAccountDataModified short=runtime:InvalidAccountData blank=runtime:InvalidAccountData
+6: new=WRONG_ADDRESS copy=WRONG_ADDRESS foreign=WRONG_ADDRESS other=WRONG_ADDRESS readonly=NOT_WRITABLE twice=DUPLICATE_ACCOUNT owner=runtime:ExternalAccountDataModified short=runtime:InvalidAccountData blank=runtime:InvalidAccountData
+7: new=ok twice=DUPLICATE_ACCOUNT
+8: new=WRONG_PROGRAM twice=DUPLICATE_ACCOUNT

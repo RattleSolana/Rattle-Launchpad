@@ -2102,6 +2102,37 @@ fn config_limits_are_exact() {
         ] {
             assert_eq!(outcome(env, &with(&[], Some(s)), &payer), want, "segments {s:?}");
         }
+        // Each limit where nothing else refuses the config: a virtual quote
+        // of 0 (tokens for free) or over 2^48, virtual tokens over 2^60, a
+        // pool of under 2^20 tokens.
+        let free = |vq: u64| vec![400_000_000_000_000, vq, 1_000_000_000_000_000, 700_000_000_000_000, 60_000_000_000, 1_200_000_000_000_000];
+        let wide = |vt: u64| vec![400_000_000_000_000, 2_000_000_000_000, vt];
+        let small = |half: u64| vec![half, 1 << 22, 2 * half];
+        let (supply, no_fee) = ((1, 1 << 62), (5, 0));
+        for (s, want) in [
+            (free(1), "ok"),
+            (free(0), "BAD_PARAMS"),
+            (free(1 << 48), "ok"),
+            (free((1 << 48) + 1), "BAD_PARAMS"),
+            (wide(1 << 60), "ok"),
+            (wide((1 << 60) + 1), "BAD_PARAMS"),
+            (small(1 << 21), "ok"),
+            (small((1 << 21) - 2), "BAD_PARAMS"),
+        ] {
+            assert_eq!(outcome(env, &with(&[supply, no_fee], Some(&s)), &payer), want, "segments {s:?}");
+        }
+        // Unknown bits of the fee mode, beside bits that allow the rest.
+        const CPMM: u64 = 64;
+        for (mode, pool_fee, want) in [
+            (1, 30, "ok"),
+            (1 | 1 << 8, 30, "BAD_PARAMS"),
+            (1 | 1 << 15, 30, "BAD_PARAMS"),
+            (1 | CPMM, 0, "ok"),
+            (1 | CPMM | 1 << 48, 0, "BAD_PARAMS"),
+            (1 | CPMM | 1 << 63, 0, "BAD_PARAMS"),
+        ] {
+            assert_eq!(outcome(env, &with(&[(10, mode), (8, pool_fee)], None), &payer), want, "fee mode {mode:#x}");
+        }
         // No segments, or more than 16.
         let many: Vec<u64> = (1..=17u64).flat_map(|i| [i << 40, 20_000_000_000 * i, 1 << 50]).collect();
         assert_eq!(outcome(env, &with(&[], Some(&[])), &payer), "BAD_DATA", "no segments");
@@ -2605,6 +2636,19 @@ fn the_pool_refuses_every_substitution() {
     let pos = position_address(&l.pool().pool, &t.kp.pubkey());
     let pos2 = position_address(&l2.pool().pool, &t2.kp.pubkey());
     env.send(&[env.add_ix(&l2, &t2, 1_000_000_000, 1 << 50, 0)], &[&t2.kp]).unwrap();
+    // Again, now that the positions exist: only the position check stands
+    // between the caller and any other account of the pool program.
+    let ix = env.add_ix(&l, &t, 1_000_000_000, 1 << 50, 0);
+    let alt = env.add_ix(&l2, &t2, 1_000_000_000, 1 << 50, 0);
+    // Nothing is created now, so the system program (7) goes unused.
+    matrix(&mut env, &ix, &alt, &[&t.kp], &[3, 4, 7], "add_liquidity (to a position)");
+    let payer_key = t.kp.pubkey();
+    let locked = l.pool().creator_position;
+    unsigned(&mut env, |env| {
+        let mut bad = env.add_ix(&l, &t, 1_000_000_000, 1 << 50, 0);
+        bad.accounts[1].pubkey = locked;
+        assert_eq!(outcome(env, &bad, &payer_key), "WRONG_OWNER", "adding to the creator's position");
+    });
     let ix = env.remove_ix(&l, &pos, &t, 1_000, 0, 0);
     let alt = env.remove_ix(&l2, &pos2, &t2, 1_000, 0, 0);
     matrix(&mut env, &ix, &alt, &[&t.kp], &[3, 4], "remove_liquidity");
@@ -3258,6 +3302,12 @@ fn lp_instructions_refuse_every_substitution() {
     let ix = env.unstake_ix(&l, &pos, &h.t.kp.pubkey(), &h.lp, 1 << 10);
     let alt = env.unstake_ix(&l2, &pos2, &h2.t.kp.pubkey(), &h2.lp, 1 << 10);
     matrix(&mut env, &ix, &alt, &[&h.t.kp], &[4], "unstake");
+    // A swap takes the LP state too, whose mark it moves.
+    for (side, what) in [(0, "swap buy (with LP)"), (1, "swap sell (with LP)")] {
+        let ix = env.swap_ix(&l, &t, side, 1_000_000_000, 0);
+        let alt = env.swap_ix(&l2, &t2, side, 1_000_000_000, 0);
+        matrix(&mut env, &ix, &alt, &[&t.kp], &[5, 6], what);
+    }
 }
 
 /// The client computes the source sha256 (backend/source_hash.js) exactly as the
