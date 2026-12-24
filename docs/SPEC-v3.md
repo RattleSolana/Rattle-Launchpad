@@ -95,9 +95,9 @@ All little-endian. `[32]` is a public key.
 | 216 | migration_fee_bps | ≤ 1,000 |
 | 224 | migration_creator_bps | creator's share of the migration fee, ≤ 10,000 |
 | 232 | lp_creator_bps | creator's share of the locked liquidity, ≤ 10,000 |
-| 240 | pool_fee_bps | 1..=1,000 |
+| 240 | pool_fee_bps | 1..=1,000 for pool v3; 0 with GRADUATE_CPMM, whose AmmConfig sets the fee |
 | 248 | metadata_policy | 0 immutable, 1 creator may update, 2 partner may update |
-| 256 | fee_mode | bits 0–3: the schedule, 0 fixed, 1 linear decay, 2 exponential decay; bit 4 (16): BASE_FEES, buys pay their fee in the tokens bought (see Fees); bit 5 (32): REFERRER_ALLOWLIST, only referrers the partner allowed are paid (see Referrer allow-list); any other bit is BAD_PARAMS |
+| 256 | fee_mode | bits 0–3: the schedule, 0 fixed, 1 linear decay, 2 exponential decay; bit 4 (16): BASE_FEES, buys pay their fee in the tokens bought (see Fees); bit 5 (32): REFERRER_ALLOWLIST, only referrers the partner allowed are paid (see Referrer allow-list); bit 6 (64): GRADUATE_CPMM and bit 7 (128): BURN_LP (see Graduation to Raydium CPMM); bits 16–31: the holder share (see Holder rewards); bits 32–47: the AmmConfig index, with GRADUATE_CPMM only; any other bit is BAD_PARAMS |
 | 264 | fee_start_bps | ≤ 5,000; the rate at launch |
 | 272 | fee_end_bps | ≤ fee_start_bps; the rate after the schedule |
 | 280 | fee_period | linear: slots to go from start to end; exponential: slots per step; > 0 unless fixed |
@@ -639,7 +639,8 @@ time, graduation included, subject to the unstake lock below.
 **Config.** `holder_share_bps` lives in `fee_mode` bits 16–31, because
 the config has no free bytes. The rules:
 - it may be at most 5,000;
-- bits 6–15 and 32–63 must be 0;
+- bits 8–15 and 48–63 must be 0, and without GRADUATE_CPMM so must bits
+  7 and 32–47;
 - it may not be combined with BASE_FEES (buys there pay their fee in
   tokens, which would need a second accumulator in tokens).
 
@@ -677,7 +678,8 @@ doesn't want that should set no holder share.
 - `holder_vault_bump` (360);
 - `holder_inactive` (368): tokens staked but not yet active (below).
 
-Bytes 376–384 stay reserved. `holder_staked` counts active stake only. A
+Bytes 376–384 hold `sold_out_slot` (see Graduation to Raydium CPMM).
+`holder_staked` counts active stake only. A
 trade that takes a holder share does
 
     holder_acc  += ⌊holder · 2^64 / holder_staked⌋
@@ -837,7 +839,7 @@ stake also creates two accounts).
 ## Invariants (checked by the tests; the accounting ones also on chain)
 
 1. `R = Q(s)` after every instruction.
-2. Quote vault balance ≥ `R + creator_fees + platform_fees` while trading,
+2. Quote vault balance ≥ `R + creator_fees + platform_fees + holder_fees` while trading,
    and no instruction changes the surplus (quote anyone sent unasked).
 3. Base vault balance ≥ `total_supply − s` before graduation,
    `vest_amount − vest_claimed` after it, plus `creator_base_fees +

@@ -4759,3 +4759,488 @@ fn mainnet_a_cpmm_launch_falls_back_to_pool_v3_after_a_day_sold_out() {
 fn mainnet_claim_cpmm_fees_can_sweep_without_collecting() {
     on_mainnet(claim_cpmm_fees_can_sweep_without_collecting);
 }
+// ------------------------------------------------- limits and odd accounts
+
+impl Env {
+    /// Lamports sent to addresses before anything is created there.
+    fn prefund(&mut self, keys: &[Address], lamports: u64) {
+        for k in keys {
+            assert!(self.svm.get_account(k).is_none_or(|a| a.data.is_empty()), "exists");
+            self.svm
+                .set_account(
+                    *k,
+                    Account {
+                        lamports,
+                        data: vec![],
+                        owner: system_program(),
+                        executable: false,
+                        rent_epoch: 0,
+                    },
+                )
+                .unwrap();
+        }
+    }
+
+    /// A launch on a curve account of any size.
+    fn launch_sized(&mut self, config: &Address, creator: &Keypair, size: usize) -> Launch {
+        let curve = Keypair::new();
+        let lamports = self.svm.minimum_balance_for_rent_exemption(size);
+        self.svm
+            .set_account(
+                curve.pubkey(),
+                Account {
+                    lamports,
+                    data: vec![0; size],
+                    owner: launchpad_id(),
+                    executable: false,
+                    rent_epoch: 0,
+                },
+            )
+            .unwrap();
+        let l = Launch::new(curve.pubkey(), *config, creator.pubkey());
+        let ix = self.launch_ix(&l, 0);
+        self.send(&[ix], &[creator, &curve]).unwrap();
+        l
+    }
+}
+
+/// A random valid config pushed to the limits create_config enforces.
+fn config_at_the_limits(rng: &mut Rng, holder: bool) -> Config {
+    loop {
+        let n = [1, 2, 16][rng.below(3) as usize];
+        let mut segments = Vec::new();
+        let mut end = 0u64;
+        for i in 0..n {
+            let len = match rng.below(4) {
+                0 => 1,
+                1 => rng.wide(1 << 59),
+                2 => (1u64 << 59) / n - rng.below(1000),
+                _ => rng.wide(1 << 30),
+            };
+            end += len;
+            let room = (1u64 << 60) - len;
+            let gap = match rng.below(4) {
+                0 => 1,
+                1 => room,
+                2 => rng.wide(room),
+                _ => rng.wide(1 << 40),
+            };
+            let gap = if i == n - 1 { gap.max(rng.wide(room)) } else { gap };
+            let vq = match rng.below(4) {
+                0 => 1,
+                1 => 1 << 48,
+                _ => rng.wide(1 << 48),
+            };
+            segments.push((end, vq, len + gap));
+        }
+        let mut p = random_config(rng).p;
+        p.segments = segments;
+        p.vest_amount = if rng.below(2) == 0 { 0 } else { rng.wide(1 << 60) };
+        if p.vest_amount == 0 {
+            p.vest_cliff = 0;
+            p.vest_duration = 0;
+        }
+        p.fee_mode = [FeeMode::Fixed, FeeMode::Linear, FeeMode::Exponential][rng.below(3) as usize];
+        p.fee_start_bps = [0, 1, 5_000][rng.below(3) as usize];
+        p.fee_end_bps = if p.fee_mode == FeeMode::Fixed { p.fee_start_bps } else { 0 };
+        p.fee_period = [1, 7, u64::MAX][rng.below(3) as usize];
+        p.fee_reduction_bps = [1, 5_000, 9_999][rng.below(3) as usize];
+        p.dyn_max_bps = 2_000;
+        p.dyn_factor = 100_000;
+        p.dyn_half_life = [1, 9, u64::MAX][rng.below(3) as usize];
+        if holder {
+            p.base_fees = false;
+            p.holder_share_bps = 5_000;
+        }
+        p.total_supply = (1 << 63) - 1;
+        if let Ok(c) = Config::new(p) {
+            if c.threshold < 1 << 62 {
+                return c;
+            }
+        }
+    }
+}
+
+/// Launches at those limits match the model and the books at every step,
+/// and can always be completed, graduated and paid out.
+#[test]
+fn launches_at_the_config_limits_match_the_books() {
+    let n = cases();
+    let mut rng = Rng(0xA0D1_7001);
+    let (mut ok, mut no, mut stakes) = (0, 0, 0);
+    for case in 0..n {
+        let holder = case % 2 == 0;
+        let c = config_at_the_limits(&mut rng, holder);
+        let mut env = Env::new();
+        let config = env.config(&c.p);
+        let creator = env.user();
+        let l = env.launch(&config, &creator, c.p.metadata_policy);
+        let ts: Vec<Trader> = (0..3).map(|_| env.trader(&l, 1 << 62)).collect();
+        let mut hs = [model::Holder::default(); 3];
+        let mut m = env.curve(&l);
+        let (mut share_in, mut share_paid) = (0u128, 0u128);
+        for step in 0..45 {
+            if rng.below(3) == 0 {
+                let w = [1, 2, 3, 40, 151, 5_000][rng.below(6) as usize];
+                env.warp(w);
+            }
+            let now = env.slot();
+            let i = rng.below(3) as usize;
+            let t = &ts[i];
+            let kp = t.kp.insecure_clone();
+            let base = env.amount(&t.base);
+            if holder && rng.below(2) == 0 {
+                let mut want = m;
+                let mut wh = hs[i];
+                let exists = !env.data(&holder_position(&l, &kp.pubkey())).is_empty();
+                let (r, wr): (_, Result<(), model::Error>) = match rng.below(3) {
+                    0 if base > 0 => {
+                        let a = if rng.below(2) == 0 { base } else { rng.wide(base) };
+                        if !exists {
+                            wh.snapshot = want.holder_acc;
+                        }
+                        let wr = want.holder_stake(&c, &mut wh, a, now);
+                        let x = env.holder_stake_ix(&l, &kp.pubkey(), &t.base, a);
+                        stakes += 1;
+                        (env.send(&[x], &[&kp]), wr)
+                    }
+                    1 if exists => {
+                        let tot = wh.staked + wh.inactive;
+                        let a = if rng.below(2) == 0 { tot } else { rng.wide(tot.max(1)) };
+                        let wr = want.holder_unstake(&mut wh, a, now);
+                        let x = env.holder_unstake_ix(&l, &kp.pubkey(), &t.base, a);
+                        (env.send(&[x], &[&kp]), wr)
+                    }
+                    2 if exists => {
+                        let wr = want.holder_claim(&mut wh, now);
+                        if let Ok(p) = &wr {
+                            share_paid += *p as u128;
+                        }
+                        let x = env.holder_claim_ix(&l, &kp.pubkey(), &t.quote);
+                        (env.send(&[x], &[&kp]), wr.map(|_| ()))
+                    }
+                    _ => continue,
+                };
+                agree(&wr, &r, &format!("holder case {case} step {step}"));
+                if wr.is_ok() {
+                    m = want;
+                    hs[i] = wh;
+                }
+            } else {
+                let kind = [Kind::BuyExactIn, Kind::BuyExactOut, Kind::SellExactIn, Kind::SellExactOut][rng.below(4) as usize];
+                let left = c.sale_amount - m.sold;
+                let (a, b) = match kind {
+                    Kind::BuyExactIn => (
+                        if rng.below(8) == 0 {
+                            rng.below(3)
+                        } else {
+                            rng.wide(c.threshold / 2 + 1)
+                        },
+                        0,
+                    ),
+                    Kind::BuyExactOut => (rng.wide(left / 2 + 1), u64::MAX),
+                    Kind::SellExactIn => (if rng.below(3) == 0 { base } else { rng.wide(base.max(1)) }, 0),
+                    Kind::SellExactOut => (rng.wide(m.reserve.max(2)), base),
+                };
+                let mut want = m;
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| want.trade(&c, kind, a, b, now, false)));
+                let x = env.trade_ix(&l, kind, t, a, b, None);
+                let qb = env.amount(&t.quote);
+                let r = env.send(&[x], &[&kp]);
+                match res {
+                    Ok(Ok(tr)) => {
+                        let sell = matches!(kind, Kind::SellExactIn | Kind::SellExactOut);
+                        if (sell && tr.tokens > base) || (!sell && tr.trader_buy_pays() > qb) {
+                            assert!(r.is_err());
+                            continue;
+                        }
+                        r.unwrap_or_else(|e| panic!("case {case} step {step} {kind:?} {a} {b} {e}"));
+                        share_in += tr.holder as u128;
+                        m = want;
+                        ok += 1;
+                    }
+                    Ok(Err(e)) => {
+                        assert!(r.is_err(), "case {case} {step} {kind:?} {a} {b} model {e:?}");
+                        no += 1;
+                    }
+                    // An overflow in the model is an abort in the program.
+                    Err(_) => assert!(r.is_err()),
+                }
+            }
+            assert_eq!(env.curve(&l), m, "case {case} step {step}");
+            assert_eq!(m.reserve, c.q(m.sold));
+            assert_eq!(env.amount(&l.quote_vault) as u128, m.quote_owed());
+            assert_eq!(
+                env.amount(&l.base_vault),
+                c.p.total_supply - m.sold + m.creator_base_fees + m.platform_base_fees
+            );
+            let claimable: u128 = hs.iter().map(|h| m.holder_claimable(h) as u128).sum();
+            assert!(claimable <= m.holder_fees as u128, "stakers owed more than held");
+            assert_eq!(share_in, share_paid + m.holder_fees as u128);
+            if holder {
+                assert!(env.amount(&holder_vault(&l)) == hs.iter().map(|h| h.staked + h.inactive).sum::<u64>());
+            }
+            if m.state == 1 {
+                break;
+            }
+        }
+        // It can always be completed and graduated, and everyone paid out.
+        if m.state == 0 {
+            let whale = env.trader(&l, 1 << 63);
+            env.trade(&l, Kind::BuyExactIn, &whale, 1 << 63, 0, None)
+                .unwrap_or_else(|e| panic!("case {case}: can't complete {:?}: {e}", c));
+        }
+        assert_eq!(env.curve(&l).state, 1);
+        let left = env.token_account(&l.mint, &env.leftover.pubkey(), 0);
+        let payer = env.user();
+        let x = env.graduate_ix(&l, &payer.pubkey(), &left);
+        env.send(&[x], &[&payer])
+            .unwrap_or_else(|e| panic!("case {case}: graduate {:?} {e}", c));
+        env.warp(200);
+        for (i, t) in ts.iter().enumerate() {
+            let tot = hs[i].staked + hs[i].inactive;
+            if tot > 0 {
+                let x = env.holder_unstake_ix(&l, &t.kp.pubkey(), &t.base, tot);
+                env.send(&[x], &[&t.kp]).unwrap();
+            }
+            if !env.data(&holder_position(&l, &t.kp.pubkey())).is_empty() {
+                let x = env.holder_claim_ix(&l, &t.kp.pubkey(), &t.quote);
+                let r = env.send(&[x], &[&t.kp]);
+                assert!(r.is_ok() || code(&r) == Some(NOTHING_TO_CLAIM), "{r:?}");
+            }
+        }
+        let f = env.curve(&l);
+        if f.creator_fees > 0 {
+            let to = env.token_account(&env.quote_mint.clone(), &creator.pubkey(), 0);
+            let x = env.claim_ix(&l, 6, &creator.pubkey(), &to);
+            env.send(&[x], &[&creator]).unwrap();
+        }
+        if f.platform_fees > 0 {
+            let r = env.recipient.insecure_clone();
+            let to = env.token_account(&env.quote_mint.clone(), &r.pubkey(), 0);
+            let x = env.claim_ix(&l, 7, &r.pubkey(), &to);
+            env.send(&[x], &[&r]).unwrap();
+        }
+        assert_eq!(env.amount(&l.quote_vault), env.curve(&l).holder_fees, "only holder dust left");
+        assert!(env.curve(&l).holder_fees < 400);
+    }
+    assert!(
+        ok > 0 && no > 0 && (n < 2 || stakes > 0),
+        "{ok} trades, {no} refused, {stakes} stakes"
+    );
+}
+
+#[test]
+fn lamports_sent_ahead_do_not_block_a_launch_or_stake() {
+    for lam in [1u64, 890_880, 5 * SOL] {
+        let mut env = Env::new();
+        let partner = env.partner.insecure_clone();
+        let p = ConfigParams {
+            referrer_allowlist: true,
+            ..holder_params()
+        };
+        let cfg = config_address(&partner.pubkey(), 0);
+        env.prefund(&[cfg], lam);
+        let config = env.config(&p);
+        assert_eq!(config, cfg);
+        let creator = env.user();
+        let curve = env.blank_curve();
+        let l = Launch::new(curve.pubkey(), config, creator.pubkey());
+        env.prefund(
+            &[
+                l.mint,
+                l.base_vault,
+                l.quote_vault,
+                metadata_address(&l.mint),
+                l.authority,
+                holder_vault(&l),
+            ],
+            lam,
+        );
+        let x = env.launch_ix(&l, 0);
+        env.send(&[x], &[&creator, &curve]).unwrap();
+        let t = env.trader(&l, 1 << 50);
+        env.prefund(&[holder_position(&l, &t.kp.pubkey())], lam);
+        env.trade(&l, Kind::BuyExactIn, &t, 1_000_000_000, 0, None).unwrap();
+        let x = env.holder_stake_ix(&l, &t.kp.pubkey(), &t.base, 1_000_000_000_000);
+        env.send(&[x], &[&t.kp]).unwrap();
+        let o = Address::new_unique();
+        env.prefund(&[referrer_entry(&config, &o)], lam);
+        env.send(&[allow_ix(&config, &partner.pubkey(), &o)], &[&partner]).unwrap();
+    }
+}
+
+#[test]
+fn lamports_sent_ahead_do_not_block_graduation() {
+    for native in [false, true] {
+        for lamports in [1u64, 900_000, 2_039_280, 10 * SOL] {
+            // CPMM
+            let mut env = if native { Env::native() } else { Env::new() };
+            for burn in [false, true] {
+                let config = env.config(&cpmm_params(0, burn));
+                let (l, k, left) = env.sold_out_cpmm_launch(&config, 0);
+                env.prefund(
+                    &[l.authority, k.pool, k.lp_mint, k.lp_account, k.vault0, k.vault1, k.observation],
+                    lamports,
+                );
+                let payer = env.user();
+                let ix = env.graduate_cpmm_ix(&l, &payer.pubkey(), &left, &k);
+                env.send(&[ix], &[&payer]).unwrap();
+            }
+            // own pool, then enable_lp, then use
+            let config = env.config(&simple_params());
+            let creator = env.user();
+            let l = env.launch(&config, &creator, 0);
+            let t = env.trader(&l, 1 << 60);
+            sell_out(&mut env, &l, &t);
+            let p = l.pool();
+            env.prefund(
+                &[
+                    p.pool,
+                    p.authority,
+                    p.base_vault,
+                    p.quote_vault,
+                    p.creator_position,
+                    p.platform_position,
+                ],
+                lamports,
+            );
+            let left = env.token_account(&l.mint, &env.leftover.pubkey(), 0);
+            let payer = env.user();
+            let ix = env.graduate_ix(&l, &payer.pubkey(), &left);
+            env.send(&[ix], &[&payer]).unwrap();
+            let k = lp_keys(&l);
+            env.prefund(&[k.state, k.mint, k.vault, position_address(&p.pool, &t.kp.pubkey())], lamports);
+            env.send(&[env.enable_lp_ix(&l, &payer.pubkey())], &[&payer]).unwrap();
+            let lp = env.token_account(&k.mint, &t.kp.pubkey(), 0);
+            let kp = t.kp.insecure_clone();
+            let h = Holder { t, lp };
+            env.send(&[env.add_lp_ix(&l, &h, 1 << 33, 1 << 45, 0)], &[&kp]).unwrap();
+            let n = env.amount(&lp);
+            let pos = position_address(&p.pool, &kp.pubkey());
+            env.send(&[env.stake_ix(&l, &pos, &h, n)], &[&kp]).unwrap();
+            env.send(&[env.swap_ix(&l, &h.t, 0, 1 << 33, 0)], &[&kp]).unwrap();
+            env.send(&[env.pool_claim_ix(&l, &pos, &kp.pubkey(), &h.t.quote)], &[&kp]).unwrap();
+            env.send(&[env.unstake_ix(&l, &pos, &kp.pubkey(), &lp, n)], &[&kp]).unwrap();
+            env.send(&[env.remove_lp_ix(&l, &h, n, 0, 0)], &[&kp]).unwrap();
+        }
+    }
+}
+
+/// `launch` takes any curve account of 384 bytes or more.
+#[test]
+fn a_ten_megabyte_curve_account_still_graduates() {
+    for cpmm in [false, true] {
+        let mut env = Env::new();
+        let config = env.config(&if cpmm { cpmm_params(0, true) } else { simple_params() });
+        let creator = env.user();
+        let l = env.launch_sized(&config, &creator, 10 * 1024 * 1024);
+        let t = env.trader(&l, 1 << 60);
+        sell_out(&mut env, &l, &t);
+        let left = env.token_account(&l.mint, &env.leftover.pubkey(), 0);
+        let payer = env.user();
+        let k = cpmm_keys(&l, &env.quote_mint.clone(), 0);
+        let ix = if cpmm {
+            env.graduate_cpmm_ix(&l, &payer.pubkey(), &left, &k)
+        } else {
+            env.graduate_ix(&l, &payer.pubkey(), &left)
+        };
+
+        env.send(&[ix], &[&payer]).unwrap();
+    }
+}
+
+/// Checked without the model: quote * base / shares^2 never falls, the
+/// vaults cover what is owed, and everyone but the locked shares can leave.
+#[test]
+fn pool_share_value_never_falls_and_everyone_can_leave() {
+    let mut rng = Rng(0xa0d1_7b01);
+    for case in 0..6 {
+        let mut env = Env::new();
+        let (l, _, creator, t, _) = graduated(&mut env);
+        let p = l.pool();
+        let payer = env.user();
+        env.send(&[env.enable_lp_ix(&l, &payer.pubkey())], &[&payer]).unwrap();
+        let hs: Vec<Holder> = (0..2).map(|_| env.holder(&l, &t, 1 << 45)).collect();
+        let locked =
+            |env: &Env| read_position(&env.data(&p.creator_position)).shares + read_position(&env.data(&p.platform_position)).shares;
+        let locked0 = locked(&env);
+        let value = |env: &Env| {
+            let q = read_pool(&env.data(&p.pool));
+            (q.quote, q.base, q.shares)
+        };
+        let mut last = value(&env);
+        let mut oks = 0;
+        for _ in 0..150 {
+            let h = &hs[rng.below(2) as usize];
+            let kp = h.t.kp.insecure_clone();
+            let pos = position_address(&p.pool, &kp.pubkey());
+            let small = rng.below(3) == 0;
+            let (mq, mb) = if small {
+                (rng.below(5000) + 1, rng.below(5_000_000) + 1)
+            } else {
+                (rng.wide(1 << 40) + 1, rng.wide(env.amount(&h.t.base).max(2)) + 1)
+            };
+            let lp = env.amount(&h.lp);
+            let staked = env
+                .svm
+                .get_account(&pos)
+                .filter(|a| a.data.len() == 128)
+                .map(|a| read_position(&a.data).shares)
+                .unwrap_or(0);
+            let frac = |rng: &mut Rng, n: u64| if small { rng.below(20) + 1 } else { rng.below(n.max(1)) + 1 };
+            let i = match rng.below(7) {
+                0 => env.swap_ix(&l, &h.t, 0, mq, 0),
+                1 => env.swap_ix(&l, &h.t, 1, mb, 0),
+                2 => env.add_lp_ix(&l, h, mq, mb, 0),
+                3 => {
+                    let n = frac(&mut rng, lp);
+                    env.remove_lp_ix(&l, h, n, 0, 0)
+                }
+                4 => {
+                    let n = frac(&mut rng, lp);
+                    env.stake_ix(&l, &pos, h, n)
+                }
+                5 => {
+                    let n = frac(&mut rng, staked);
+                    env.unstake_ix(&l, &pos, &kp.pubkey(), &h.lp, n)
+                }
+                _ => env.pool_claim_ix(&l, &pos, &kp.pubkey(), &h.t.quote),
+            };
+            oks += env.send(&[i], &[&kp]).is_ok() as u32;
+            let now = value(&env);
+            let a = mul256(&[now.0 as u128, now.1 as u128, last.2 as u128, last.2 as u128]);
+            let b = mul256(&[last.0 as u128, last.1 as u128, now.2 as u128, now.2 as u128]);
+            assert!(a >= b, "share value fell: {last:?} -> {now:?}");
+            let pl = read_pool(&env.data(&p.pool));
+            assert!(env.amount(&p.quote_vault) >= pl.quote + pl.fees_owed && env.amount(&p.base_vault) >= pl.base);
+            assert_eq!(locked(&env), locked0);
+            last = now;
+        }
+        for h in &hs {
+            let kp = h.t.kp.insecure_clone();
+            let pos = position_address(&p.pool, &kp.pubkey());
+            if let Some(a) = env.svm.get_account(&pos).filter(|a| a.data.len() == 128) {
+                let q = read_position(&a.data);
+                if q.shares > 0 {
+                    env.send(&[env.unstake_ix(&l, &pos, &kp.pubkey(), &h.lp, q.shares)], &[&kp])
+                        .unwrap();
+                }
+                let _ = env.send(&[env.pool_claim_ix(&l, &pos, &kp.pubkey(), &h.t.quote)], &[&kp]);
+            }
+            let n = env.amount(&h.lp);
+            if n > 0 {
+                env.send(&[env.remove_lp_ix(&l, h, n, 0, 0)], &[&kp]).unwrap();
+            }
+        }
+        let to = env.token_account(&env.quote_mint.clone(), &creator.pubkey(), 0);
+        let _ = env.send(&[env.pool_claim_ix(&l, &p.creator_position, &creator.pubkey(), &to)], &[&creator]);
+        let r = env.recipient.insecure_clone();
+        let to = env.token_account(&env.quote_mint.clone(), &r.pubkey(), 0);
+        let _ = env.send(&[env.pool_claim_ix(&l, &p.platform_position, &r.pubkey(), &to)], &[&r]);
+        let pl = read_pool(&env.data(&p.pool));
+        assert_eq!(pl.shares, locked0, "only locked shares left");
+        assert!(oks > 50, "case {case}: only {oks} operations went through");
+        assert!(pl.fees_owed < 500);
+    }
+}
