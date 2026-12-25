@@ -466,6 +466,27 @@ so; vesting starts at the actual graduation slot.
   audited build's digest on mainnet. 100,000 random programs compiled with
   the pinned rattlec `f8f0eee` behaved as its reference interpreter does.
 
+* **Config limits and creator transfer** (`ea01b97`, `ccd7b02`):
+  `create_config` accepted a volatility half-life, fee period, vesting
+  cliff or vesting duration of any length, so a mistyped one could hold a
+  launch's fee up or its creator's tokens for good. An exponential fee
+  with steps too small to reach its end could stay near its opening rate.
+  The zero address was accepted as fee recipient or leftover receiver,
+  whose funds nobody could claim. None of this let anyone take funds. All
+  are now refused: at most 216,000 slots for the half-life, 788,400,000
+  for the others, and an exponential fee must reach its end within 64
+  steps. Existing configs keep working. The new instruction
+  `transfer_creator` (19) hands a curve's creator rights to another key,
+  and both keys sign (SPEC-v3, Creator transfer). No account layout or
+  error changes. The launchpad grows from 187,120 to 188,760 bytes; the
+  pool's code is unchanged but embeds the new commit and source digest.
+  This replaces the release candidate `1dcb938`, which was never deployed
+  to devnet. The changes are tested in the VM. A separate AI-assisted
+  review of the first draft found no way to take or strand funds with a
+  transfer. It found the exponential fee gap (fixed), warnings that named
+  the wrong holder after a second transfer (fixed) and missing tests
+  (added).
+
 Devnet is unchanged: both programs at `76564a4`.
 
 ### The rattlec v0.4.0 move review (`eb8d89f`)

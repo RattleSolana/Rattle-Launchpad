@@ -12,7 +12,7 @@ against the transaction signature. This repository is backend-only.
 devnet still runs `76564a4`, which predates Raydium graduation. The CLI
 checks both deployed programs and refuses the Raydium flow there until an
 upgrade. The reviewed program sources on `main` remain frozen at
-`1dcb938`. There has been no third-party audit or mainnet deployment.
+`ccd7b02`. There has been no third-party audit or mainnet deployment.
 
 ## Try a complete launch locally
 

@@ -31,7 +31,7 @@ test("program build identity covers both binaries and permits only loader paddin
   assert(!await matches(bytes.subarray(0, 2), expected));
   assert(!await matches(Buffer.from([1, 2, 3, 1]), expected));
   assert(!await matches(Buffer.from([1, 2, 4]), expected));
-  assert(RELEASES.find((r) => r.commit.startsWith("1dcb938")).cpmm);
+  assert(RELEASES.find((r) => r.commit.startsWith("ccd7b02")).cpmm);
   assert(!RELEASES.find((r) => r.commit.startsWith("76564a4")).cpmm);
 });
 

@@ -11,9 +11,9 @@ import { checkNetwork } from "./network.js";
 
 export const RELEASES = [
   {
-    commit: "1dcb9386119586301f88c080652bb8a990398d6a", cpmm: true,
-    launchpad: [187120, "1c62119f815018a6f3227e5db009670e4ae894c72f1d4076aec8b1b50c8836d1"],
-    pool: [108840, "c4b568769fff6d505dd09571af5284848cbfa0b39c98f1e8ec075fd1b2c79157"],
+    commit: "ccd7b02677f80a9223f99686abb0cf4844f0d2b0", cpmm: true,
+    launchpad: [188760, "bca1a91935b3f2649fd741b7b457e882399b8e7e6018cab6f34238f5407ae643"],
+    pool: [108840, "413d4fc3c3d1be170ba8b5dd1111d19346676abb5d163e33158ac4fbf6ad1969"],
   },
   {
     commit: "76564a4b7c416c5fc0ca966a8fb1081d323aac74", cpmm: false,

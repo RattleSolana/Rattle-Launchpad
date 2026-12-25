@@ -11,8 +11,8 @@ import { gitSources, rebuildRelease } from "../release.js";
 import { compileProgram, rawSourcesAt, sourceSha256 } from "../verify_v3.js";
 
 const { values: { out } } = parseArgs({ options: { out: { type: "string" } } });
-const commit = "1dcb9386119586301f88c080652bb8a990398d6a";
-const expectedSource = "7319db264ddbdd9edb4a06dd997b4c1ac3b0caa04dac791687f9faf4e0174d24";
+const commit = "ccd7b02677f80a9223f99686abb0cf4844f0d2b0";
+const expectedSource = "394c19a254692eba4493252cf052956126650d6cc391c2835abb8f8796ea86f2";
 const read = path => readFileSync(new URL("../../" + path, import.meta.url), "utf8");
 const model = read("proofs/amounts.rt");
 const rattle = process.env.RATTLEC ? resolve(process.env.RATTLEC) : "rattlec";

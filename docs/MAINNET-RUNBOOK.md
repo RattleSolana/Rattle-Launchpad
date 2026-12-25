@@ -5,7 +5,7 @@ Raydium graduation. The frozen release has local execution tests and
 [limited Rattle source proofs](VERIFICATION.md). The programs still
 need an independent audit.
 
-The freeze candidate is `main` at `1dcb938` (the program sources there are
+The freeze candidate is `main` at `ccd7b02` (the program sources there are
 the ones reviewed). Token-2022 launch tokens are on the `token-2022`
 branch and outside its scope.
 
@@ -81,8 +81,8 @@ in the release notes.
 
 1. **Pool v3, then the launchpad**, each from a fresh deployer key that
    holds only what the deploy costs. Read on mainnet on 2026-12-19, rent
-   was about 2.58 SOL per 1,000,000 bytes: 0.482 SOL for the launchpad's
-   data account at its current size (187,120 bytes) and 0.281 SOL for the
+   was about 2.58 SOL per 1,000,000 bytes: 0.486 SOL for the launchpad's
+   data account at its current size (188,760 bytes) and 0.281 SOL for the
    pool's (108,840). The loader returns the buffer balance before
    funding the program data. Price a first deploy with the deployment
    tool just before sending. It checks current rent and the loader's

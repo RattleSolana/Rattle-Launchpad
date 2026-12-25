@@ -27,10 +27,10 @@ const CURVE_SIZE: usize = 384;
 /// The curve's pool address, once graduated.
 const CURVE_POOL: usize = 248;
 const BURN_LP_BIT: u64 = 128;
-/// Frozen program revision 1dcb9386119586301f88c080652bb8a990398d6a, padded to 32 bytes.
+/// Frozen program revision ccd7b02677f80a9223f99686abb0cf4844f0d2b0, padded to 32 bytes.
 const SOURCE_HASH: [u8; 32] = [
-    0x1d, 0xcb, 0x93, 0x86, 0x11, 0x95, 0x86, 0x30, 0x1f, 0x88, 0xc0, 0x80, 0x65, 0x2b, 0xb8, 0xa9,
-    0x90, 0x39, 0x8d, 0x6a, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0xcc, 0xd7, 0xb0, 0x26, 0x77, 0xf8, 0x0a, 0x92, 0x23, 0xf9, 0x96, 0x86, 0xab, 0xb0, 0xcf, 0x48,
+    0x44, 0xf0, 0xd2, 0xb0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
 // Error codes (programs/v3/cpi.rt).
@@ -121,15 +121,15 @@ fn programs() -> &'static (Vec<u8>, Vec<u8>) {
 fn devnet_vm_uses_the_frozen_release() {
     use sha2::{Digest, Sha256};
     let (launchpad, pool) = programs();
-    assert_eq!(launchpad.len(), 187_120);
+    assert_eq!(launchpad.len(), 188_760);
     assert_eq!(pool.len(), 108_840);
     assert_eq!(
         format!("{:x}", Sha256::digest(launchpad)),
-        "1c62119f815018a6f3227e5db009670e4ae894c72f1d4076aec8b1b50c8836d1"
+        "bca1a91935b3f2649fd741b7b457e882399b8e7e6018cab6f34238f5407ae643"
     );
     assert_eq!(
         format!("{:x}", Sha256::digest(pool)),
-        "c4b568769fff6d505dd09571af5284848cbfa0b39c98f1e8ec075fd1b2c79157"
+        "413d4fc3c3d1be170ba8b5dd1111d19346676abb5d163e33158ac4fbf6ad1969"
     );
 }
 

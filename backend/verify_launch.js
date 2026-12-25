@@ -9,8 +9,8 @@ import { checkNetwork } from "./network.js";
 import { readPool } from "./raydium.js";
 import { graduationReceipt, ReceiptError } from "./receipts.js";
 
-const FROZEN = RELEASES.find((r) => r.commit === "1dcb9386119586301f88c080652bb8a990398d6a");
-const SOURCE_SHA256 = "7319db264ddbdd9edb4a06dd997b4c1ac3b0caa04dac791687f9faf4e0174d24";
+const FROZEN = RELEASES.find((r) => r.commit === "ccd7b02677f80a9223f99686abb0cf4844f0d2b0");
+const SOURCE_SHA256 = "394c19a254692eba4493252cf052956126650d6cc391c2835abb8f8796ea86f2";
 const COMMITMENT = "confirmed";
 const addressAt = (data, offset) => new PublicKey(data.subarray(offset, offset + 32));
 const programs = [["launchpad", lp.PROGRAM_ID], ["pool", lp.POOL_PROGRAM_ID]];
