@@ -7,7 +7,7 @@ import { checkTestNetwork, DEVNET_GENESIS, DEVNET_RPC } from "../network.js";
 import { deployedBytes, dataAddress, poolAvailability } from "../deployment.js";
 import { LOADER_V3 } from "../vendor/verify.js";
 import { holderPlan, holderState, referrerPlan, vestingAt, vestingPlan } from "../rewards.js";
-import { finishPlan, tradeQuote } from "../operations.js";
+import { finishPlan, tradeQuote, transferCreatorPlan } from "../operations.js";
 import { receipt, graduationReceipt } from "../receipts.js";
 
 const key = n => new PublicKey(Buffer.alloc(32, n));
@@ -35,6 +35,27 @@ test("vesting uses graduation, cliff, duration and previously claimed amount in 
   const plan = await vestingPlan({ getSlot: () => 125 }, owner, claimed);
   assert.equal(plan.summary.vesting.claimable, 50n);
   assert.equal(plan.tx.instructions.at(-1).data[0], 9);
+});
+
+test("a creator transfer needs the creator, a new key and both signatures", () => {
+  const next = key(9);
+  const fees = { creatorFees: 7n, creatorBaseFees: 3n };
+  const raydium = { ...curve, ...fees, vestClaimed: 40n, pool: lp.cpmmKeys(keys, config.quoteMint, 0n).pool };
+  const launch = { keys, config: { ...config, metadataPolicy: 0n }, curve: raydium };
+  assert.throws(() => transferCreatorPlan(partner, launch, next), /Only the launch's creator/);
+  assert.throws(() => transferCreatorPlan(owner, launch, owner), /already/);
+  const { tx, summary } = transferCreatorPlan(owner, launch, next);
+  assert.deepEqual(summary.unclaimed, { quote: 7n, base: 3n, vesting: 60n });
+  assert.deepEqual(summary.warnings, []);
+  const [ix] = tx.instructions;
+  assert(ix.programId.equals(lp.PROGRAM_ID));
+  assert.equal(ix.data.toString("hex"), "1300000000000000");
+  assert.deepEqual(ix.keys.map(k => [k.pubkey.toBase58(), k.isSigner, k.isWritable]),
+    [[keys.curve, false, true], [owner, true, false], [next, true, false]].map(([k, ...flags]) => [k.toBase58(), ...flags]));
+  const legacy = { keys, config: { ...config, metadataPolicy: 1n }, curve: { ...raydium, pool: lp.poolKeys(keys.mint).pool } };
+  assert.equal(transferCreatorPlan(owner, legacy, next).summary.warnings.length, 2);
+  const sold = { ...launch, curve: { ...raydium, state: 1 } };
+  assert.match(transferCreatorPlan(owner, sold, next).summary.warnings.join(), /graduation lands before/);
 });
 
 test("holder rewards use one slot, include pending units and preserve the lock through graduation", async () => {

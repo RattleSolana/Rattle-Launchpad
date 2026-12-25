@@ -33,6 +33,7 @@ Usage: node scripts/launchpad.mjs <command> [options]
   collect     --curve <pubkey>
   claim       --curve <pubkey> --role creator|platform
   vest        --curve <pubkey>  (claim unlocked creator tokens)
+  transfer-creator --curve <pubkey> --new-creator <pubkey>  (fees and vesting go to the new creator, who also signs)
   holder      --curve <pubkey> --owner <pubkey>  (read-only position)
   stake       --curve <pubkey> --amount <amount>  (resets the entire position lock)
   rewards     --curve <pubkey>  (activate stake and claim holder fees)
@@ -44,6 +45,7 @@ All amounts are unsigned base units. SOL amounts are lamports.
 Transaction commands require --payer <pubkey> and simulate by default.
 Set KEYPAIR to the dedicated signer file and add --execute to submit.
 Graduation also requires --max-funding when submitting.
+transfer-creator also needs NEW_CREATOR_KEYPAIR, the new creator's signer file.
 Optional --priority off|normal|fast. RPC defaults to Solana devnet.`;
 
 const specs = {
@@ -54,12 +56,12 @@ const specs = {
   trade: ["curve", "side", "amount", "min-out", "referrer"], finish: ["curve", "max-in"],
   ready: ["config"], "graduate-ready": ["config", "max-funding"],
   graduate: ["curve", "max-funding"], collect: ["curve"], claim: ["curve", "role"],
-  vest: ["curve"], holder: ["curve", "owner"], stake: ["curve", "amount"], rewards: ["curve"],
+  vest: ["curve"], "transfer-creator": ["curve", "new-creator"], holder: ["curve", "owner"], stake: ["curve", "amount"], rewards: ["curve"],
   unstake: ["curve", "amount"], "allow-referrer": ["config", "owner"], "revoke-referrer": ["config", "owner"],
 };
 const graduations = new Set(["graduate", "graduate-ready"]);
 const transactions = new Set(["config", "launch", "trade", "finish", ...graduations, "collect", "claim",
-  "vest", "stake", "rewards", "unstake", "allow-referrer", "revoke-referrer"]);
+  "vest", "transfer-creator", "stake", "rewards", "unstake", "allow-referrer", "revoke-referrer"]);
 const print = (data) => console.log(JSON.stringify(data, (_, v) => typeof v === "bigint" ? v.toString() : v, 2));
 const read = (path) => JSON.parse(readFileSync(path, "utf8"));
 
@@ -152,6 +154,9 @@ async function main([command, ...args]) {
     case "vest":
       plan = await vestingPlan(conn, payer, launch);
       break;
+    case "transfer-creator":
+      plan = op.transferCreatorPlan(payer, launch, new PublicKey(a["new-creator"]));
+      break;
     case "stake":
     case "unstake":
     case "rewards":
@@ -196,6 +201,12 @@ async function main([command, ...args]) {
   if (!a.execute || process.env.DRY_RUN === "1") return print({ ...summary, simulated: true, submitted: false });
   if (!process.env.KEYPAIR) throw new Error("Set KEYPAIR to a dedicated project keypair file.");
   const signer = loadKeypair(process.env.KEYPAIR);
+  if (command === "transfer-creator") {
+    if (!process.env.NEW_CREATOR_KEYPAIR) throw new Error("Set NEW_CREATOR_KEYPAIR to the new creator's keypair file.");
+    const next = loadKeypair(process.env.NEW_CREATOR_KEYPAIR);
+    if (!next.publicKey.equals(plan.summary.newCreator)) throw new Error("NEW_CREATOR_KEYPAIR does not match --new-creator.");
+    plan.signers = [next];
+  }
   const result = await execute(conn, prepared, signer);
   print({ ...summary, ...result, submitted: true });
 }

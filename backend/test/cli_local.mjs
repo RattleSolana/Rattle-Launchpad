@@ -169,7 +169,26 @@ try {
     }
   }
   assert(BigInt(collected.quoteFees) > 0n && BigInt(collected.baseFees) > 0n);
-  for (const [role, owner, other] of [["creator", creator, partner], ["platform", partner, creator]]) {
+  // The new creator takes over the fees already owed. The Token-2022
+  // variant has no creator transfer.
+  const heir = frozen ? await wallet("heir") : creator;
+  if (frozen) {
+    const handover = { curve, "new-creator": heir.key };
+    cli("transfer-creator", { ...handover, payer: partner.key }, null, /Only the launch's creator/);
+    assert.equal(cli("transfer-creator", { ...handover, payer: creator.key }).submitted, false);
+    cli("transfer-creator", { ...handover, payer: creator.key, execute: true }, creator, /Set NEW_CREATOR_KEYPAIR/);
+    process.env.NEW_CREATOR_KEYPAIR = partner.path;
+    cli("transfer-creator", { ...handover, payer: creator.key, execute: true }, creator, /does not match --new-creator/);
+    process.env.NEW_CREATOR_KEYPAIR = heir.path;
+    const moved = send(creator, "transfer-creator", handover);
+    delete process.env.NEW_CREATOR_KEYPAIR;
+    assert(BigInt(moved.unclaimed.quote) > 0n && BigInt(moved.unclaimed.base) > 0n);
+    assert.equal(show().creator, heir.key);
+    assert.equal(graduated().creator, heir.key);
+    cli("claim", { curve, role: "creator", payer: creator.key }, null, /recipient/);
+    console.log("✓ Creator transfer signed by both keys, with the old creator refused");
+  }
+  for (const [role, owner, other] of [["creator", heir, partner], ["platform", partner, creator]]) {
     cli("claim", { curve, role, payer: other.key }, null, /recipient/);
     const receipt = send(owner, "claim", { curve, role });
     assert(BigInt(receipt.quote) > 0n && BigInt(receipt.base) > 0n);

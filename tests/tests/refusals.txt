@@ -491,3 +491,9 @@ call: as_is=ok longer=BAD_DATA shorter=BAD_DATA extra=WRONG_ACCOUNT_COUNT missin
 6: new=WRONG_ADDRESS copy=WRONG_ADDRESS foreign=WRONG_ADDRESS other=WRONG_ADDRESS readonly=NOT_WRITABLE twice=DUPLICATE_ACCOUNT owner=runtime:ExternalAccountDataModified short=runtime:InvalidAccountData blank=runtime:InvalidAccountData
 7: new=ok twice=DUPLICATE_ACCOUNT
 8: new=WRONG_PROGRAM twice=DUPLICATE_ACCOUNT
+
+[transfer_creator]
+call: as_is=ok longer=BAD_DATA shorter=BAD_DATA extra=WRONG_ACCOUNT_COUNT missing=WRONG_ACCOUNT_COUNT
+0: new=NOT_OWNED copy=ok foreign=NOT_OWNED other=WRONG_OWNER readonly=NOT_WRITABLE owner=NOT_OWNED short=TOO_SMALL blank=WRONG_ACCOUNT_TYPE
+1: stranger=WRONG_OWNER unsigned=NOT_SIGNER twice=DUPLICATE_ACCOUNT
+2: stranger=ok unsigned=NOT_SIGNER twice=DUPLICATE_ACCOUNT

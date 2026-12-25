@@ -826,6 +826,13 @@ export function vestTx(l, creator) {
   return new Transaction().add(createAtaIx(creator, creator, l.mint), claimVestingIx(l, creator, ata(creator, l.mint)));
 }
 
+/**
+ * transfer_creator (19): hands a curve's creator rights, unclaimed fees and
+ * vesting included, to `newCreator`. Both keys must sign.
+ */
+export const transferCreatorTx = (l, creator, newCreator) =>
+  new Transaction().add(ix(PROGRAM_ID, [w(l.curve), rs(creator), rs(newCreator)], bytes(19)));
+
 /** A pool swap; `lpEnabled` (decodePool's) adds the LP state the swap then needs. */
 export function swapTx(mint, quoteMint, trader, side, amount, minOut, lpEnabled = false) {
   const p = poolKeys(mint);

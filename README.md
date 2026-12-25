@@ -132,6 +132,16 @@ node scripts/launchpad.mjs claim --payer "$FEE_RECIPIENT" --curve "$CURVE" --rol
 node scripts/launchpad.mjs vest --payer "$CREATOR" --curve "$CURVE"
 ```
 
+`transfer-creator` hands a launch's creator rights to another key, with the
+fees and vesting not yet claimed. Both keys sign. The command is for keys
+you hold yourself: set `NEW_CREATOR_KEYPAIR` to the new creator's keypair
+file. To hand over to someone else, never share a key file. Build the
+transaction with `transferCreatorPlan` and have each wallet sign it.
+
+```sh
+node scripts/launchpad.mjs transfer-creator --payer "$CREATOR" --curve "$CURVE" --new-creator "$NEW_CREATOR"
+```
+
 The [settlement guide](docs/SETTLEMENT.md) covers vesting, holder
 rewards, referral accounts and the final unit of a sale.
 

@@ -94,6 +94,27 @@ export function requireRaydium(config) {
   if (!config.graduateCpmm || config.cpmmIndex !== 0n) throw new Error("Expected a Raydium CPMM tier 0 config.");
 }
 
+// The new creator signs too, so the rights can't go to a mistyped address.
+// Pass their keypair in the plan's `signers`, or let each side sign the same
+// message with their own wallet; neither ever needs the other's key.
+export function transferCreatorPlan(creator, { curve, config, keys }, newCreator) {
+  if (!creator.equals(curve.creator)) throw new Error("Only the launch's creator can transfer it.");
+  if (newCreator.equals(creator)) throw new Error("The new creator is already the creator.");
+  const legacy = curve.state === 2 && curve.pool.equals(lp.poolKeys(curve.mint).pool);
+  const warnings = [];
+  if (config.metadataPolicy === 1n) warnings.push("This doesn't move the token metadata's update authority, which started with the wallet that launched.");
+  if (legacy) warnings.push("The locked position in Pool v3 and its fees stay with whoever was the creator when the pool opened.");
+  if (curve.state === 1) warnings.push("If a Pool v3 graduation lands before this transfer, the current creator keeps that pool's locked position.");
+  return {
+    tx: lp.transferCreatorTx(keys, creator, newCreator),
+    summary: {
+      curve: curve.address, mint: curve.mint, creator, newCreator,
+      unclaimed: { quote: curve.creatorFees, base: curve.creatorBaseFees, vesting: config.vestAmount - curve.vestClaimed },
+      warnings,
+    },
+  };
+}
+
 // Limit the account scan to this config and SOLD curves. Older launches
 // come first, with a stable address tie-breaker for launches in one slot.
 export async function readyCurves(conn, config) {

@@ -550,6 +550,14 @@ impl Env {
         ])
     }
 
+    fn transfer_ix(&self, l: &Launch, from: &Address, to: &Address) -> Instruction {
+        ix(launchpad_id(), words(19, &[]), vec![
+            AccountMeta::new(l.curve, false),
+            AccountMeta::new_readonly(*from, true),
+            AccountMeta::new_readonly(*to, true),
+        ])
+    }
+
     fn graduate_ix(&self, l: &Launch, payer: &Address, leftover_account: &Address) -> Instruction {
         let p = l.pool();
         ix(launchpad_id(), words(8, &[]), vec![
@@ -2031,6 +2039,190 @@ fn vesting_claims_need_the_creators_signature() {
     let claim = env.vest_ix(&l, &creator.pubkey(), &to);
     claim_needs_its_owners_signature(&mut env, &claim, &creator, &l.mint, "claim_vesting");
     expect_code(env.send(&[claim], &[&creator]), NOTHING_TO_CLAIM, "claiming all the vesting twice");
+}
+
+#[test]
+fn creator_transfer_refuses_every_substitution() {
+    let mut env = Env::new();
+    let config = env.config(&simple_params());
+    let (creator, other, next) = (env.user(), env.user(), env.user());
+    let l = env.launch(&config, &creator, 0);
+    let l2 = env.launch(&config, &other, 0);
+    let ix = env.transfer_ix(&l, &creator.pubkey(), &next.pubkey());
+    let alt = env.transfer_ix(&l2, &creator.pubkey(), &next.pubkey());
+    // An exact copy of the curve passes, but only this program could write
+    // one, and it would change the copy alone.
+    check_refusals(&mut env, &ix, &alt, "transfer_creator");
+}
+
+/// The creator's 32 bytes, and nothing else in the curve, change; `from`
+/// can't do it again.
+fn hand_over(env: &mut Env, l: &Launch, from: &Keypair, to: &Keypair) {
+    let mut want = env.data(&l.curve);
+    assert_eq!(&want[40..72], from.pubkey().as_ref());
+    let ix = env.transfer_ix(l, &from.pubkey(), &to.pubkey());
+    env.send(std::slice::from_ref(&ix), &[from, to]).unwrap();
+    want[40..72].copy_from_slice(to.pubkey().as_ref());
+    assert_eq!(env.data(&l.curve), want);
+    expect_code(env.send(&[ix], &[from, to]), WRONG_OWNER, "the old creator transferring again");
+}
+
+/// `claim` (the creator's, to their account) is refused for `old` and pays
+/// `new` what was owed.
+fn only_the_new_creator_claims(env: &mut Env, claim: &dyn Fn(&Env, &Address, &Address) -> Instruction, mint: &Address, old: &Keypair, new: &Keypair, what: &str) {
+    let to = env.token_account(mint, &old.pubkey(), 0);
+    expect_code(env.send(&[claim(env, &old.pubkey(), &to)], &[old]), WRONG_OWNER, what);
+    let to = env.token_account(mint, &new.pubkey(), 0);
+    env.send(&[claim(env, &new.pubkey(), &to)], &[new]).unwrap_or_else(|e| panic!("{what}: {e}"));
+    assert!(env.amount(&to) > 0, "{what}: paid");
+}
+
+/// Handed over while trading, when sold out, and after graduation: fees and
+/// vesting, accrued before or after, are the new creator's alone, and the
+/// curve still sells out, graduates and balances.
+#[test]
+fn a_transferred_creator_claims_everything() {
+    let mut env = Env::new();
+    let (l, _, first, t, _) = two_launches(&mut env);
+    let q = env.quote_mint;
+    let (second, third, fourth) = (env.user(), env.user(), env.user());
+    let fees = |env: &Env, who: &Address, to: &Address| env.claim_ix(&l, 6, who, to);
+    let vesting = |env: &Env, who: &Address, to: &Address| env.vest_ix(&l, who, to);
+    // Trading, with fees accrued before.
+    let owed = env.curve(&l).creator_fees;
+    assert!(owed > 0);
+    hand_over(&mut env, &l, &first, &second);
+    assert_eq!(env.curve(&l).creator_fees, owed);
+    only_the_new_creator_claims(&mut env, &fees, &q, &first, &second, "fees while trading");
+    // Sold out.
+    sell_out(&mut env, &l, &t);
+    hand_over(&mut env, &l, &second, &third);
+    only_the_new_creator_claims(&mut env, &fees, &q, &second, &third, "fees when sold out");
+    // Graduated: the pool and its locked position name the creator then.
+    let payer = env.user();
+    let left = env.token_account(&l.mint, &env.leftover.pubkey(), 0);
+    env.send(&[env.graduate_ix(&l, &payer.pubkey(), &left)], &[&payer]).unwrap();
+    let pool = env.data(&l.pool().pool);
+    assert_eq!(&pool[104..136], third.pubkey().as_ref(), "the pool's creator");
+    env.warp(10_000);
+    hand_over(&mut env, &l, &third, &fourth);
+    assert_eq!(env.data(&l.pool().pool), pool, "an open pool keeps its creator");
+    only_the_new_creator_claims(&mut env, &vesting, &l.mint, &third, &fourth, "vesting");
+    expect_code(env.send(&[env.transfer_ix(&l, &first.pubkey(), &second.pubkey())], &[&first, &second]), WRONG_OWNER, "the first creator");
+}
+
+/// Claims a locked position's fees after a swap has earned some.
+fn claim_position(env: &mut Env, l: &Launch, position: &Address, who: &Keypair) -> Result<u64, String> {
+    let to = env.token_account(&env.quote_mint.clone(), &who.pubkey(), 0);
+    env.send(&[env.pool_claim_ix(l, position, &who.pubkey(), &to)], &[who])?;
+    Ok(env.amount(&to))
+}
+
+/// Graduates into pool v3 and swaps, so that both locked positions earn.
+fn open_and_swap(env: &mut Env, l: &Launch, t: &Trader) {
+    let payer = env.user();
+    let left = env.token_account(&l.mint, &env.leftover.pubkey(), 0);
+    env.send(&[env.graduate_ix(l, &payer.pubkey(), &left)], &[&payer]).unwrap();
+    env.send(&[env.swap_ix(l, t, 0, 1_000_000_000, 0)], &[&t.kp]).unwrap();
+}
+
+/// Whoever is the creator when the pool opens owns its locked position.
+#[test]
+fn an_open_pools_position_does_not_move_with_the_creator() {
+    let mut env = Env::new();
+    let (l, l2, old, t, t2) = two_launches(&mut env);
+    let new = env.user();
+    sell_out(&mut env, &l, &t);
+    open_and_swap(&mut env, &l, &t);
+    hand_over(&mut env, &l, &old, &new);
+    let position = l.pool().creator_position;
+    expect_code(claim_position(&mut env, &l, &position, &new).map(|_| vec![]), WRONG_OWNER, "a creator after the pool opened");
+    assert!(claim_position(&mut env, &l, &position, &old).unwrap() > 0);
+    sell_out(&mut env, &l2, &t2);
+    hand_over(&mut env, &l2, &old, &new);
+    open_and_swap(&mut env, &l2, &t2);
+    let position = l2.pool().creator_position;
+    expect_code(claim_position(&mut env, &l2, &position, &old).map(|_| vec![]), WRONG_OWNER, "a creator before the pool opened");
+    assert!(claim_position(&mut env, &l2, &position, &new).unwrap() > 0);
+}
+
+/// One key can end up with both roles, and still claims both sides.
+#[test]
+fn the_fee_recipient_can_become_the_creator() {
+    let mut env = Env::new();
+    let (l, _, old, t, _) = two_launches(&mut env);
+    let recipient = env.recipient.insecure_clone();
+    sell_out(&mut env, &l, &t);
+    hand_over(&mut env, &l, &old, &recipient);
+    open_and_swap(&mut env, &l, &t);
+    let p = l.pool();
+    for position in [p.creator_position, p.platform_position] {
+        assert!(claim_position(&mut env, &l, &position, &recipient).unwrap() > 0);
+    }
+    for tag in [6, 7] {
+        let to = env.token_account(&env.quote_mint.clone(), &recipient.pubkey(), 0);
+        env.send(&[env.claim_ix(&l, tag, &recipient.pubkey(), &to)], &[&recipient]).unwrap();
+        assert!(env.amount(&to) > 0, "claim {tag}");
+    }
+}
+
+/// Raydium launches: handed over when sold out, and again after graduation
+/// with fees still in the pool and then booked.
+#[test]
+fn a_transferred_creator_claims_cpmm_fees() {
+    let mut env = Env::new();
+    let config = env.config(&cpmm_params(0, false));
+    let first = env.user();
+    let l = env.launch(&config, &first, 0);
+    let (l, k, left) = env.sell_out_cpmm_launch(l, 0);
+    let (second, third, fourth, payer) = (env.user(), env.user(), env.user(), env.user());
+    hand_over(&mut env, &l, &first, &second);
+    env.send(&[env.graduate_cpmm_ix(&l, &payer.pubkey(), &left, &k)], &[&payer]).unwrap();
+    let mut clock = env.svm.get_sysvar::<solana_clock::Clock>();
+    clock.unix_timestamp += 10;
+    env.svm.set_sysvar(&clock);
+    env.cpmm_trade_both_ways(&l, &k, 4_000_000_000);
+    let q = env.quote_mint;
+    for m in [l.mint, q] {
+        env.set_token(&ata(&l.authority, &m), &m, &l.authority, 0);
+    }
+    hand_over(&mut env, &l, &second, &third);
+    env.send(&[env.claim_cpmm_fees_ix(&l, &k)], &[&payer]).unwrap();
+    assert!(env.curve(&l).creator_base_fees > 0);
+    hand_over(&mut env, &l, &third, &fourth);
+    let quote = |env: &Env, who: &Address, to: &Address| env.claim_ix(&l, 6, who, to);
+    let base = |env: &Env, who: &Address, to: &Address| env.base_claim_ix(&l, 10, who, to);
+    let vesting = |env: &Env, who: &Address, to: &Address| env.vest_ix(&l, who, to);
+    only_the_new_creator_claims(&mut env, &quote, &q, &third, &fourth, "quote fees");
+    only_the_new_creator_claims(&mut env, &base, &l.mint, &third, &fourth, "base fees");
+    env.warp(10_000);
+    only_the_new_creator_claims(&mut env, &vesting, &l.mint, &third, &fourth, "vesting");
+}
+
+#[test]
+fn a_transferred_creator_claims_with_holders_staked() {
+    let mut env = Env::new();
+    let config = env.config(&ConfigParams { holder_share_bps: 2_500, ..simple_params() });
+    let (old, new) = (env.user(), env.user());
+    let l = env.launch(&config, &old, 0);
+    let t = env.trader(&l, 1 << 62);
+    env.trade(&l, Kind::BuyExactIn, &t, 1_000_000_000, 0, None).unwrap();
+    let me = t.kp.pubkey();
+    env.send(&[env.holder_stake_ix(&l, &me, &t.base, 1 << 40)], &[&t.kp]).unwrap();
+    hand_over(&mut env, &l, &old, &new);
+    let fees = |env: &Env, who: &Address, to: &Address| env.claim_ix(&l, 6, who, to);
+    let q = env.quote_mint;
+    only_the_new_creator_claims(&mut env, &fees, &q, &old, &new, "fees with stakers");
+}
+
+#[test]
+fn a_transferred_creator_claims_base_fees() {
+    let mut env = Env::new();
+    let (l, _, old, _, _) = two_base_fee_launches(&mut env);
+    let new = env.user();
+    hand_over(&mut env, &l, &old, &new);
+    let claim = |env: &Env, who: &Address, to: &Address| env.base_claim_ix(&l, 10, who, to);
+    only_the_new_creator_claims(&mut env, &claim, &l.mint, &old, &new, "base fees");
 }
 
 #[test]

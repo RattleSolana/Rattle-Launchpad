@@ -118,7 +118,7 @@ The config is 344 + 16 × 32 = 856 bytes.
 |---:|---|
 | 0 | magic `"RTCRVV3\0"` |
 | 8 | config [32] |
-| 40 | creator [32] |
+| 40 | creator [32]; `transfer_creator` changes it |
 | 72 | mint [32] (program address `("mint", curve)`) |
 | 104 | source_hash [32] |
 | 136 | sold `s` |
@@ -597,6 +597,23 @@ it when `duration = 0`).
 | 16 | holder_claim() | see Holder rewards |
 | 17 | graduate_cpmm() | see Graduation to Raydium CPMM |
 | 18 | claim_cpmm_fees() | see Graduation to Raydium CPMM |
+| 19 | transfer_creator() | curve w, creator s, new creator s (see Creator transfer) |
+
+## Creator transfer
+
+`transfer_creator` replaces the curve's `creator` with another key, in any
+state. From then on only the new creator claims the creator's fees and
+vesting, amounts already accrued included. Both keys sign: a mistyped
+address can't sign, and neither can one whose key is lost. Nothing else in
+the curve changes. No address is derived from the creator.
+
+A transfer moves neither the token metadata's update authority (metadata
+policy 1: the creator who launched) nor the creator's locked position in a
+pool v3 that is already open (the creator when it opened). Holder positions
+stay with their owners. Anyone may graduate a sold-out curve, so when that
+opens a pool v3, whichever lands first, the graduation or the transfer,
+decides who gets the position for good. The curve doesn't keep the original
+creator; the launch transaction shows it.
 
 ## Referrer allow-list
 

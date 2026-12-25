@@ -64,6 +64,10 @@
 //!     CPMM, the curve's authority as the pool's creator, and the creator
 //!     fee CPMM pays it booked as fees. SPEC-v3, Graduation to Raydium CPMM.
 //!
+//!  19 transfer_creator()    [curve w, creator s, new creator s]
+//!     Hands the curve's creator rights, with whatever is unclaimed, to
+//!     another key. Both sign, so they can't go to a mistyped address.
+//!
 //! With BASE_FEES in the config's fee mode, buys pay their fee in the
 //! tokens bought, and a buy's referrer account is one of the base mint.
 
@@ -1973,6 +1977,38 @@ fn revoke_referrer(input: u64, data_len: u64, program_id: u64) -> u64 {
     0
 }
 
+// -------------------------------------------------------- creator transfer
+
+/// Makes another key the curve's creator, in any state: it then claims the
+/// creator's fees and vesting, what has already accrued included. The
+/// metadata's update authority and the locked position of a pool v3 that is
+/// already open stay as they are.
+fn transfer_creator(input: u64, data_len: u64, program_id: u64) -> u64 {
+    if load_u64(input) != 3 {
+        return WRONG_ACCOUNT_COUNT;
+    }
+    if data_len != 8 {
+        return BAD_DATA;
+    }
+    let curve = account(input, 0);
+    let creator = account(input, 1);
+    let new_creator = account(input, 2);
+    let e = check_holder_curve(curve, program_id);
+    if e != 0 {
+        return e;
+    }
+    if !signer(creator) || !signer(new_creator) {
+        return NOT_SIGNER;
+    }
+    let cur = Curve::at(curve + ACC_DATA);
+    if !key_eq(creator + ACC_KEY, cur.creator.as_ptr()) {
+        return WRONG_OWNER;
+    }
+    copy32(cur.creator.as_ptr(), new_creator + ACC_KEY);
+    log("creator changed");
+    0
+}
+
 // ---------------------------------------------------------- holder rewards
 //
 // Configs with a holder share (fee_mode bits 16–31) send that share of each
@@ -2441,6 +2477,9 @@ fn entrypoint(input: u64) -> u64 {
     }
     if tag == 18 {
         return claim_cpmm_fees(input, data, data_len, program_id);
+    }
+    if tag == 19 {
+        return transfer_creator(input, data_len, program_id);
     }
     UNKNOWN_INSTRUCTION
 }
