@@ -303,10 +303,14 @@ fn create_config(input: u64, data: u64, data_len: u64, program_id: u64) -> u64 {
     0
 }
 
-/// Checks a config's numbers, fills in its segments from `segs` and its
-/// computed fields; returns 0 or BAD_PARAMS.
+/// Checks a config's payees and numbers, fills in its segments from `segs`
+/// and its computed fields; returns 0 or BAD_PARAMS.
 fn validate_config(c: u64, segs: u64, n: u64) -> u64 {
     let cfg = Config::at(c);
+    // Nobody can sign for the zero address: fees sent there are lost.
+    if is_zero32(cfg.fee_recipient.as_ptr()) || is_zero32(cfg.leftover_receiver.as_ptr()) {
+        return BAD_PARAMS;
+    }
     if cfg.token_decimals < 6 || cfg.token_decimals > 9 || cfg.total_supply >= 1 << 63 {
         return BAD_PARAMS;
     }
@@ -343,6 +347,14 @@ fn validate_config(c: u64, segs: u64, n: u64) -> u64 {
         return BAD_PARAMS;
     }
     if cfg.dyn_max_bps > 2_000 || cfg.dyn_factor > 100_000 || (cfg.dyn_max_bps > 0 && cfg.dyn_half_life == 0) {
+        return BAD_PARAMS;
+    }
+    if cfg.dyn_half_life > MAX_HALF_LIFE_SLOTS || cfg.fee_period > MAX_TERM_SLOTS || cfg.vest_cliff > MAX_TERM_SLOTS || cfg.vest_duration > MAX_TERM_SLOTS {
+        return BAD_PARAMS;
+    }
+    // Each step rounds up and at most 64 count, so small steps can stop
+    // short of the end, or never lower the fee at all.
+    if schedule == 2 && base_rate(c, 64 * cfg.fee_period) > cfg.fee_end_bps {
         return BAD_PARAMS;
     }
     if cfg.creator_share_bps > BPS || cfg.referral_share_bps > 5_000 {

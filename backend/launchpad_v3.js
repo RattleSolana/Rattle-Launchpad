@@ -45,6 +45,9 @@ export const REFERRER_ENTRY_SIZE = 80;
 /** Holder rewards (SPEC-v3): fee_mode bits 16–31, the minimum active stake for a share, the activation wait, the unstake lock. */
 export const HOLDER_SHARE_SHIFT = 16n;
 export const MAX_HOLDER_SHARE_BPS = 5_000n;
+/** The longest fee period, vesting cliff and vesting duration (about ten years), and volatility half-life (about a day). */
+export const MAX_TERM_SLOTS = 788_400_000n;
+export const MAX_HALF_LIFE_SLOTS = 216_000n;
 export const MIN_STAKED = 1n << 20n;
 export const MIN_STAKE_BPS = 10n;
 export const HOLDER_ACTIVATION_SLOTS = 2n;
@@ -478,6 +481,9 @@ export function checkConfig(p) {
     bad(p.dynMaxBps > 2_000n, "the volatility fee is at most 20%") ??
     bad(p.dynFactor > 100_000n, "the volatility factor is at most 100,000") ??
     bad(p.dynMaxBps > 0n && p.dynHalfLife === 0n, "a volatility fee needs a half-life") ??
+    bad(p.dynHalfLife > MAX_HALF_LIFE_SLOTS, `the half-life is at most ${MAX_HALF_LIFE_SLOTS} slots (about a day)`) ??
+    bad([p.feePeriod, p.vestCliff, p.vestDuration].some((t) => t > MAX_TERM_SLOTS),
+      `the fee period, vesting cliff and vesting duration are each at most ${MAX_TERM_SLOTS} slots (about ten years)`) ??
     bad(p.creatorShareBps > BPS, "the creator's share is at most 100%") ??
     bad(p.referralShareBps > 5_000n, "the referral share is at most 50%") ??
     bad((p.holderShareBps ?? 0n) > MAX_HOLDER_SHARE_BPS, "the holders' share is at most 50%") ??
@@ -486,6 +492,11 @@ export function checkConfig(p) {
     bad(!p.segments.length || p.segments.length > 16, "one to sixteen segments") ??
     null;
   if (why) return { error: why };
+  // Each step rounds up and at most 64 count, so small steps can stop short.
+  const last = baseRate(p, 64n * p.feePeriod);
+  if (fm === 2n && last > p.feeEndBps) {
+    return { error: `the falling fee would stop at ${last} bps, above its end of ${p.feeEndBps}: cut more at each step or raise the end` };
+  }
   const out = previewConfig(p);
   if (out.error) return out;
   if (out.poolTokens >= 1n << 63n) return { error: "the pool would be too large" };
@@ -539,6 +550,9 @@ export function previewConfig(p) {
 
 /** create_config: `p` has the 20 numbers by name, `segments` as [end, vq, vt]. */
 export function createConfigIx(partner, id, quoteMint, feeRecipient, leftoverReceiver, p) {
+  for (const [who, name] of [[feeRecipient, "fee recipient"], [leftoverReceiver, "leftover receiver"]]) {
+    if (who.equals(PublicKey.default)) throw new Error(`The ${name} can't be the zero address.`);
+  }
   const nums = PARAM_NAMES.map((n) => (n === "feeMode"
     ? p.feeMode | (p.baseFees ? BASE_FEES : 0n) | (p.referrerAllowlist ? REFERRER_ALLOWLIST : 0n) | ((p.holderShareBps ?? 0n) << HOLDER_SHARE_SHIFT)
       | (p.cpmm ? GRADUATE_CPMM | (p.cpmm.burnLp ? BURN_LP : 0n) | (p.cpmm.index << CPMM_INDEX_SHIFT) : 0n)

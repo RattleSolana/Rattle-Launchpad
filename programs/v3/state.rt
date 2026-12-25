@@ -128,6 +128,13 @@ pub const CPMM_INDEX_SHIFT: u64 = 32;
 /// A CPMM launch sold out this many slots ago (about a day) may graduate
 /// into pool v3 instead, if CPMM graduation hasn't happened (review M-1).
 pub const CPMM_FALLBACK_SLOTS: u64 = 216_000;
+/// The longest vesting cliff, vesting duration and fee period a config may
+/// set: about ten years of 400 ms slots. A mistyped one could otherwise
+/// lock the creator's tokens, or hold the opening fee, for good.
+pub const MAX_TERM_SLOTS: u64 = 788_400_000;
+/// The longest volatility half-life: about a day. With a much longer one
+/// the dynamic fee would never fall again.
+pub const MAX_HALF_LIFE_SLOTS: u64 = 216_000;
 /// Pool v3's fee for such a launch, whose config has no pool fee (0.25%,
 /// CPMM AmmConfig 0's).
 pub const FALLBACK_POOL_FEE_BPS: u64 = 25;

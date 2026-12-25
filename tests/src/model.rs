@@ -135,6 +135,10 @@ pub const BURN_LP: u64 = 128;
 pub const CPMM_INDEX_SHIFT: u64 = 32;
 /// Slots a CPMM launch waits sold out before it may graduate into pool v3 (review M-1).
 pub const CPMM_FALLBACK_SLOTS: u64 = 216_000;
+/// The longest vesting cliff, vesting duration and fee period, in slots.
+pub const MAX_TERM_SLOTS: u64 = 788_400_000;
+/// The longest volatility half-life, in slots.
+pub const MAX_HALF_LIFE_SLOTS: u64 = 216_000;
 /// Pool v3's fee for a config without one (a CPMM config's fallback).
 pub const FALLBACK_POOL_FEE_BPS: u64 = 25;
 
@@ -234,6 +238,9 @@ impl Config {
         if p.dyn_max_bps > 2_000 || p.dyn_factor > 100_000 || (p.dyn_max_bps > 0 && p.dyn_half_life == 0) {
             return Err(B);
         }
+        if p.dyn_half_life > MAX_HALF_LIFE_SLOTS || [p.fee_period, p.vest_cliff, p.vest_duration].iter().any(|&t| t > MAX_TERM_SLOTS) {
+            return Err(B);
+        }
         if p.creator_share_bps > BPS || p.referral_share_bps > 5_000 {
             return Err(B);
         }
@@ -241,6 +248,9 @@ impl Config {
             return Err(B);
         }
         if p.vest_amount == 0 && (p.vest_cliff != 0 || p.vest_duration != 0) {
+            return Err(B);
+        }
+        if p.fee_mode == FeeMode::Exponential && p.base_rate(64 * p.fee_period) > p.fee_end_bps {
             return Err(B);
         }
         let mut seg = Vec::with_capacity(n);
@@ -354,7 +364,14 @@ impl Config {
 
     /// The base fee rate `e` slots after launch.
     pub fn base_rate(&self, e: u64) -> u64 {
-        let p = &self.p;
+        self.p.base_rate(e)
+    }
+}
+
+impl ConfigParams {
+    /// The base fee rate `e` slots after launch.
+    fn base_rate(&self, e: u64) -> u64 {
+        let p = self;
         match p.fee_mode {
             FeeMode::Fixed => p.fee_start_bps,
             FeeMode::Linear => {

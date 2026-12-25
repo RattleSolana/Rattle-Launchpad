@@ -2076,17 +2076,24 @@ fn the_smallest_stake_that_earns_is_exact() {
     }
 }
 
-/// Fees a launch could get stuck on. An exponential fee falling by 0.01% a
+/// Fees a launch could get stuck on. Configs made before create_config
+/// refused it may have steps too small to reach the end: an exponential fee falling by 0.01% a
 /// slot rounds up to itself above its end, so only the cap on steps ends the
 /// loop. And a config without a dynamic fee may have a half-life of 0.
 #[test]
 fn old_launches_with_edge_case_fees_still_trade() {
-    let slow = ConfigParams { fee_mode: FeeMode::Exponential, fee_period: 1, fee_reduction_bps: 1, ..simple_params() };
+    let slow = ConfigParams { fee_mode: FeeMode::Exponential, fee_period: 1, fee_reduction_bps: 5_000, ..simple_params() };
     let off = ConfigParams { dyn_max_bps: 0, dyn_half_life: 0, ..simple_params() };
     for p in [slow, off] {
         let mut env = Env::new();
         let config = env.config(&p);
-        let c = Config::new(p).unwrap();
+        let mut c = Config::new(p).unwrap();
+        if c.p.fee_mode == FeeMode::Exponential {
+            c.p.fee_reduction_bps = 1;
+            let mut account = env.svm.get_account(&config).unwrap();
+            account.data[288..296].copy_from_slice(&1u64.to_le_bytes());
+            env.svm.set_account(config, account).unwrap();
+        }
         let creator = env.user();
         let l = env.launch(&config, &creator, 0);
         let t = env.trader(&l, 1 << 62);
@@ -2360,21 +2367,30 @@ fn config_limits_are_exact() {
     };
     const FIXED: [(usize, u64); 4] = [(10, 0), (11, 100), (12, 100), (13, 0)];
     const EXPONENTIAL: (usize, u64) = (10, 2);
+    const TERM: u64 = model::MAX_TERM_SLOTS;
+    const HALF_LIFE: u64 = model::MAX_HALF_LIFE_SLOTS;
     let ok: &[&[(usize, u64)]] = &[
         &[(0, 6)], &[(0, 9)], &[(1, (1 << 63) - 1)], &[(1, needed)],
         &[(5, 1_000)], &[(6, 10_000)], &[(7, 10_000)], &[(8, 1)], &[(8, 1_000)], &[(9, 2)],
         &FIXED, &[(11, 5_000)], &[(12, 2_000)], &[(13, 1)],
-        &[EXPONENTIAL, (14, 1)], &[EXPONENTIAL, (14, 9_999)],
+        &[EXPONENTIAL, (14, 473)], &[EXPONENTIAL, (14, 9_999)],
+        &[EXPONENTIAL, (12, 1), (14, 9_999)], &[EXPONENTIAL, (11, 0), (12, 0), (14, 1)], &[EXPONENTIAL, (13, TERM), (14, 9_999)],
         &[(15, 2_000)], &[(16, 100_000)], &[(15, 0), (17, 0)], &[(17, 1)],
         &[(18, 10_000)], &[(19, 5_000)], &[(2, 0), (3, 0), (4, 0)],
+        &[(3, TERM)], &[(4, TERM)], &[(3, TERM), (4, TERM)], &[(13, TERM)], &[(17, HALF_LIFE)], &[(15, 0), (17, HALF_LIFE)],
     ];
     let bad: &[&[(usize, u64)]] = &[
         &[(0, 5)], &[(0, 10)], &[(1, 1 << 63)], &[(1, needed - 1)],
         &[(5, 1_001)], &[(6, 10_001)], &[(7, 10_001)], &[(8, 0)], &[(8, 1_001)], &[(9, 3)],
         &[FIXED[0], FIXED[1], (12, 99), FIXED[3]], &[(11, 5_001)], &[(12, 2_001)], &[(13, 0)],
         &[EXPONENTIAL, (14, 0)], &[EXPONENTIAL, (14, 10_000)],
+        // Steps too small to reach the end, or an end of 0, which rounding up never reaches.
+        &[EXPONENTIAL, (14, 472)], &[EXPONENTIAL, (14, 1)], &[EXPONENTIAL, (12, 0), (14, 9_999)],
         &[(15, 2_001)], &[(16, 100_001)], &[(17, 0)],
         &[(18, 10_001)], &[(19, 5_001)], &[(2, 0), (3, 1), (4, 0)], &[(2, 0), (3, 0), (4, 1)],
+        &[(3, TERM + 1)], &[(4, TERM + 1)], &[(13, TERM + 1)], &[(17, HALF_LIFE + 1)],
+        &[(3, u64::MAX)], &[(4, u64::MAX)], &[(13, u64::MAX)], &[(17, u64::MAX)],
+        &[(15, 0), (17, HALF_LIFE + 1)], &[FIXED[0], FIXED[1], FIXED[2], (13, TERM + 1)],
     ];
     // Segments: a quote total just inside and outside 2^63, a second segment
     // ending where the first did, and a raise too small to open a pool with.
@@ -2437,6 +2453,27 @@ fn config_limits_are_exact() {
         let many: Vec<u64> = (1..=17u64).flat_map(|i| [i << 40, 20_000_000_000 * i, 1 << 50]).collect();
         assert_eq!(outcome(env, &with(&[], Some(&[])), &payer), "BAD_DATA", "no segments");
         assert_eq!(outcome(env, &with(&[], Some(&many)), &payer), "BAD_DATA", "17 segments");
+    });
+}
+
+/// Fees or leftover sent to the zero address could never be claimed. One
+/// set byte anywhere makes it another address.
+#[test]
+fn a_config_refuses_zero_payees() {
+    let mut env = Env::new();
+    let payer = env.partner.pubkey();
+    let ix = env.config_ix(&payer, 0, &simple_params(), &env.quote_mint);
+    unsigned(&mut env, |env| {
+        for (at, what) in [(16, "fee recipient"), (48, "leftover receiver")] {
+            let mut bad = ix.clone();
+            bad.data[at..at + 32].fill(0);
+            assert_eq!(outcome(env, &bad, &payer), "BAD_PARAMS", "no {what}");
+            for i in 0..32 {
+                bad.data[at + i] = 1;
+                assert_eq!(outcome(env, &bad, &payer), "ok", "{what} with only byte {i} set");
+                bad.data[at + i] = 0;
+            }
+        }
     });
 }
 
@@ -5264,11 +5301,15 @@ fn config_at_the_limits(rng: &mut Rng, holder: bool) -> Config {
         p.fee_mode = [FeeMode::Fixed, FeeMode::Linear, FeeMode::Exponential][rng.below(3) as usize];
         p.fee_start_bps = [0, 1, 5_000][rng.below(3) as usize];
         p.fee_end_bps = if p.fee_mode == FeeMode::Fixed { p.fee_start_bps } else { 0 };
-        p.fee_period = [1, 7, u64::MAX][rng.below(3) as usize];
-        p.fee_reduction_bps = [1, 5_000, 9_999][rng.below(3) as usize];
+        p.fee_period = [1, 7, model::MAX_TERM_SLOTS][rng.below(3) as usize];
+        p.fee_reduction_bps = [2_000, 5_000, 9_999][rng.below(3) as usize];
+        if p.fee_mode == FeeMode::Exponential {
+            // The lowest end each of those reaches from any start above.
+            p.fee_end_bps = if p.fee_reduction_bps == 2_000 { 4 } else { 1 }.min(p.fee_start_bps);
+        }
         p.dyn_max_bps = 2_000;
         p.dyn_factor = 100_000;
-        p.dyn_half_life = [1, 9, u64::MAX][rng.below(3) as usize];
+        p.dyn_half_life = [1, 9, model::MAX_HALF_LIFE_SLOTS][rng.below(3) as usize];
         if holder {
             p.base_fees = false;
             p.holder_share_bps = 5_000;

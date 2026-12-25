@@ -79,9 +79,9 @@ All little-endian. `[32]` is a public key.
 |---:|---|---|
 | 0 | magic | `"RTCFGV3\0"` |
 | 8 | partner [32] | the platform that created it |
-| 40 | fee_recipient [32] | receives platform fees; owns the platform's LP position |
+| 40 | fee_recipient [32] | receives platform fees; owns the platform's LP position; not all zero |
 | 72 | quote_mint [32] | an SPL Token mint (not Token-2022) |
-| 104 | leftover_receiver [32] | owner of the account the leftover goes to |
+| 104 | leftover_receiver [32] | owner of the account the leftover goes to; not all zero |
 | 136 | id | |
 | 144 | bump | |
 | 152 | token_decimals | 6..=9 |
@@ -89,8 +89,8 @@ All little-endian. `[32]` is a public key.
 | 168 | sale_amount `S` | `end[n-1]` |
 | 176 | pool_tokens | computed, see Graduation |
 | 184 | vest_amount | 0 = no vesting |
-| 192 | vest_cliff | slots after graduation |
-| 200 | vest_duration | slots after the cliff; 0 = all at the cliff |
+| 192 | vest_cliff | slots after graduation; ≤ 788,400,000 (about ten years) |
+| 200 | vest_duration | slots after the cliff; 0 = all at the cliff; ≤ 788,400,000 |
 | 208 | threshold | `Q(S)`: quote raised when sold out |
 | 216 | migration_fee_bps | ≤ 1,000 |
 | 224 | migration_creator_bps | creator's share of the migration fee, ≤ 10,000 |
@@ -100,11 +100,11 @@ All little-endian. `[32]` is a public key.
 | 256 | fee_mode | bits 0–3: the schedule, 0 fixed, 1 linear decay, 2 exponential decay; bit 4 (16): BASE_FEES, buys pay their fee in the tokens bought (see Fees); bit 5 (32): REFERRER_ALLOWLIST, only referrers the partner allowed are paid (see Referrer allow-list); bit 6 (64): GRADUATE_CPMM and bit 7 (128): BURN_LP (see Graduation to Raydium CPMM); bits 16–31: the holder share (see Holder rewards); bits 32–47: the AmmConfig index, with GRADUATE_CPMM only; any other bit is BAD_PARAMS |
 | 264 | fee_start_bps | ≤ 5,000; the rate at launch |
 | 272 | fee_end_bps | ≤ fee_start_bps; the rate after the schedule |
-| 280 | fee_period | linear: slots to go from start to end; exponential: slots per step; > 0 unless fixed |
-| 288 | fee_reduction_bps | exponential: each step multiplies the rate by `(10,000 − r)/10,000`; 1..=9,999 |
+| 280 | fee_period | linear: slots to go from start to end; exponential: slots per step; > 0 unless fixed, ≤ 788,400,000 |
+| 288 | fee_reduction_bps | exponential: each step multiplies the rate by `(10,000 − r)/10,000`; 1..=9,999, and enough for the rate to reach `fee_end_bps` within 64 steps (so an end of 0 needs the linear schedule, unless the start is 0 too) |
 | 296 | dyn_max_bps | 0 = no dynamic fee; ≤ 2,000 |
 | 304 | dyn_factor | dynamic bps = `min(dyn_max, ⌊vol · dyn_factor / 10,000⌋)`; ≤ 100,000 |
-| 312 | dyn_half_life | slots for the volatility to halve; > 0 when dynamic |
+| 312 | dyn_half_life | slots for the volatility to halve; > 0 when dynamic, ≤ 216,000 (about a day) |
 | 320 | creator_share_bps | creator's share of each trading fee, ≤ 10,000 |
 | 328 | referral_share_bps | referrer's share of the platform's part, ≤ 5,000 |
 | 336 | segment_count `n` | 1..=16 |

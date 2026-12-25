@@ -178,6 +178,26 @@ test("a config with a dynamic fee and a price jump is flagged", () => {
   assert.match(warnings({ ...dynamic, segments: jump })[0], /jumps 10000 bps between segments 1 and 2/);
 });
 
+test("config terms refuse zero payees and spans the program refuses", () => {
+  const terms = JSON.parse(readFileSync(new URL("../examples/sol-devnet.json", import.meta.url)));
+  const me = Keypair.generate().publicKey;
+  const zero = "11111111111111111111111111111111";
+  const plan = (changes) => () => configPlan({ ...terms, ...changes }, me, 1n);
+  const vesting = { vestAmount: "1", totalSupply: String(BigInt(terms.totalSupply) + 1n) };
+  assert.throws(plan({ feeRecipient: zero }), /fee recipient can't be the zero address/);
+  assert.throws(plan({ leftoverReceiver: zero }), /leftover receiver can't be the zero address/);
+  const term = lp.MAX_TERM_SLOTS, half = lp.MAX_HALF_LIFE_SLOTS;
+  for (const [name, most, why] of [["feePeriod", term, /ten years/], ["vestCliff", term, /ten years/],
+    ["vestDuration", term, /ten years/], ["dynHalfLife", half, /half-life is at most/]]) {
+    assert.doesNotThrow(plan({ ...vesting, [name]: String(most) }), name);
+    assert.throws(plan({ ...vesting, [name]: String(most + 1n) }), why, name);
+  }
+  const falling = { feeMode: "2", feeStartBps: "2000", feeEndBps: "100", feePeriod: "10" };
+  assert.doesNotThrow(plan({ ...falling, feeReductionBps: "473" }));
+  assert.throws(plan({ ...falling, feeReductionBps: "472" }), /would stop at \d+ bps/);
+  assert.throws(plan({ ...falling, feeReductionBps: "1" }), /would stop at 2000 bps/);
+});
+
 test("a quote read from a node behind the curve doesn't raise the rate", () => {
   const c = { feeMode: 1n, feeStartBps: 500n, feeEndBps: 100n, feePeriod: 100n, dynMaxBps: 1_000n, dynFactor: 10_000n, dynHalfLife: 10n };
   const curve = { launchSlot: 1_000n, volSlot: 1_000n, vol: 300n };
